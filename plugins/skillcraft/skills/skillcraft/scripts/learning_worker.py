@@ -2235,19 +2235,26 @@ def _assess_due(config, db, report, reload_config):
     # channel to recheck consent immediately before sending a model request.
     if current() is None:
         return
-    setting = (config.get('automation') or {}).get('benefit_judge') or {}
+    policy = config.get('automation') or {}
+    setting = policy.get('benefit_judge') or {}
     scheduled = report.get('trigger', {}).get('kind') == 'scheduled'
-    if not setting.get('enabled') or not scheduled or not (
+    if not scheduled or not (
             report.get('status') in ('done', 'awaiting_checks')
             or config.get('task_profile') and report.get('status') == 'no_evidence'):
         return
-    from scripts.learning_benefit_judge import run_pending
 
     def fresh():
         require_worker_enrollment(config)
         return reload_config()
 
-    report['benefit_judge'] = run_pending(config, db, reload_config=fresh)
+    if policy.get('followup_comparisons') is True:
+        from scripts.learning_followup import refresh
+
+        report['followup_comparisons'] = refresh(config, db, reload_config=fresh)
+    if setting.get('enabled'):
+        from scripts.learning_benefit_judge import run_pending
+
+        report['benefit_judge'] = run_pending(config, db, reload_config=fresh)
 
 
 def work_profile(project, profile, lock_fd, *, selected=None, revoked_only=False):

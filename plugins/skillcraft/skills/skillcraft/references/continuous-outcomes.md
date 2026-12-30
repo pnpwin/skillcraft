@@ -382,6 +382,23 @@ delta null. These reports do not store executor tool counts, so the
 `mixed_training_holdout` combines training and withheld cases in periodic
 verification. Neither result establishes a gain on later tasks.
 
+### Follow-up window
+
+With [separate permission](configuration.md#follow-up-comparisons),
+`current_assessment.followup_comparisons` shows the limits and the number
+of publications observed by the last eligible scheduled pass. The pass
+checks the selected source, native catalog confirmation, active version
+and existing snapshots. For a revision both versions must match. A new
+skill has no predecessor. Missing approval, unresolved links and unverified
+publications do not open a window. A profile-local Hermes approval alone
+cannot open one in the shared project.
+
+The journal stores fingerprints, the observation time and the last message
+sequence, including pending requests. Repeating the pass preserves the
+boundary for an unchanged publication. A replacement starts another window.
+The status command never starts a window. An `observed` status describes
+the previous pass and cannot authorize a launch or establish any benefit.
+
 ## First-pass success
 
 The older `outcomes` view used by existing maintenance checks keeps its

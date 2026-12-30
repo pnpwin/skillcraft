@@ -195,6 +195,7 @@ Set these fields inside `automation`.
 | `auto_apply` | `false` | Allow eligible candidates to publish after their evaluation and native checks pass. For scheduled revisions this setting controls publication, and a linked source also needs a separate exact grant. Requires `create` or `improve`. |
 | `permissions` | Existing policy | Optional boolean [operation permissions](#learning-permissions). |
 | `benefit_judge` | Disabled | Optional [independent assessment of delivered work](#optional-benefit-judge) with two required budgets. |
+| `followup_comparisons` | Disabled | Optional [permission to compare later tasks](#follow-up-comparisons) for a verified publication. |
 | `ab_before_apply` | `false` for the automatic preset, built-in policy and implicit local `all`. Authored policies with an explicit selection mode or a legacy source list retain `true` when omitted. | With `true`, text drafts need their usual A/B and selection checks, and eligible script revisions add text-only A/B on approved independent cases to static validation and independent diff review. With `false`, background Reflect reviews completed journal tasks without pre-approved topic train/holdout cases. It checks existing coverage and applies evidence criteria. Eligible lessons use shared application when Reflect, the applicable creation or improvement operation, and `auto_apply` are enabled. One directly inspectable answer or demonstrated correction can support a narrow SKILL.md change after independent examination and separate diff review. Ordinary script and reference revisions require matching verified results on two distinct inputs. Approved checks and supported checks of the final JSON can supply those results. Other eligible script revisions retain static validation and independent diff review. Automatic A/B runs only when enabled. Other applicable checks remain required. |
 | `interval_days` | `1` with Reflect, otherwise `7` | Positive integer from the previous regular batch start. A completed turn or accepted evaluation checks the deadline. Full daily Reflect batches allow up to two catch-up batches before the next deadline. |
 | `max_candidates_per_batch` | `10` | Positive integer. Shared across new drafts and revisions in the enrolled project or home scope. |
@@ -525,6 +526,26 @@ inherits periodic Improve when `periodic_review` is omitted.
   external patch or to authorize a specific linked source independently.
   `learning.py rollback PROJECT --linked LESSON_ID` reverses an eligible
   linked Reflect publication.
+
+### Follow-up comparisons
+
+To allow comparison of future tasks on an already approved strict Learning
+scope, set `"followup_comparisons": true` inside `automation` and run
+`learning.py enable PROJECT` again. Leave it out to keep the current policy.
+This permission covers a redacted task, approved versions of its instructions
+and text-only answers for blind grading on the approved model route. The
+ceiling per journal over a rolling 24 hours is **four model calls and 512,000
+input bytes**. It limits work, not the provider's bill. The optional benefit
+judge has its own purpose and budget.
+
+The scope must allow sessions, reuse tracking, Reflect, background work and
+comparison with `ab_before_apply: true`. The setting never enables full task
+retention, tools or publication. Remove the setting or set it to `false`
+and re-enable to withdraw. A new approval starts a new window, even for
+the same settings. The automatic preset remains unchanged.
+
+At this stage the scheduled worker only records the [publication boundary](continuous-outcomes.md#follow-up-window)
+in the shared Learning journal. It does not sample a task or call a model.
 
 ### Optional benefit judge
 

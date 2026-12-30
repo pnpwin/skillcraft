@@ -309,7 +309,7 @@ def current_assessment(db, config, *, candidates=()):
               'controlled_comparison': 'not_measured', 'interval': 'wilson_95'}
     if not enabled(config) or not installed(db):
         return dict(result, status='disabled' if not enabled(config) else 'unavailable')
-    from scripts import learning_benefit_store
+    from scripts import learning_benefit_store, learning_followup
     from scripts.learning_automation import benefit_budget
     from scripts.learning_benefit_evidence import reflect_reviews
 
@@ -319,6 +319,7 @@ def current_assessment(db, config, *, candidates=()):
     for key, checks in reflect_reviews(db, config, candidates, tasks).items():
         reviews.setdefault(key, []).extend(checks)
     result['judge'] = learning_benefit_store.status(db, benefit_budget(config['automation']))
+    result['followup_comparisons'] = learning_followup.status(db, config)
     if result['judge']['enabled'] and config.get('hermes') and config['automation']['ab_before_apply']:
         result['judge']['unavailable'] = 'hermes_profile_requires_ab_before_apply_false'
     for group in tasks:

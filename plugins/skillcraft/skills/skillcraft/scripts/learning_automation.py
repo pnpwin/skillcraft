@@ -88,6 +88,9 @@ def selection_mode(raw):
 
 
 PERMISSIONS = ('capture', 'background', 'comparison', 'publication')
+# One text-only comparison (up to three solvers and one blind grader).
+# Seal the limits with the grant so an upgrade cannot silently raise them.
+FOLLOWUP_LIMITS = {'max_calls_24h': 4, 'max_input_bytes_24h': 512_000}
 
 
 def permission_settings(value):
@@ -183,7 +186,7 @@ def parse_automation(raw):
     defaults = raw.get('defaults', {})
     if not isinstance(value, dict) or not isinstance(defaults, dict):
         raise ValueError('automation must be an object')
-    flags = {'create', 'improve', 'auto_apply', 'reflect', 'ab_before_apply'}
+    flags = {'create', 'improve', 'auto_apply', 'reflect', 'ab_before_apply', 'followup_comparisons'}
     for section in CONTINUOUS_DEFAULTS:
         if section in value:
             options(value, section)
@@ -203,7 +206,8 @@ def parse_automation(raw):
               'cases': {}, 'harnesses': defaults.get('harnesses', {}),
               **value}
     if any(type(policy[key]) is not bool for key in flags if key in policy):
-        raise ValueError('automation.create, improve, auto_apply, reflect and ab_before_apply must be booleans')
+        raise ValueError('automation.create, improve, auto_apply, reflect, ab_before_apply and '
+                         'followup_comparisons must be booleans')
     if policy.get('reflect') and not (policy['create'] or policy['improve']):
         raise ValueError('automation.reflect requires create or improve')
     if any(type(policy[key]) is not int or policy[key] < 1
@@ -372,6 +376,8 @@ def automation_approval(config, *, recheck=None):
     if recheck and 'binary' in codex:
         recheck()
     result = {'cases': cases, 'binary': describe(codex['binary']) if 'binary' in codex else None}
+    if automation.get('followup_comparisons') is True:
+        result['followup_comparisons'] = dict(FOLLOWUP_LIMITS)
     periodic = automation.get('periodic_review')
     # Existing owner approvals bind the authored policy and its runner.
     # An inherited schedule adds no new runner, optimizer, or case inputs.
