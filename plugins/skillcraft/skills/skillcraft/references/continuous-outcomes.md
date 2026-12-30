@@ -559,7 +559,9 @@ For Hermes, the project can prioritize an independently checked failure
 received through automatic sync. Both message references must belong to
 the same enrolled profile. The check must match the source, version and
 input. A linked correction can invalidate a pass. A read alone counts as
-unmeasured. An older copy without an automatic sync record needs another
+unmeasured. Multiple distinct checked inputs on one turn cannot assign
+a regression to any one of their families. An independent failure still
+raises a signal. An older copy without an automatic sync record needs another
 permitted automatic sync before it can establish a checked failure.
 Manual imports may retract expired evidence. They cannot give a new check
 priority, even if the turn was synced automatically in the past.

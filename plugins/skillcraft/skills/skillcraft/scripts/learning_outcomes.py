@@ -124,11 +124,10 @@ def _mirror_facts(db):
         key = row['attempt'], row['source_id'], row['version']
         fact = checked.setdefault(key, {'verdicts': set(), 'verified': True, 'native_failure': False})
         fact['verdicts'].add(row['status'])
-        fact.setdefault(row['origin'], set()).add((row['family'], row['literal'], row['normalized']))
+        fact.setdefault('inputs', set()).add((row['family'], row['literal'], row['normalized']))
         fact['native_failure'] |= row['origin'] == 'artifact' and row['status'] == 'failure'
     for fact in checked.values():
-        tasks = fact.pop('task_check', None)
-        identities = fact.pop('artifact', None) or tasks
+        identities = fact.pop('inputs')
         if len(identities) == 1:
             (fact['family'], fact['literal'], fact['input']), = identities
         else:

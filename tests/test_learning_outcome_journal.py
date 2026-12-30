@@ -839,6 +839,34 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(result['signals'], ['independently_checked_failure'])
             self.assertEqual(result['matched_families'], 0)
 
+    def test_auto_priority_never_lends_a_task_correction_to_a_passing_artifact(self):
+        from scripts import learning_journal as journal
+
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 'previous', 'prior')
+        learning.import_hermes(self.project, profile, completed_session='previous', automatic=True)
+        old = self.loaded[0]['snapshot_hash']
+        source = Path(self.loaded[0]['path'])
+        source.write_text(source.read_text() + 'Revised.\n')
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+        bindings = {'one': self.loaded[0]['snapshot_hash']}
+        for session in ('a', 'b'):
+            config = self.checked_profile_turn(profile, session, session)
+            key = ('hermes', session, 'work')
+            facts = {'family': 'separate', 'input': 'other-' + session, 'output': 'd' * 64, 'checks': ['verified']}
+            receipt = {'bindings': bindings, 'writer': 'write', 'tools': ['write'], 'events': ['write'],
+                       'result': facts, 'corrected': True}
+            with learning.connection(config) as db:
+                db.execute("INSERT INTO task_checks VALUES(?,?,?,?,?,'verified',?)",
+                           (*key, config['fingerprint'], '{}', json.dumps(receipt)))
+                journal._verdicts(db, journal._keys(db, config, key)[1], key, bindings)
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        result = self.priority(previous=old)
+        self.assertFalse(result['risk'])
+        self.assertFalse(result['signals'])
+        self.assertEqual(result['matched_families'], 0)
+        self.assertEqual(result['active']['loaded_turns'], 2)
+
     def test_auto_mirror_folds_checked_inputs_without_discarding_deliveries(self):
         profile = self.profile('first')
         for session in ('s', 'different'):
