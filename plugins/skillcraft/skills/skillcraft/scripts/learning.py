@@ -2162,6 +2162,9 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             if imported_sessions:
                 from scripts.learning_followup_holdout import link_imported_sessions
                 link_imported_sessions(db, hermes, imported_sessions)
+                if counts['imported'] or counts.get('observations'):
+                    from scripts.learning_followup_hermes import mark_import
+                    mark_import(db, target)
             if automatic and 'model_steps' in source_tables:
                 completed_steps = hermes.execute("""
                     SELECT s.turn, s.steps FROM model_steps s

@@ -313,23 +313,29 @@ class SampleTests(SampleFixture):
 
 
 class ProfileSampleTests(SampleFixture):
-    def _import_correction(self, profile, name, reference):
+    def _import_correction(self, profile, name, reference, *, automatic=True):
         for turn, prompt, answer, target in [
                 ('quote', reference, 'Done.', None),
                 ('later', 'Return the middle label in the chart.', 'elm', None),
                 ('feedback', 'Correction: the answer should be a plain list.', 'OK.', 'later')]:
             self.send('shared', prompt, client='hermes', profile=profile, turn=name + turn, answer=answer,
                       target=name + target if target else None, start=None)
-            result = self.sync(profile, session='shared')
+            result = self.sync(profile, session='shared' if automatic else None, automatic=automatic)
         self.assertEqual(result['imported'], 1)
         self.assertEqual(result['observations'], 1)
 
     def test_import_while_source_turn_is_unfinished_disqualifies_unverified_task(self):
+        self._overlapping_import(automatic=True)
+
+    def test_manual_import_while_source_turn_is_unfinished(self):
+        self._overlapping_import(automatic=False)
+
+    def _overlapping_import(self, *, automatic):
         profile = self.enroll()
         self.open_window()
         started = time.time_ns() // 1_000_000
         learning.observe(self.project, 'codex', 'chosen', 'first', 'user', REQUEST, [], defer_feedback=True)
-        self._import_correction(profile, 'during', 'Copy of the prompt: ' + REQUEST)
+        self._import_correction(profile, 'during', 'Copy of the prompt: ' + REQUEST, automatic=automatic)
         self.send('chosen', send_user=False, start=started)
         self.assertEqual(self.assess()['ready'], 0)
         self.send('fresh', 'Sort these colors: white, red.', answer='red, white')
@@ -353,6 +359,20 @@ class ProfileSampleTests(SampleFixture):
             rows = db.execute("SELECT * FROM observations WHERE session='shared'").fetchall()
             self.assertEqual(len(rows), 2)
             self.assertEqual([r['turn'] for r in _without_holdout(db, rows, [])], ['ordinary-later'])
+            from scripts import learning_history as history
+
+            for name in ('ordinary-', 'held-'):
+                for native in (True, False):
+                    key = name + 'later'
+                    turn = dict(id=key if native else 'archived', user='Return the middle label in the chart.',
+                                assistant='elm', live_turn=None if native else key)
+                    sessions = [dict(session='shared', harness='hermes', history_profile='b' * 64, turns=[turn])]
+                    selected = [turn['id']]
+                    expected = int(name == 'ordinary-')
+                    with self.subTest(name=name, native=native):
+                        rows, _ = history._observations_for(self.config, db, sessions, selected, True)
+                        self.assertEqual(len(rows), expected)
+                        self.assertEqual(len(history._repeated_evidence(self.config, db, sessions, selected)), expected)
 
     def test_duplicate_import_repairs_missing_link_without_new_observations(self):
         from unittest.mock import patch

@@ -1493,6 +1493,13 @@ def _excluded_turn(db, root, session, turns):
                for turn in set(turns))
 
 
+def _reserved_history(withheld, session):
+    """Check all exchanges, even when only a later continuation was selected."""
+    return withheld and any(withheld(
+        session.get('harness', 'codex'), session['session'], (turn.get('user'), turn.get('assistant')),
+        turn=turn.get('live_turn') or turn['id']) for turn in session['turns'])
+
+
 def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=None, root=None, skipped=None):
     """Keep exact durable owner rules and selected context with native provenance."""
     from scripts.learning_followup_holdout import protected
@@ -1505,8 +1512,7 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
     heldout_ids, heldout_prompts = _holdout_terms(holdout)
     kept_holdout = sorted(holdout_identities(holdout))
     for session in sessions:
-        held_session = withheld and withheld(session.get('harness', 'codex'), session['session'],
-                                             (t.get(role) for t in session['turns'] for role in ('user', 'assistant')))
+        held_session = _reserved_history(withheld, session)
         previous = None
         for turn in session['turns']:
             turn_id = turn['id']
@@ -1541,7 +1547,8 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
                             or (excluded and (not bindings or set(excluded).intersection(bindings)))):
                         blocked = 'excluded_or_unproven'
                     elif (held_session or (holdout and _matches_holdout(control_fields, heldout_ids, heldout_prompts))
-                          or (withheld and withheld(session.get('harness', 'codex'), session['session'], control_fields))):
+                          or (withheld and withheld(session.get('harness', 'codex'), session['session'], control_fields,
+                                                    turn=turn.get('live_turn') or turn_id))):
                         blocked = 'protected'
                     if blocked:
                         skipped[blocked] = skipped.get(blocked, 0) + 1
@@ -1947,8 +1954,7 @@ def _repeated_evidence(config, db, sessions, turn_ids):
         raise ValueError('A selected turn is missing or incomplete in the selected native sessions')
 
     evidence = []
-    held_sessions = {id(s) for s in sessions if withheld and withheld(
-        s.get('harness', 'codex'), s['session'], (t.get(role) for t in s['turns'] for role in ('user', 'assistant')))}
+    held_sessions = {id(s) for s in sessions if _reserved_history(withheld, s)}
     for turn_id, (session, turn) in selected.items():
         session_id = session['session']
         harness = session.get('harness', 'codex')

@@ -96,13 +96,6 @@ def _reason(db, config, row, window, started):
     if db.execute("SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
                   (row['user_seq'], row['case_key'])).fetchone():
         return 'overlap'
-    # A profile import during this turn could already have used the task
-    # before reservation. Its empty shared stubs cannot prove independence.
-    if row['answer_seq'] > row['user_seq'] + 1 and db.execute("""
-            SELECT 1 FROM messages WHERE seq>? AND seq<? AND harness='hermes'
-              AND excerpt IS NULL AND case_key IS NULL LIMIT 1""",
-            (row['user_seq'], row['answer_seq'])).fetchone():
-        return 'overlap'
     return None
 
 
@@ -144,6 +137,10 @@ def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, 
     reason = _reason(source, config, row, window, started)
     if shared['user_seq'] <= window['after_seq'] or (received_ms is not None and received_ms <= window['opened_ms']):
         reason = 'not_a_new_session'
+    if not reason and _exists(db, 'followup_last_import') and db.execute(
+            "SELECT 1 FROM followup_last_import WHERE through_seq>=? OR imported_ms>=?",
+            (shared['user_seq'], received_ms)).fetchone():
+        reason = 'overlap'
     if not reason and original is not None and db.execute(
             "SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
             (shared['user_seq'], row['case_key'])).fetchone():

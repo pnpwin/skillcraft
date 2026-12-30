@@ -413,9 +413,10 @@ second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
 approval and the matching mirror. To detect a repeat of an earlier Hermes
 import, it checks the request fingerprint in the approved original profile.
-If a Hermes import writes message stubs between a request and its answer,
-Learning skips that comparison. The stubs cannot rule out overlapping work.
-If it cannot establish independence, the task stays out of comparisons.
+If a manual or automatic Hermes import adds feedback or observations
+between a request and reservation of its answer, Learning skips that
+comparison. It keeps only the latest import time and message sequence
+for this check. Existing selections keep their original boundary.
 The status shows counts only.
 
 - `reserved` counts provisional tasks withheld from training on capture.

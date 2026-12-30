@@ -61,6 +61,20 @@ def remember(db, config, profile, key, seq, role, started):
                    (started if type(started) is int and 0 < started < 2**63 else None, seq))
 
 
+def mark_import(db, config):
+    """An import may train on related feedback before a pending answer is reserved.
+
+    Both import modes write feedback. Only automatic imports leave message
+    stubs. Keep a single boundary, independent of message retention.
+    """
+    if (_exists(db, 'followup_publications') and (identity := grant(config))
+            and db.execute("SELECT 1 FROM followup_publications WHERE grant_id=?", (identity,)).fetchone()):
+        db.execute("""CREATE TABLE IF NOT EXISTS followup_last_import (
+            id INTEGER PRIMARY KEY CHECK(id=1), through_seq INTEGER NOT NULL, imported_ms INTEGER NOT NULL)""")
+        db.execute("""INSERT OR REPLACE INTO followup_last_import
+                      SELECT 1,coalesce(max(seq),0),? FROM messages""", (time.time_ns() // 1_000_000,))
+
+
 def sync(db, config, hermes, profile, session):
     """The only selection belongs to the project, in the same commit as its verified mirror."""
     if not session or not grant(config) or not _exists(hermes, 'followup_starts'):
