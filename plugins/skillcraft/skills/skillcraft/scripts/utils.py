@@ -134,7 +134,7 @@ def tree_hash(path, *, recheck=None, read_file=None):
     return h.hexdigest()
 
 
-def copy_tree(source, target, *, skill=False, readonly=False):
+def copy_tree(source, target, *, skill=False, readonly=False, recheck=None):
     source, target = Path(source).resolve(), Path(target).resolve()
     if target == source or source in target.parents:
         raise ValueError('Copy destination cannot be inside source')
@@ -152,10 +152,12 @@ def copy_tree(source, target, *, skill=False, readonly=False):
                 continue
             src, dst = Path(directory) / name, target / rel / name
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if recheck is not None:
+                recheck()
             shutil.copy2(src, dst)
             if readonly:
                 dst.chmod(0o555 if os.access(src, os.X_OK) else 0o444)
-    return tree_hash(target)
+    return tree_hash(target, recheck=recheck)
 
 
 def safe_id(value):

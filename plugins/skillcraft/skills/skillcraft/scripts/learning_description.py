@@ -258,12 +258,13 @@ def _probes(splits, name, *, generated=False):
 
 
 def _measure(config, name, skill, rows, workspace, harness, models, repeats, timeout, guard, fixtures):
+    from scripts.inputs import recheck_input
     from scripts.learning_candidates import _evaluation_hash
     from scripts.run_eval import run_eval
 
     require_model_consent()
     guard()
-    version = _evaluation_hash(skill)
+    version = _evaluation_hash(skill, recheck=recheck_input)
     with approved_runner(config, harness, models, skill_name=name):
         contexts = {row['id']: row['_context'] for row in rows if '_context' in row}
         batch = [{k: v for k, v in row.items() if k != '_context'} for row in rows]
@@ -279,7 +280,7 @@ def _measure(config, name, skill, rows, workspace, harness, models, repeats, tim
         raise ValueError('Selection follow-up context changed')
     manifest = read_json(workspace / 'manifest.json')
     if (summary.get('controlled') is not True or summary.get('errors') != 0
-            or summary.get('valid') != repeats * len(rows) or _evaluation_hash(skill) != version
+            or summary.get('valid') != repeats * len(rows) or _evaluation_hash(skill, recheck=recheck_input) != version
             or manifest['snapshot_hash'] != version or manifest.get('fixture_hashes') != fixtures
             or not manifest.get('selection_entry_hash')):
         raise ValueError('Incomplete or uncontrolled native selection comparison')
@@ -410,10 +411,11 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                     or source_identity(latest, settings) != (live, False)
                     or tree_hash(live, recheck=reader.check) != expected):
                 raise ValueError('Selection target or policy changed')
-        if config.get('scope') == 'project':
-            _, manifest = _manifest(config['root'])
-            if manifest['pins'].get(name) == live.relative_to(config['root']).as_posix():
-                raise ValueError('A pinned skill cannot be optimized automatically')
+            if config.get('scope') == 'project':
+                reader.check()
+                _, manifest = _manifest(config['root'])
+                if manifest['pins'].get(name) == live.relative_to(config['root']).as_posix():
+                    raise ValueError('A pinned skill cannot be optimized automatically')
 
     guard()
     guard_model_input(lambda _: guard())
@@ -426,9 +428,9 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     state = config['state']
     directory = Path(mkdtemp(prefix='selection-', dir=directory))
     current = directory / 'source' / name
-    if copy_tree(live, current) != version:
-        raise ValueError('Selection source changed during snapshot')
     with input_reader(config, db) as reader:
+        if copy_tree(live, current, recheck=reader.check) != version:
+            raise ValueError('Selection source changed during snapshot')
         protected = holdout_resource_guard(config, recheck=reader.check)
     patterns = settings.get('editable', EDITABLE)
     text = selected_files(current, patterns, (), limits=['SKILL.md'], owner_source=live,

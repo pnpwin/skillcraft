@@ -461,6 +461,12 @@ class PeriodicReviewTest(unittest.TestCase):
     def test_temporarily_missing_validation_fixture_keeps_the_same_review(self):
         self.interrupt_inputs('missing')
 
+    def test_withdrawal_between_runner_fixture_copies_resumes_the_audit(self):
+        self.interrupt_inputs('runner')
+
+    def test_interrupted_launch_does_not_seal_an_incomplete_benchmark(self):
+        self.interrupt_inputs('launch')
+
     def interrupt_inputs(self, point):
         from scripts import learning_dispatch
         from scripts.learning_scheduler_registry import InspectionStopped
@@ -498,7 +504,7 @@ class PeriodicReviewTest(unittest.TestCase):
             if held.exists():
                 after.append('copy')
             result = copy(src, dst, **kwargs)
-            if point == 'copy' and watched.exists():
+            if (point == 'copy' or point == 'runner' and 'audit-codex' in dst.parts) and watched.exists():
                 watched.rename(held)
             return result
 
@@ -514,20 +520,29 @@ class PeriodicReviewTest(unittest.TestCase):
                 watched.rename(held)
             db.set_trace_callback(trace)
             try:
-                with patch.object(Path, 'read_bytes', observe), patch.object(shutil, 'copy2', copying):
+                with patch.object(Path, 'read_bytes', observe):
                     return prepare(*args)
             finally:
                 db.set_trace_callback(None)
 
+        def before_launch(*args, **kwargs):
+            if watched.exists():
+                watched.rename(held)
+            raise InspectionStopped
+
         with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
               patch.object(periodic, 'review_inputs', side_effect=selected),
-              patch('scripts.learning_periodic_evaluation.run_quality') as run,
+              patch.object(shutil, 'copy2', copying),
+              patch('scripts.run_quality_eval.run_model', side_effect=before_launch) as launch,
+              patch('scripts.learning_periodic_evaluation.render_quality_review'),
               self.assertRaises(InspectionStopped)):
             periodic.run_review(config, db, 1)
-        run.assert_not_called()
+        self.assertEqual(launch.call_count, int(point == 'launch'))
         self.assertTrue(held.exists())
         self.assertEqual(after, [])
-        self.assertFalse(list(cohort.parent.rglob('evals.json')))
+        self.assertFalse(list(cohort.parent.rglob('benchmark.json')))
+        if point not in {'runner', 'launch'}:
+            self.assertFalse(list(cohort.parent.rglob('evals.json')))
         self.assertEqual(frozen, cohort.read_bytes())
         held.rename(watched)
         self.assertEqual('audited', self.review(1)['items'][0]['status'])

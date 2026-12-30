@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.runtime import add_runtime_args, profile_settings, run_model
+from scripts.inputs import recheck_input
 from scripts.harness import harness_metadata, model_ref, parse_harness_args
 from scripts.compliance import require_standard, assess
 from scripts.utils import copy_tree, digest, load_evals, read_json, safe_id, snapshot_fixtures, write_json
@@ -54,7 +55,7 @@ def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=18
         judge_profile = fixed_judge_profile
     skill_id = safe_id(skill.name)
     snapshot = workspace / 'snapshots' / skill_id
-    snapshot_hash = copy_tree(skill, snapshot, skill=True, readonly=True)
+    snapshot_hash = copy_tree(skill, snapshot, skill=True, readonly=True, recheck=recheck_input)
     write_json(workspace / 'compliance.json', assess(snapshot, harness=harness))
     if historical_baseline is None:
         require_standard(snapshot)
@@ -68,6 +69,7 @@ def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=18
         # without staging the package's procedure, scripts or other resources.
         from scripts.utils import FRONTMATTER, tree_hash
 
+        recheck_input()
         header = FRONTMATTER.match((snapshot / 'SKILL.md').read_text(encoding='utf-8'))
         if not header:
             raise ValueError('Selection needs a valid native skill header')
@@ -75,7 +77,7 @@ def run_eval(skill, evals, workspace, model, *, repeats=3, workers=1, timeout=18
         entry.mkdir(parents=True)
         (entry / 'SKILL.md').write_text(header[0].rstrip() + '\n\nSelection recorded. Stop here.\n',
                                         encoding='utf-8')
-        projection['selection_entry_hash'] = tree_hash(entry)
+        projection['selection_entry_hash'] = tree_hash(entry, recheck=recheck_input)
     selection = harness_metadata(harness)
     write_json(workspace / 'manifest.json', {'schema_version': 1, 'kind': 'trigger', 'skill_id': skill_id, **selection,
                'snapshot_hash': snapshot_hash, **projection, 'model': model, 'evals': rows, 'repeats': repeats, 'timeout_seconds': timeout,

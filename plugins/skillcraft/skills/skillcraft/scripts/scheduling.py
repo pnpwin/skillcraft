@@ -48,9 +48,9 @@ def bounded_dispatch(jobs, execute, *, workers, threshold, persist):
                 try:
                     outcome = future.result()
                 except Exception as error:
-                    from scripts.learning_dispatch import Deferred
+                    from scripts.learning_dispatch import VALIDATION_PAUSES
 
-                    if isinstance(error, Deferred):
+                    if isinstance(error, VALIDATION_PAUSES):
                         states[key] = {'status': 'planned'}
                         save()
                         raise

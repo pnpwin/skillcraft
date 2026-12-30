@@ -140,6 +140,9 @@ def prepared(folder, run_id=None, *, original=None, state=None):
     return not promoted or rejected_handoff(folder, saved, record)
 
 
+VALIDATION_PAUSES = (Deferred, registry.InspectionStopped)
+
+
 class PartialValidation(ValueError):
     """Keep an issued comparison for review without scheduling a replay."""
 
@@ -158,6 +161,12 @@ def validation_workspace(workspace):
     """Retain partial A/B results and free only an unissued workspace for retry."""
     try:
         yield
+    except registry.InspectionStopped:
+        # A stopped input check is not an evaluator error. Leave issued
+        # requests in place and retry only a proven unsubmitted comparison.
+        if workspace.exists() and validation_unissued(workspace):
+            workspace.rename(workspace.with_name('.unsubmitted-' + uuid.uuid4().hex))
+        raise
     except Deferred as pause:
         if pause.reason != 'opencode_unavailable':
             raise

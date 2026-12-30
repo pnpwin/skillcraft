@@ -227,7 +227,7 @@ def _revision_snapshot(source: Path, proposal: Path, destination: Path) -> None:
         shutil.copy2(item, target)
 
 
-def _evaluation_hash(path: Path) -> str:
+def _evaluation_hash(path: Path, *, recheck: Callable[[], None] | None = None) -> str:
     """Match utils.copy_tree(skill=True)'s projected hash, without optional YAML."""
     excluded = {".git", "node_modules", ".venv", "__pycache__", ".DS_Store"}
     root = _real_directory(path, "skill_snapshot")
@@ -244,6 +244,8 @@ def _evaluation_hash(path: Path) -> str:
             continue
         if len(parts) > 1 and parts[0] in {"evals", "tests"}:
             continue
+        if recheck is not None:
+            recheck()
         digest.update(relative.as_posix().encode() + b"\0" + item.read_bytes() + b"\0")
     return digest.hexdigest()
 

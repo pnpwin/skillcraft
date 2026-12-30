@@ -101,8 +101,10 @@ def guard_independent_inputs(config, roles, holdout_prompts, *, recheck=None):
                     raise ValueError('Training fixtures overlap an approved holdout')
         if recheck is not None:
             recheck()
-        for relative, content in _snapshot_skill(role['snapshot']).items():
+        for relative, content in _snapshot_skill(role['snapshot'], recheck=recheck).items():
             text = ' ' + re.sub(r'\W+', ' ', content.casefold()).strip() + ' '
+            if recheck is not None:
+                recheck()
             if (digest(role['snapshot'] / relative) in holdout_hashes
                     or protected(role['live'] / relative, content.encode('utf-8'))
                     or any(f' {prompt} ' in text for prompt in holdout_prompts if prompt)):

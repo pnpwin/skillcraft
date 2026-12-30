@@ -1,7 +1,26 @@
 """Versioned, explicit input destinations; legacy paths retain their basename."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 import shutil
 import unicodedata
+
+_input_check = ContextVar('evaluation_input_check', default=None)
+
+
+@contextmanager
+def checking_inputs(check):
+    """Propagate a cheap approval check into the evaluator and its executor threads."""
+    token = _input_check.set(check)
+    try:
+        yield
+    finally:
+        _input_check.reset(token)
+
+
+def recheck_input():
+    if check := _input_check.get():
+        check()
 
 
 class InputUnavailable(ValueError):
@@ -51,6 +70,8 @@ def input_specs(items, base=None):
 
 def copy_inputs(items, target, *, base=None, readonly=False, recheck=None):
     from scripts.utils import digest
+    if recheck is None:
+        recheck = _input_check.get()
     specs = input_specs(items, base)
     target = Path(target).resolve()
     result = []

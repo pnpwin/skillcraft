@@ -245,7 +245,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
         git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
         subprocess.run(['git', 'init', '--quiet', '--template=', str(directory)], env=git_env,
                        check=True, capture_output=True, timeout=15)
-    from scripts.inputs import copy_inputs
+    from scripts.inputs import copy_inputs, recheck_input
     input_manifest = copy_inputs(files, directory / 'inputs')
     fixture_hashes = {entry['destination']: entry['sha256'] for entry in input_manifest}
     write_json(output / 'input-manifest.json', {'schema_version': 1, 'transport_version': 2, 'files': input_manifest})
@@ -254,7 +254,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     if skill:
         skill_id = safe_id(skill_id or Path(skill).name)
         installed = directory / SKILL_ROOT / skill_id
-        installed_hash = copy_tree(skill, installed, skill=True, readonly=True)
+        installed_hash = copy_tree(skill, installed, skill=True, readonly=True, recheck=recheck_input)
     if expected_entry_hash is not None and (mode != 'trigger' or attach or preparation or profile
                                             or installed_hash != expected_entry_hash
                                             or fixture_hashes != expected_fixtures):
@@ -269,8 +269,10 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     from scripts.preparation import prepare_fixture
     try:
         preparation_evidence = prepare_fixture(directory, cli_state, preparation or [], output)
-        if any(digest(directory / 'inputs' / name) != expected for name, expected in fixture_hashes.items()):
-            raise ValueError('Preparation changed an input fixture')
+        for name, expected in fixture_hashes.items():
+            recheck_input()
+            if digest(directory / 'inputs' / name) != expected:
+                raise ValueError('Preparation changed an input fixture')
     except (OSError, ValueError, TypeError, KeyError) as error:
         result = {'schema_version': 1, **selection, 'status': 'preparation_error', 'error': str(error), 'triggered': None,
                   'execution_directory': str(directory), 'fixtures': fixture_hashes, 'profile': settings}
@@ -311,6 +313,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
                 'system': system, 'steps': settings['steps'],
                 'permissions': permissions + [{'action': 'subagent', 'resource': '*', 'effect': 'deny'}]}
         write_json(directory / '.opencode' / 'opencode.json', config)
+    recheck_input()
     request = {
         'schema_version': 1, 'operation': operation, **selection, 'directory': str(directory), 'output': str(output),
         'prompt': prompt, 'model': model_config, 'agent': agent, 'timeout_seconds': timeout,
