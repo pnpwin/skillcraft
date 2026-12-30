@@ -9,7 +9,7 @@ from scripts import learning
 from scripts.learning_followup import grant
 from scripts.learning_journal import _digest, _metadata
 from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, observation_kind
-from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped, WorkerInspection
 
 
 def _exists(db, name):
@@ -237,7 +237,7 @@ def pending(db, identity):
 def _decisions(reader, config, identity):
     samples = pending(reader, identity)
     if not samples:
-        return []
+        return None
     held = _protected_examples(config, reader)
     updates = []
     selected = set()
@@ -258,17 +258,23 @@ def _decisions(reader, config, identity):
     return updates
 
 
-def prepare(db, reader, config, identity, unchanged):
+def prepare(db, approved, config, identity, unchanged):
     """Rebuild outside the write transaction if another commit overlaps selection."""
     try:
         # A live client can finish two more journal transactions after its
         # answer. Never commit across a change to the protected examples.
         for _ in range(3):
+            # Profile checks belong to just this snapshot, including when
+            # we confirm readiness without changing any status.
+            reader = WorkerInspection(db, approved)
             revision = reader.execute("PRAGMA data_version").fetchone()[0]
             updates = _decisions(reader, config, identity)
-            if not updates:
+            if updates is None:
                 return True
-            reader.begin_immediate()
+            if updates:
+                reader.begin_immediate()
+            else:
+                reader.execute("BEGIN")
             if reader.execute("PRAGMA data_version").fetchone()[0] == revision:
                 break
             db.rollback()

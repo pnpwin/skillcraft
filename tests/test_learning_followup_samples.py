@@ -373,6 +373,12 @@ class ProfileSampleTests(SampleFixture):
         self.assertEqual(self.status()['ready'], 0)
 
     def test_withdrawal_between_profile_read_and_shared_commit(self):
+        self._withdraw_before_result(ready=False)
+
+    def test_withdrawal_before_confirming_a_ready_task(self):
+        self._withdraw_before_result(ready=True)
+
+    def _withdraw_before_result(self, *, ready):
         from unittest.mock import patch
         from scripts import learning_followup_hermes as hermes
 
@@ -380,6 +386,8 @@ class ProfileSampleTests(SampleFixture):
         self.open_window()
         self.send('same', client='hermes', profile=profile)
         self.sync(profile)
+        if ready:
+            self.assertEqual(self.assess()['ready'], 1)
         original = hermes.original_request
 
         def withdraw(*args, **kwargs):
@@ -389,10 +397,35 @@ class ProfileSampleTests(SampleFixture):
             return answer
 
         with patch.object(hermes, 'original_request', side_effect=withdraw) as read:
-            self.assess()
+            status = self.assess()
             read.assert_called_once()
-        self.assertEqual(self.status()['ready'], 0)
+        self.assertFalse(status.get('ready'))
+        if not ready:
+            self.assertEqual(self.status()['ready'], 0)
         self.assertEqual(self.assess()['ready'], 0)
+
+    def test_retry_uses_the_second_snapshot_of_both_journals(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_hermes as hermes
+
+        profile = self.enroll()
+        self.open_window()
+        self.send('same', client='hermes', profile=profile)
+        self.sync(profile)
+        original = hermes.original_request
+
+        def append(*args, **kwargs):
+            text = original(*args, **kwargs)
+            if read.call_count == 1:
+                for harness, home in [('hermes', profile), ('codex', None)]:
+                    learning.observe(self.project, harness, 'other', 'later', 'user', 'Unrelated activity.', [],
+                                     hermes_home=home)
+            return text
+
+        with patch.object(hermes, 'original_request', side_effect=append) as read:
+            report = self.assess()
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(report.get('ready'), 1)
 
     def enroll(self, name='test', *, automatic=True):
         from types import SimpleNamespace

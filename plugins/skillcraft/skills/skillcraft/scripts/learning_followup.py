@@ -135,7 +135,7 @@ def refresh(config, db, *, reload_config):
         if events:
             from scripts.learning_followup_samples import prepare
             with checking_inputs(reader.check):
-                if not prepare(db, reader, current, identity, unchanged):
+                if not prepare(db, approved, current, identity, unchanged):
                     return {'status': 'deferred'}
         return status(reader, current)
     except (InspectionStopped, EnrollmentUnavailable, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
