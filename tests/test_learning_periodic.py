@@ -476,6 +476,42 @@ class PeriodicReviewTest(unittest.TestCase):
     def test_missing_approved_dataset_during_runner_consent_does_not_seal_a_result(self):
         self.interrupt_inputs('missing-at-consent')
 
+    def test_explicit_review_identifies_a_missing_dataset_without_claiming_approval_changed(self):
+        self.publish('Use the word correct.')
+        self.interrupt_audit(1)
+        (self.project / 'train.json').unlink()
+        item, = self.review(1)['items']
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('train.json', item['reason'])
+        self.assertEqual(self.quality_calls, [])
+
+    def test_absent_approved_dataset_inside_live_skill_pauses_instead_of_finishing_as_an_edit(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        proposal = self.home / 'proposal'
+        proposal.mkdir()
+        shutil.copy2(self.project / 'train.json', proposal / 'train.json')
+        self.publish('Use the word correct.')
+        dataset = self.live / 'train.json'
+        skills = self.policy['skills'] = self.policy['automation'].pop('cases')
+        skills['fixture-skill']['train'] = dataset.relative_to(self.project).as_posix()
+        self.enroll()
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        dataset.rename(self.home / 'withheld')
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch('scripts.learning_periodic_evaluation.run_quality') as run,
+              self.assertRaises(InspectionStopped)):
+            periodic.run_review(config, db, 1)
+        run.assert_not_called()
+        (self.home / 'withheld').rename(dataset)
+        self.assertEqual(frozen, cohort.read_bytes())
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(len(self.quality_calls), 1)
+
     def test_interrupted_launch_does_not_seal_an_incomplete_benchmark(self):
         self.interrupt_inputs('launch')
 

@@ -20,7 +20,7 @@ from scripts.learning_periodic_evaluation import evaluate, evaluate_static, revi
 from scripts.learning_periodic_schedule import approval_hash
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
-from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
+from scripts.learning_reflection import _holdout_cases, _without_holdout, approved_cases, collision_roots
 from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _script_ab_attempts, _summary
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped, WorkerInspection
 from scripts.learning_worker import (
@@ -113,7 +113,8 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
     try:
         approved = automation_approval(current, recheck=recheck)
     except (OSError, InputUnavailable) as error:
-        if recheck is not None:
+        from scripts import learning_dispatch
+        if recheck is not None and learning_dispatch.current() is not None:
             raise InspectionStopped from error
         raise
     if approved != config.get('automation_inputs'):
@@ -972,6 +973,11 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         qualification = directory / 'qualification.json'
         if live_hash != latest['after_hash']:
             if not qualification.is_file():
+                # The enrolled train set may live inside the skill. Recheck
+                # missing inputs before treating a different tree as an edit.
+                guard()
+                approved_cases(config, name, {'source_path': str(live)}, require_editable_body=False,
+                               recheck=reader.check)
                 raise ValueError('Active skill changed since selecting the periodic cohort')
             reader.check()
             recovery, _ = load_candidate(candidate_id=read_json(qualification)['candidate_id'],

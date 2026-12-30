@@ -430,6 +430,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     current = directory / 'source' / name
     with input_reader(config, db) as reader:
         if copy_tree(live, current, recheck=reader.check) != version:
+            guard()
             raise ValueError('Selection source changed during snapshot')
         protected = holdout_resource_guard(config, recheck=reader.check)
     patterns = settings.get('editable', EDITABLE)
