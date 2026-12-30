@@ -41,11 +41,15 @@ class _Siginfo(ctypes.Structure):
     ]
 
 
+class _Timebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
 class _Rusage(ctypes.Structure):
     _fields_ = [
         ("uuid", ctypes.c_uint8 * 16),
-        ("user_ns", ctypes.c_uint64),
-        ("system_ns", ctypes.c_uint64),
+        ("user_ticks", ctypes.c_uint64),
+        ("system_ticks", ctypes.c_uint64),
         ("package_idle_wakeups", ctypes.c_uint64),
         ("interrupt_wakeups", ctypes.c_uint64),
         ("pageins", ctypes.c_uint64),
@@ -54,8 +58,8 @@ class _Rusage(ctypes.Structure):
         ("physical_footprint", ctypes.c_uint64),
         ("start_abstime", ctypes.c_uint64),
         ("exit_abstime", ctypes.c_uint64),
-        ("child_user_ns", ctypes.c_uint64),
-        ("child_system_ns", ctypes.c_uint64),
+        ("child_user_ticks", ctypes.c_uint64),
+        ("child_system_ticks", ctypes.c_uint64),
         ("child_package_idle_wakeups", ctypes.c_uint64),
         ("child_interrupt_wakeups", ctypes.c_uint64),
         ("child_pageins", ctypes.c_uint64),
@@ -78,6 +82,15 @@ class Monitor:
             except (OSError, AttributeError) as exc:
                 raise RuntimeError("verification_unavailable: macOS waitid is unavailable; use Python 3.13+") from exc
         try:
+            timebase_info = ctypes.CDLL("/usr/lib/libSystem.B.dylib").mach_timebase_info
+            timebase_info.argtypes = [ctypes.POINTER(_Timebase)]
+            timebase_info.restype = ctypes.c_int
+            scale = _Timebase()
+            if timebase_info(ctypes.pointer(scale)) or not scale.numer or not scale.denom:
+                raise RuntimeError("verification_unavailable: macOS CPU timebase is unavailable")
+            # proc_pid_rusage counts Mach ticks. Convert the limit once so all
+            # samples, including reaped children, add up without rounding.
+            self._max_cpu_ticks = _MAX_CPU_NS * scale.denom // scale.numer
             libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
             self._list = libproc.proc_listpids
             self._list.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
@@ -132,8 +145,8 @@ class Monitor:
             except ProcessLookupError:
                 continue
             peak_sample += sample.resident_bytes
-            waited_cpu += sample.child_user_ns + sample.child_system_ns
-            own_cpu[(pid, sample.start_abstime)] = sample.user_ns + sample.system_ns
+            waited_cpu += sample.child_user_ticks + sample.child_system_ticks
+            own_cpu[(pid, sample.start_abstime)] = sample.user_ticks + sample.system_ticks
         if peak_sample > _MAX_RSS:
             raise _exceeded("resident memory")
         return own_cpu, waited_cpu
@@ -174,7 +187,7 @@ class Monitor:
             # Reaped descendants can already appear in both totals. Taking
             # their maximum avoids counting CPU twice and recovers some work
             # by short-lived processes that were not present in a sample.
-            if active_cpu + max(departed_cpu, waited_cpu) > _MAX_CPU_NS:
+            if active_cpu + max(departed_cpu, waited_cpu) > self._max_cpu_ticks:
                 raise _exceeded("CPU time")
             previous_cpu = sampled_cpu
             _check_scratch(scratch)
