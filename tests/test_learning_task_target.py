@@ -17,7 +17,7 @@ def protect(f, text):
 
 class MissingContextTests(unittest.TestCase):
     def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
-                    early_limit=None, read_only=False, duplicate=False,
+                    early_limit=None, read_only=False, duplicate=False, named=True,
                     description='Process ledger transfers.', extra='', before_send=None):
         f = test_learning_task_review.TaskReviewTests()
         self.addCleanup(f.doCleanups)
@@ -76,6 +76,10 @@ class MissingContextTests(unittest.TestCase):
                     answer['decision'] = second
             elif duplicate:
                 answer['matches'].append(f.skill.name)
+            elif not named:
+                answer.update(matches=[], old_text='', new_text='')
+            if len(calls) == 1:
+                f.first_decision = (prompt, answer)
             output.mkdir(parents=True)
             write_json(output / 'response.txt', answer)
             return {'status': 'completed'}
@@ -96,6 +100,46 @@ class MissingContextTests(unittest.TestCase):
                   patch.object(learning_after_turn, 'MAX_ATTEMPTS_PER_WINDOW', early_limit)):
                 batch()
         return f, calls, before, path.read_text()
+
+    def test_compare_body_lookup_on_the_same_tasks_and_skill(self):
+        catalog = learning_reflection._catalog
+
+        def stop_after_first(*args, **kwargs):
+            result = catalog(*args, **kwargs)
+            # Keep the actual first catalog, but discard eligibility to fetch an omitted body.
+            if kwargs.get('task_gaps') is not None:
+                kwargs['task_gaps'].clear()
+            return result
+
+        def include_immediately(*args, **kwargs):
+            return catalog(*args, **{**kwargs, 'preferred': ('ledger-guide',)})
+
+        with patch.object(learning_reflection, '_catalog', stop_after_first):
+            first, calls, original, unchanged = self.run_unbound()
+        self.assertEqual(calls, [('reflector', False)])
+        self.assertEqual(unchanged, original)
+        self.assertFalse(first.calls)
+
+        with patch.object(learning_reflection, '_catalog', include_immediately):
+            full, calls, before, edited = self.run_unbound()
+        self.assertEqual(calls, [('reflector', True)])
+        self.assertEqual(before, original)
+        self.assertEqual(edited, original.replace(full.old, full.old + ' ' + full.step))
+
+        focused, calls, before, after = self.run_unbound()
+        self.assertEqual(focused.first_decision, first.first_decision)
+        self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+        self.assertEqual((before, after), (original, edited))
+        for fixture in (focused, full):
+            self.assertEqual(fixture.calls, ['review', 'catalog'])
+            self.assertEqual(fixture.lesson()['verification_status'], 'applied_checked')
+
+    def test_omitted_body_and_no_named_target_do_not_authorize_lookup(self):
+        f, calls, before, after = self.run_unbound(named=False)
+        self.assertEqual(calls, [('reflector', False)])
+        self.assertEqual(before, after)
+        self.assertFalse(f.calls)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
 
     def test_suggested_local_skill_gets_one_fresh_decision_and_checked_edit(self):
         f, calls, before, after = self.run_unbound()
