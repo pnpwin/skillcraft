@@ -49,6 +49,23 @@ def verified_receipt(receipt, bindings):
             and facts.get('checks'))
 
 
+def input_representatives(checks):
+    """Resolve all aliases before counting. A later receipt can connect two earlier copies."""
+    aliases = {}
+
+    def representative(key):
+        while key in aliases:
+            key = aliases[key]
+        return key
+
+    for family, value, normalized in checks:
+        literal = representative((family, value))
+        renamed = representative((family, normalized))
+        if literal != renamed:
+            aliases[renamed] = literal
+    return representative
+
+
 def _reconcile_attempts(db, attempts, *, sources=None):
     """Late feedback may invalidate an old pass. It never grants new positive evidence."""
     from scripts.learning_journal import CLIENTS
@@ -56,6 +73,7 @@ def _reconcile_attempts(db, attempts, *, sources=None):
     links = defaultdict(list)
     versions = defaultdict(set)
     clients = defaultdict(set)
+    disputed = set()
     loads = set()
     ambiguous = set()
     retried = set()
@@ -82,6 +100,10 @@ def _reconcile_attempts(db, attempts, *, sources=None):
                 loads.add((key, row['skill'], row['version']))
                 if key in attempts:
                     attempts[key]['owner'] = owner
+            else:
+                disputed.add(key)
+            if row['reason'] in ('missing_snapshot', 'unbound_read'):
+                disputed.add(key)
         if key in attempts and (not links[task] or key != links[task][-1]):
             links[task].append(key)
     revisions = defaultdict(set)
@@ -93,9 +115,7 @@ def _reconcile_attempts(db, attempts, *, sources=None):
     for task, group in links.items():
         for key in group:
             current = attempts[key]
-            if task in ambiguous or len(versions[task]) != 1:
-                current['verdicts'].clear()
-                continue
+            mixed = task in ambiguous or len(versions[task]) != 1
             if sources is not None:
                 # An exact, independently checked failure can still stand alone.
                 # Unknown or mixed clients can never supply either side of a pair.
@@ -103,7 +123,15 @@ def _reconcile_attempts(db, attempts, *, sources=None):
                 client = owner[-1] if owner else None
                 known = client in CLIENTS.get(key[0], ()) and client != 'codex'
                 family = current['family']
-                current['family'] = (owner, family) if family and known and len(clients[task]) == 1 else None
+                current['family'] = (owner, family) if owner and family else None
+                current['matchable'] = known and not mixed and len(clients[task]) == 1
+            if mixed:
+                current['verdicts'].clear()
+                # A later retry on another snapshot cannot invalidate an
+                # independent failure bound to this exact, unambiguous read.
+                if sources is not None and current['native_failure'] and key not in disputed:
+                    current['verdicts'].add('failure')
+                continue
             # Keep each deterministic receipt on its own turn. Only the
             # reporting identity and disqualifying feedback are shared.
             # A prior attempt may have no skill binding, or its source may
@@ -177,6 +205,7 @@ def _attempts(db, config, *, sources=None):
                 continue
             if not attempt['verified']:
                 attempt['family'] = ('checked_task', facts['family'])
+                attempt['literal'] = facts['input']
                 alias = facts.get('normalized_body')
                 attempt['input'] = alias if isinstance(alias, str) and alias else facts['input']
             attempt['verified'] = True
@@ -189,6 +218,11 @@ def _attempts(db, config, *, sources=None):
         loaded = bound
         attempts = {key: a for key, a in attempts.items()
                     if a.get('owner') and attempts[a.get('first_attempt', key)].get('owner')}
+        checked = [a for a in attempts.values() if 'literal' in a and a['verdicts']]
+        representative = input_representatives(
+            ((a['version'], a['family']), a['literal'], a['input']) for a in checked)
+        for a in checked:
+            a['input'] = representative(((a['version'], a['family']), a['literal']))[1]
     return attempts, loaded, coverage
 
 
@@ -235,7 +269,7 @@ def _summarize(db, config, *, sources=None):
         if attempt.get('first_attempt', turn) != turn:
             continue
         name, version, family = (attempt[key] for key in ('name', 'version', 'family'))
-        if family is not None:
+        if family is not None and attempt.get('matchable', True):
             # Fresh checked inputs count independently. Same-input user
             # confirmations can establish repetition across sessions.
             identity = (version, attempt['input']) if attempt['verified'] else turn[:2]
@@ -254,8 +288,8 @@ def _summarize(db, config, *, sources=None):
         identity = (family, original['input']) if family and original['verified'] else (family, *first[:2])
         previous = measured[name, version].get(identity)
         current = {
-            'family': family,
-            'repeated': len(families[name, family]) > 1,
+            'family': family if original.get('matchable', True) else None,
+            'repeated': original.get('matchable', True) and len(families[name, family]) > 1,
             'bad': bool(kinds & {'failure', 'correction'}) or 'first_attempt' in attempt,
             'corrected': 'correction' in kinds,
             'failed': 'failure' in kinds,

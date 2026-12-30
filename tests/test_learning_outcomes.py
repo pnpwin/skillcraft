@@ -197,12 +197,48 @@ class OutcomesTests(JournalFixture):
         self.assertEqual(result['observed_trend'], 'same_observed_first_pass')
         self.assertFalse(result['risk'])
 
-    def test_checked_failure_needs_its_own_source_but_no_previous_client(self):
-        pair = self.turn('direct', NEW, client='codex')
+    def direct_failure(self, session, client='codex_cli'):
+        pair = self.turn(session, NEW, client=client)
         proof = {'provenance': 'native', 'case_id': 'rows', 'skill': 'fixture', 'version': NEW,
                  'input_hash': 'f' * 64, 'artifacts': {'result': 'a' * 64}, 'tool_event_hashes': ['1' * 64]}
         write_observation(self.db, *pair, 'check', 'failure', 'table', 'row',
                           bindings={'fixture': NEW}, case_id='rows', details={'proof': proof})
+
+    def test_unknown_client_replay_is_still_one_direct_failure(self):
+        self.direct_failure('one', 'codex')
+        first = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.direct_failure('two', 'codex')
+        replay = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual((replay['active']['measured_tasks'], replay['active']['loaded_turns']), (1, 2))
+        self.assertEqual(first['signal_hash'], replay['signal_hash'])
+        self.assertTrue(replay['risk'])
+
+    def test_native_failure_survives_a_linked_retry_on_another_version(self):
+        self.direct_failure('original')
+        self.turn('retry', OLD)
+        self.db.execute("""UPDATE outcome_attempts SET ordinal=2,
+                        task=(SELECT task FROM outcome_attempts JOIN messages ON seq=answer_seq WHERE session='original')
+                        WHERE answer_seq=(SELECT seq FROM messages WHERE session='retry' AND role='assistant')""")
+        outcome = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(outcome['signals'], ['independently_checked_failure'])
+        self.assertTrue(outcome['risk'])
+        self.assertEqual(outcome['matched_families'], 0)
+
+    def test_checked_input_aliases_cannot_create_a_second_problem(self):
+        self.checked(self.turn('predecessor', OLD), OLD)
+        for tag, literal, alias in [('a', 'common', 'first'), ('b', 'common', 'second'),
+                                    ('c', 'third', 'second')]:
+            pair = self.turn(tag, NEW)
+            self.checked(pair, NEW, value=literal)
+            self.db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.result.normalized_body',?) "
+                            "WHERE session=?", (alias, tag))
+            self.feedback(pair, NEW, 'correction')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 1})
+        self.assertFalse(result['risk'])
+
+    def test_checked_failure_needs_its_own_source_but_no_previous_client(self):
+        self.direct_failure('direct', 'codex')
         compare = publication_outcomes(self.db, self.config)
         self.assertTrue(compare('fixture', NEW, None)['risk'])
         self.assertEqual(compare('fixture', NEW, OLD)['signals'], ['independently_checked_failure'])
