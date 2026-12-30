@@ -124,10 +124,16 @@ def _mirror_facts(db):
         key = row['attempt'], row['source_id'], row['version']
         fact = checked.setdefault(key, {'verdicts': set(), 'verified': True, 'native_failure': False})
         fact['verdicts'].add(row['status'])
-        if row['origin'] == 'artifact' or 'input' not in fact:
-            fact.update(family=row['family'], literal=row['literal'], input=row['normalized'])
-        if row['origin'] == 'artifact' and row['status'] == 'failure':
-            fact['native_failure'] = True
+        fact.setdefault(row['origin'], set()).add((row['family'], row['literal'], row['normalized']))
+        fact['native_failure'] |= row['origin'] == 'artifact' and row['status'] == 'failure'
+    for fact in checked.values():
+        tasks = fact.pop('task_check', None)
+        identities = fact.pop('artifact', None) or tasks
+        if len(identities) == 1:
+            (fact['family'], fact['literal'], fact['input']), = identities
+        else:
+            # Keep the independent failure without assigning it to the last family.
+            fact.update(family=None, input=None)
     return checked
 
 

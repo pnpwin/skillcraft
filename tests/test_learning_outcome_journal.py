@@ -810,6 +810,35 @@ class JournalTest(unittest.TestCase):
         learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
         self.assertTrue(self.priority()['risk'])
 
+    def test_auto_priority_keeps_mixed_checks_out_of_previously_passing_families(self):
+        from scripts import learning_journal as journal
+        from scripts.learning_observations import write_observation
+
+        profile = self.profile('first')
+        self.checked_profile_turn(profile, 'previous', 'prior')
+        learning.import_hermes(self.project, profile, completed_session='previous', automatic=True)
+        old = self.loaded[0]['snapshot_hash']
+        source = Path(self.loaded[0]['path'])
+        source.write_text(source.read_text() + 'Revised.\n')
+        self.loaded = sorted(learning.source_inventory(self.config), key=lambda item: item['path'])
+        version = self.loaded[0]['snapshot_hash']
+        for session, failed in [('a', True), ('b', False)]:
+            config = self.checked_profile_turn(profile, session, 'first', failed=failed, case='other' if failed else 'rows')
+            key = ('hermes', session, 'work')
+            with learning.connection(config) as db:
+                case = 'rows' if failed else 'other'
+                proof = {'provenance': 'native', 'case_id': case, 'input_hash': journal._digest('second'),
+                         'skill': 'one', 'version': version, 'artifacts': {'result': 'b' * 64},
+                         'tool_event_hashes': ['c' * 64]}
+                write_observation(db, *key, 'additional', 'success' if failed else 'failure', 'table', 'row',
+                                  bindings={'one': version}, case_id=case, details={'proof': proof})
+                journal._verdicts(db, journal._keys(db, config, key)[1], key, {'one': version})
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+            result = self.priority(previous=old)
+            self.assertTrue(result['risk'])
+            self.assertEqual(result['signals'], ['independently_checked_failure'])
+            self.assertEqual(result['matched_families'], 0)
+
     def test_auto_mirror_folds_checked_inputs_without_discarding_deliveries(self):
         profile = self.profile('first')
         for session in ('s', 'different'):
