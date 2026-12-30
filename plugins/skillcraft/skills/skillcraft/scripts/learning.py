@@ -512,6 +512,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
         automation_inputs = None
         activity_v1 = None
         continuous_v1 = False
+        followup_grant = None
         linked_publication_approval = None
         auto_import = False
         if managed:
@@ -555,6 +556,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 return None
             approval = marker.get('validation')
             automation_inputs = marker.get('automation')
+            followup_grant = marker.get('followup_grant')
             linked_publication_approval = marker.get('linked_publication')
             continuous_v1 = marker.get('continuous_v1') is True
             activity_v1 = True if marker.get('activity_v1') is True else None
@@ -612,6 +614,7 @@ def config_for(project, *, enrolling=False, trusted_internal=False, hermes_home=
                 '_project_identity': project_id,
                 'scope': scope, 'selection': selection, 'linked_skill_roots': linked_roots,
                 'fingerprint': fingerprint, 'approval': approval, 'hermes': hermes_home is not None,
+                'followup_grant': followup_grant,
                 'linked_publication_approval': linked_publication_approval,
                 'authored_fingerprint': authored_hash if not managed else None,
                 'hermes_skill_home': discovery_home, 'auto_import': auto_import,
@@ -698,6 +701,9 @@ def approval_record(config, *, previous=None):
     if config.get('automation') is not None:
         from scripts.learning_automation import automation_approval
         record['automation'] = automation_approval(config)
+        if config['automation'].get('followup_comparisons') is True:
+            # A fresh approval of the same policy starts a new prospective window.
+            record['followup_grant'] = secrets.token_hex(16)
         if config['automation'].get('reflect') is True:
             with connection(config) as db:
                 db.execute('INSERT OR IGNORE INTO activity_state(id) VALUES (1)')

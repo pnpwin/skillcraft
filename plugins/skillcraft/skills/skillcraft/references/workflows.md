@@ -459,6 +459,11 @@ flowchart TD
     BG_SAVE -.->|Lost, unreadable or timed out| BG_SKIP["Roll back unfinished samples and links. Keep results and attempt counts"]
     PAIRS --> ANY{"Any eligible batch items?"}
     ANY -->|No| EMPTY["Record an empty scan and keep previously issued attempts"]
+    PASS_END["Completed scheduled pass, including an empty scan"] --> PROSPECT{"Later tasks approved, strict A/B, capture and background allowed?"}
+    PROSPECT -->|No| WAIT
+    PROSPECT -->|Yes| PUBLISHED{"Catalog confirmed, live source and required snapshots match?"}
+    PUBLISHED -->|No| NO_WINDOW["No sampling window for this version"]
+    PUBLISHED -->|Yes| WINDOW["Open a prospective window or preserve the existing one under the same grant"]
     ANY -->|Yes, session reflection| REFLECT["Extract a reusable lesson and check existing skill coverage"]
     REFLECT -->|Recover an issued request| RECEIPT_MATCH{"Approval current and finalized result matches the lesson and request?"}
     RECEIPT_MATCH -->|Yes| LESSON
