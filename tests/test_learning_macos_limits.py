@@ -10,6 +10,37 @@ from scripts import learning_macos_limits as limits
 from scripts import learning_macos_verification as native
 
 
+class CpuAccounting(unittest.TestCase):
+    def monitor(self, numer, denom, status=0):
+        def timebase(out):
+            out.contents.numer = numer
+            out.contents.denom = denom
+            return status
+
+        with patch.object(limits.ctypes, "CDLL") as library:
+            library.return_value.mach_timebase_info.side_effect = timebase
+            return limits.Monitor()
+
+    def test_limit_counts_departed_and_waited_ticks_once(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(limits, "_MAX_CPU_NS", 80_000_000):
+            for numer, denom, boundary in ((1, 1, 80_000_000), (125, 3, 1_920_000)):
+                with self.subTest(numer=numer, denom=denom):
+                    monitor = self.monitor(numer, denom)
+                    active = {(1, 1): boundary - 1}
+                    samples = [(active | {(2, 2): 1}, 0), (active, 1), (active, 2)]
+                    with patch.object(limits, "_INTERVAL", 0), \
+                            patch.object(monitor, "_exited", side_effect=[False, True, True]), \
+                            patch.object(monitor, "_group", side_effect=samples):
+                        monitor.wait(1, Path(scratch), 5)
+                        with self.assertRaisesRegex(RuntimeError, "exceeded CPU time"):
+                            monitor.wait(1, Path(scratch), 5)
+
+    def test_invalid_timebase_prevents_monitor_creation(self):
+        for args in ((0, 1), (1, 0), (1, 1, 1)):
+            with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "verification_unavailable"):
+                self.monitor(*args)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "requires native macOS process accounting")
 class DarwinResourceLimits(unittest.TestCase):
     def setUp(self):
@@ -48,8 +79,10 @@ class DarwinResourceLimits(unittest.TestCase):
         with patch.object(limits, "_MAX_CPU_NS", 80_000_000):
             with self.assertRaisesRegex(RuntimeError, "exceeded CPU time"):
                 self.verify("""
-                    while True:
+                    import time
+                    while time.process_time_ns() < 250_000_000:
                         pass
+                    time.sleep(20)
                 """)
 
     def test_aggregate_scratch_limit_after_quick_exit(self):
