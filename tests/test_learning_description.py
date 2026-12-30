@@ -517,6 +517,37 @@ class SelectionTests(unittest.TestCase):
     def test_missing_holdout_during_selection_is_resumable(self):
         self.pause_selection('missing')
 
+    def test_description_does_not_consume_a_review_when_approved_train_disappears_during_hashing(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.approved_cases()
+        train = self.live / 'train.json'
+        shutil.copy2(self.fx.project / 'train.json', train)
+        settings = self.policy['skills'] = self.auto.pop('cases')
+        settings['fixture-skill']['train'] = train.relative_to(self.fx.project).as_posix()
+        self.fx.enroll()
+        config = learning.config_for(self.fx.project)
+        held = self.fx.home / 'held'
+        check = selection.approval_still_current
+
+        def verify(*args, **kwargs):
+            approved = check(*args, **kwargs)
+            if approved and train.exists():
+                train.rename(held)
+            return approved
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(selection, 'approval_still_current', side_effect=verify),
+              self.assertRaises(InspectionStopped)):
+            learning_periodic.run_review(config, db, 1)
+        self.runner.assert_not_called()
+        held.rename(train)
+        self.failure = 'no_miss'
+        self.assertEqual(self.fx.review(1)['items'][0]['status'], 'selection_no_repeated_miss')
+        self.fx.review(2)
+        self.runner.assert_called_once()
+
     def test_description_stops_between_native_probe_fixtures(self):
         project = self.fx.project
         path = project / 'train.json'

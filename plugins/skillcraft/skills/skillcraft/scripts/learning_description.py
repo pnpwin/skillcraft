@@ -382,7 +382,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     from scripts.learning_curator import _manifest
     from scripts.learning_merge_evaluation import guard_independent_inputs
     from scripts.learning_worker import families
-    from scripts.learning_periodic import _optimizer, _require_current, input_reader
+    from scripts.learning_periodic import _optimizer, _require_current, check_changed_source, input_reader
     from scripts.learning_periodic_evaluation import review_inputs
     from scripts.learning_profile import reload_policy
 
@@ -408,8 +408,10 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                     or latest.get('approval') != config.get('approval')
                     or not approval_still_current(latest, require_model_approval(latest, name=name), name=name,
                                                   recheck=reader.check)
-                    or source_identity(latest, settings) != (live, False)
-                    or tree_hash(live, recheck=reader.check) != expected):
+                    or source_identity(latest, settings) != (live, False)):
+                raise ValueError('Selection target or policy changed')
+            if tree_hash(live, recheck=reader.check) != expected:
+                check_changed_source(config, name, live, reader, reload_config)
                 raise ValueError('Selection target or policy changed')
             if config.get('scope') == 'project':
                 reader.check()
@@ -430,7 +432,7 @@ def review(config, db, plan, entry, directory, policy, reload_config):
     current = directory / 'source' / name
     with input_reader(config, db) as reader:
         if copy_tree(live, current, recheck=reader.check) != version:
-            guard()
+            check_changed_source(config, name, live, reader, reload_config)
             raise ValueError('Selection source changed during snapshot')
         protected = holdout_resource_guard(config, recheck=reader.check)
     patterns = settings.get('editable', EDITABLE)

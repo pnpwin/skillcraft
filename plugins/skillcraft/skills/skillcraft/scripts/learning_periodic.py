@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 from tempfile import mkdtemp
 
-from scripts.inputs import InputUnavailable, checking_inputs
+from scripts.inputs import InputUnavailable, checking_inputs, reading_fixtures
 from scripts.learning import config_for, sanitize
 from scripts.learning_automation import automation_approval, permits
 from scripts.learning_candidates import (
@@ -110,13 +110,10 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
         if recheck is not None:
             raise InspectionStopped
         raise ValueError('Periodic review approval changed; re-enable Learning')
-    try:
+    # Only an active automatic comparison converts a transient read into
+    # an inspection stop. Planning and forced commands handle it themselves.
+    with reading_fixtures():
         approved = automation_approval(current, recheck=recheck)
-    except (OSError, InputUnavailable) as error:
-        from scripts import learning_dispatch
-        if recheck is not None and learning_dispatch.current() is not None:
-            raise InspectionStopped from error
-        raise
     if approved != config.get('automation_inputs'):
         raise ValueError('Periodic review approval changed; re-enable Learning')
     policy = current['automation']
@@ -132,6 +129,12 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
                         and settings.get('auto_apply') is not False):
         raise ValueError('Periodic publication is outside the approved policy')
     _check_reader(reader)
+
+
+def check_changed_source(config, name, live, reader, reload_config):
+    """Distinguish a missing approved train input inside the skill from an edit."""
+    _require_current(config, reload_config=reload_config, skill_name=name, reader=reader)
+    approved_cases(config, name, {'source_path': str(live)}, require_editable_body=False, recheck=reader.check)
 
 
 def _snapshot(path, version, root, *, recheck=None):
@@ -973,11 +976,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         qualification = directory / 'qualification.json'
         if live_hash != latest['after_hash']:
             if not qualification.is_file():
-                # The enrolled train set may live inside the skill. Recheck
-                # missing inputs before treating a different tree as an edit.
-                guard()
-                approved_cases(config, name, {'source_path': str(live)}, require_editable_body=False,
-                               recheck=reader.check)
+                check_changed_source(config, name, live, reader, reload_config)
                 raise ValueError('Active skill changed since selecting the periodic cohort')
             reader.check()
             recovery, _ = load_candidate(candidate_id=read_json(qualification)['candidate_id'],
