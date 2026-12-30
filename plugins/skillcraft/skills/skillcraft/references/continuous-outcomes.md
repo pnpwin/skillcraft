@@ -278,7 +278,19 @@ runs a model. Compare `data_version` to identify a changed estimate.
 Missing history stays missing.
 
 Each row separates scope, profile, source, skill name, snapshot hash and
-client. The same task can load multiple skills. Its joint result alone
+client. Within a row, repeated verified inputs count once in the rates,
+outcome counts and comparisons. An approved artifact check identifies the
+case and input. Otherwise, a verified task check links the literal and
+normalized inputs within a family. Similar wording alone never merges tasks.
+Without that identity, including on legacy Hermes mirrors, distinct native
+tasks stay separate. Their count can exceed the number of independent inputs.
+Disagreements withhold credit. A later checked correction can establish a
+repair without restoring first-pass success. Resources still include every
+attempt, and recent decisions retain the individual task records. A task
+spanning distinct checked inputs counts as one ambiguous load. Its joint
+result supplies no additional measurement or matched comparison.
+
+The same task can load multiple skills. Its joint result alone
 cannot establish which instruction contributed. Duplicate deliveries,
 repeated reads, attempts at a correction and a reimported mirror do not
 create additional tasks. Conflicting checks of the same joint delivery
@@ -288,11 +300,11 @@ method, evidence IDs, data revision, conflicts and any observed problem.
 
 | Field | Interpretation |
 | --- | --- |
-| `loaded_tasks` | Unique completed tasks with an exact read of this version. |
+| `loaded_tasks` | Unique completed tasks with an exact read of this version, counting each verified input once. |
 | `observed_outcomes` | Outcomes supported by local checks or explicit feedback before model inference. See `observed_outcome` for each recent task. A shared delivery alone gives no individual verdict. |
 | `task_outcomes` | Known success, corrected answer, failure or unknown across loaded tasks. An artifact check, a verified native check, linked feedback or a validated independent assessment can support a result. A successful command alone cannot. |
 | `applied_tasks` | Tasks with a grounded instruction match in an independently reviewed delivery. A review of a patch cannot establish application. |
-| `measured_tasks` | Applied tasks with a known outcome. |
+| `measured_tasks` | Tasks with a known outcome and confirmed use on that delivery (`result_applied`). An earlier application cannot certify a later repair. |
 | `coverage`, `first_pass_rate`, `correction_rate` | Measured / applied, first-pass successes / measured, and corrected / measured. Each ratio includes both counts and a descriptive 95% Wilson interval. A zero denominator gives a null rate and interval. Related tasks can be correlated. |
 | `instruction_effects`, `effect_sources`, `judge_share` | Counts of helped, harmed, neutral and unknown, their origins and the share of loaded tasks with judge conclusions. These inferences cannot authorize a change, rollback or archive. |
 | `resources`, `models` | Known sums, coverage and complete totals across attempts. Tokens require both input and output. Unknown totals stay null. Model identities are opaque. Costs of joint attempts can appear in more than one row and cannot be summed across skills. |

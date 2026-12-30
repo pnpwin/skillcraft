@@ -6,6 +6,7 @@ from math import sqrt
 from scripts import learning_timing_store as timing
 from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_journal_schema import enabled, installed
+from scripts.learning_outcomes import _mapping, native_proof, verified_receipt
 from scripts.learning_resources import resource_totals
 
 OUTCOMES = ('success', 'corrected', 'failure', 'unknown')
@@ -33,14 +34,22 @@ def attempts(db, config, *, focus=None):
     tasks = defaultdict(list)
     for row in db.execute("""
         SELECT a.*,t.scope_id,t.profile_id,t.harness,u.case_key,v.session,v.turn,
-               CASE WHEN c.status='verified' AND json_valid(c.receipt)
-                    THEN json_extract(c.receipt,'$.result.family') END AS checked_family
+               v.bindings, CASE WHEN c.status='verified' THEN c.receipt END AS checked
         FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
         LEFT JOIN messages u ON u.seq=a.user_seq LEFT JOIN messages v ON v.seq=a.answer_seq
         LEFT JOIN task_checks c ON c.harness=v.harness AND c.session=v.session AND c.turn=v.turn
         WHERE a.state='completed' AND (? IS NULL OR a.id=?) ORDER BY a.task,a.ordinal""", (focus, focus)):
         item = dict(row, reads=defaultdict(list), events=[], sample={},
                     missing=row['reason'] in ('missing_snapshot', 'unbound_read'))
+        raw = item.pop('checked')
+        check = _mapping(raw) if raw else None
+        bindings = item.pop('bindings')
+        if check and verified_receipt(check, _mapping(bindings)):
+            facts = check['result']
+            alias = facts.get('normalized_body')
+            value = alias if isinstance(alias, str) and alias else facts['input']
+            item['checked'] = (_digest('task_check', facts['family']), _digest(facts['input']), _digest(value))
+            item['checked_bindings'] = check['bindings']
         rows[row['id']] = item
         tasks[row['task']].append(item)
     where, params = (' WHERE attempt=?', (focus,)) if focus else ('', ())
@@ -55,10 +64,14 @@ def attempts(db, config, *, focus=None):
         a['reads'][r['source_id'], r['skill'], r['version']].append(r['read_id'])
     relevant = {a['id'] for group in tasks.values() if any(x['reads'] for x in group) for a in group}
     for event in db.execute("""
-            SELECT e.*,o.skill,o.version,o.topic,o.case_id FROM outcome_events e
+            SELECT e.*,o.skill,o.version,o.topic,o.case_id,o.details FROM outcome_events e
             LEFT JOIN observations o ON o.id=e.observation_id""" + where + ' ORDER BY e.seq', params):
         if event['attempt'] in relevant:
-            rows[event['attempt']]['events'].append(dict(event))
+            entry = dict(event)
+            details = entry.pop('details')
+            if details and (proof := native_proof(entry, _mapping(details))) and proof['input_hash']:
+                entry['checked_input'] = _digest(proof['input_hash'])
+            rows[event['attempt']]['events'].append(entry)
     if relevant and not focus and timing.active(db):
         labels = {}
         for key, raw in db.execute('SELECT attempt,CAST(sample AS BLOB) FROM request_timings '
@@ -76,6 +89,7 @@ def _fact(a, receipt):
     _, name, version = receipt
     native, feedback, ids = set(), [], []
     family = a['case_key']
+    checked = set()
     methods = set()
     for e in a['events']:
         if e['kind'] != 'verdict':
@@ -83,12 +97,12 @@ def _fact(a, receipt):
         if e['origin'] == 'feedback':
             feedback.append(e['status'])
         elif e['origin'] in ('artifact', 'task_check'):
-            if e['origin'] == 'task_check' and a['checked_family']:
-                family = _digest('task_check', a['checked_family'])
             if e['observation_id'] is not None:
                 if (e['skill'], e['version']) != (name, version):
                     continue
                 family = _digest('approved_case', e['topic'], e['case_id'])
+                if e.get('checked_input'):
+                    checked.add((family, e['checked_input'], e['checked_input']))
             native.add(e['status'])
         else:
             continue
@@ -98,10 +112,14 @@ def _fact(a, receipt):
     pending = 'correction' in feedback
     negative = pending or 'failure' in feedback or 'failure' in native
     positive = 'success' in feedback or bool(native & {'success', 'correction'})
+    # Prefer the approved artifact identity if both checks covered this turn.
+    if not checked and 'task_check' in methods and a.get('checked_bindings') == {name: version}:
+        family = a['checked'][0]
+        checked.add(a['checked'])
     conflict = positive and negative
     outcome = ('failure' if negative and not pending else 'unknown' if pending else
                'corrected' if 'correction' in native else 'success' if positive else 'unknown')
-    return outcome, pending, conflict, methods, ids, family
+    return outcome, pending, conflict, methods, ids, family, checked
 
 
 def _conclusion(checks):
@@ -122,9 +140,11 @@ def _task(group, receipt, client, reviews):
     result = observed = 'unknown'
     applied = conflict = changed = observed_change = False
     family = None
+    inputs = set()
     for a in selected:
         ids.extend(a['reads'][receipt])
-        outcome, pending, disagreement, basis, facts, key = _fact(a, receipt)
+        outcome, pending, disagreement, basis, facts, key, checked = _fact(a, receipt)
+        inputs.update(checked)
         ids.extend(facts)
         conflict |= disagreement
         family = family or key
@@ -205,7 +225,13 @@ def _task(group, receipt, client, reviews):
         if any(e['kind'] == 'verdict' and e['status'] in ('failure', 'correction')
                and e['event_id'] in evidence for a in selected for e in a['events']):
             problem = 'observed_correction_or_failure'
+    families = {key[0] for key in inputs}
+    if not ambiguous and len(families) == 1:
+        family, = families
+    result_applied = any(review['applied'] for review in reviews.get((group[-1]['id'], *receipt), ()))
     return {'task_id': group[0]['task'], 'applied': applied, 'ambiguous': ambiguous, 'conflict': conflict,
+            'result_applied': result_applied,
+            'checked_inputs': set() if ambiguous else inputs,
             'observed_outcome': observed,
             'task_outcome': result, 'instruction_effect': effect, 'controlled_delta': None,
             'instruction_ids': sorted(steps), 'problem': problem,
@@ -216,9 +242,61 @@ def _task(group, receipt, client, reviews):
             'attempts': selected if ambiguous else group}
 
 
+def _independent(tasks):
+    """Fold verified replays only inside one client, profile, source and snapshot."""
+    # As in task selection, a later check can connect a literal and a renamed
+    # copy. Join those aliases within their family before counting either.
+    aliases = {}
+
+    def representative(key):
+        while key in aliases:
+            key = aliases[key]
+        return key
+
+    for task in tasks:
+        for family, value, normalized in task['checked_inputs']:
+            literal = representative((family, value))
+            renamed = representative((family, normalized))
+            if literal != renamed:
+                aliases[renamed] = literal
+    groups = defaultdict(list)
+    for task in tasks:
+        identities = {representative(check[:2]) for check in task['checked_inputs']}
+        if len(identities) > 1:
+            # A joint result cannot provide a third measurement of two inputs.
+            # Retain this native load and its cost outside matched families.
+            yield dict(task, ambiguous=True, family=None, result_applied=False, applied=False,
+                       task_outcome='unknown', observed_outcome='unknown', instruction_effect='unknown')
+            continue
+        key = identities.pop() if len(identities) == 1 else task['task_id']
+        groups[key].append(task)
+    for copies in groups.values():
+        if len(copies) == 1:
+            yield copies[0]
+            continue
+        # A repeat cannot outvote a contrary observation or lend its application
+        # to a different delivery. Keep all attempts for resource accounting.
+        row = dict(max(copies, key=lambda t: t['last_seq']))
+        row['methods'] = set().union(*(t['methods'] for t in copies))
+        row['problem'] = any(t['problem'] for t in copies)
+        row['conflict'] = any(t['conflict'] for t in copies)
+        row['attempts'] = [a for t in copies for a in t['attempts']]
+        repaired = (row['observed_outcome'] == 'corrected' and row['result_applied']
+                    and not row['conflict'])
+        row['applied'] = any(t['applied'] for t in copies)
+        row['result_applied'] = any(t['result_applied'] for t in copies)
+        for field in ('observed_outcome', 'task_outcome'):
+            if len({t[field] for t in copies}) > 1 and not (repaired and row[field] == 'corrected'):
+                row[field] = 'unknown'
+                row['conflict'] = True
+        if row['conflict'] or len({t['instruction_effect'] for t in copies}) > 1:
+            row['instruction_effect'] = 'unknown'
+        yield row
+
+
 def _cohort(tasks):
     attempts = [a for task in tasks for a in task['attempts']]
-    measured = [t for t in tasks if t['applied'] and t['task_outcome'] != 'unknown']
+    measured = [t for t in tasks if t['result_applied'] and t['task_outcome'] != 'unknown']
     outcomes = Counter(t['task_outcome'] for t in measured)
     n = len(measured)
     resources = {
@@ -243,13 +321,13 @@ def _follow_up(tasks):
     if any(t['problem'] or t['conflict'] or t['instruction_effect'] == 'harmed'
            or t['task_outcome'] in ('failure', 'corrected') for t in tasks):
         return 'monitor'
-    if any(t['applied'] and t['observed_outcome'] == 'success'
+    if any(t['result_applied'] and t['observed_outcome'] == 'success'
            and t['instruction_effect'] == 'helped' for t in tasks):
         return 'keep'
     return 'monitor'
 
 
-def _version(key, tasks, as_of):
+def _version(key, tasks, as_of, deliveries):
     summary = _cohort(tasks)
     outcomes = Counter(t['task_outcome'] for t in tasks)
     observed = Counter(t['observed_outcome'] for t in tasks)
@@ -258,10 +336,10 @@ def _version(key, tasks, as_of):
     for task in tasks:
         origin = 'judge' if 'judge' in task['methods'] else 'unknown'
         support[origin][task['instruction_effect']] += 1
-    recent = sorted(tasks, key=lambda x: x['last_seq'], reverse=True)[:20]
+    recent = sorted(deliveries, key=lambda x: x['last_seq'], reverse=True)[:20]
     return {**dict(zip(KEY, key)), **summary, 'controlled_delta': None,
             'follow_up': _follow_up(tasks),
-            'data_version': _digest(key, [t['data_version'] for t in tasks], summary),
+            'data_version': _digest(key, [t['data_version'] for t in deliveries], summary),
             'observed_problems': sum(bool(t['problem']) for t in tasks),
             'methods': dict(Counter(m for t in tasks for m in t['methods'])),
             'ambiguous_tasks': sum(t['ambiguous'] for t in tasks),
@@ -272,7 +350,7 @@ def _version(key, tasks, as_of):
             'effect_sources': dict(support),
             'coverage': _ratio(summary['measured_tasks'], summary['applied_tasks']),
             'judge_share': _ratio(sum('judge' in t['methods'] for t in tasks), len(tasks)),
-            'recent': [dict({k: v for k, v in t.items() if k not in ('family', 'last_seq', 'attempts')},
+            'recent': [dict({k: v for k, v in t.items() if k not in ('family', 'last_seq', 'attempts', 'checked_inputs')},
                             as_of=as_of) for t in recent]}
 
 
@@ -328,8 +406,9 @@ def current_assessment(db, config, *, candidates=()):
         for receipt, client in {(r, a['client']) for a in group for r in a['reads']}:
             key = group[0]['scope_id'], group[0]['profile_id'], *receipt, client
             groups[key].append(_task(group, receipt, client, reviews))
-    result['versions'] = [_version(k, groups[k], as_of) for k in sorted(groups)]
-    result['comparisons'] = list(_comparisons(groups, candidates))
+    samples = {k: list(_independent(v)) for k, v in groups.items()}
+    result['versions'] = [_version(k, samples[k], as_of, groups[k]) for k in sorted(groups)]
+    result['comparisons'] = list(_comparisons(samples, candidates))
     result['publication_comparisons'] = [
         {'name': c['name'], 'source_id': c['source_id'], 'version': c['candidate_hash'],
          'previous_version': c['source_hash'], 'candidate_id': c['id'], **c['publication_comparison']}
