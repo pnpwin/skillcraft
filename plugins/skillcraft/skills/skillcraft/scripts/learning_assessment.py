@@ -6,7 +6,7 @@ from math import sqrt
 from scripts import learning_timing_store as timing
 from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_journal_schema import enabled, installed
-from scripts.learning_outcomes import _mapping, native_proof, verified_receipt
+from scripts.learning_outcomes import _mapping, input_representatives, native_proof, verified_receipt
 from scripts.learning_resources import resource_totals
 
 OUTCOMES = ('success', 'corrected', 'failure', 'unknown')
@@ -244,21 +244,7 @@ def _task(group, receipt, client, reviews):
 
 def _independent(tasks):
     """Fold verified replays only inside one client, profile, source and snapshot."""
-    # As in task selection, a later check can connect a literal and a renamed
-    # copy. Join those aliases within their family before counting either.
-    aliases = {}
-
-    def representative(key):
-        while key in aliases:
-            key = aliases[key]
-        return key
-
-    for task in tasks:
-        for family, value, normalized in task['checked_inputs']:
-            literal = representative((family, value))
-            renamed = representative((family, normalized))
-            if literal != renamed:
-                aliases[renamed] = literal
+    representative = input_representatives(check for task in tasks for check in task['checked_inputs'])
     groups = defaultdict(list)
     for task in tasks:
         identities = {representative(check[:2]) for check in task['checked_inputs']}

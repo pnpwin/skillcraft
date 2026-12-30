@@ -544,10 +544,23 @@ establish the causal effect of the skill or how often the skill is used outside 
 
 ## Review and rollback
 
-Periodic Review compares the exact deployed snapshot with its saved predecessor and
-reports the first-pass trend for task families measured on both versions. A confirmed
-failure from a local check or repeated problems in formerly passing families can
-prioritize an approved A/B audit. Existing separately configured audits run according
+Periodic Review compares the deployed snapshot with its saved predecessor.
+For each task family it matches the same scope, enrolled source, profile
+and known client on both versions. CLI and Desktop remain separate. A
+follow-up reply without another read leaves the original attribution intact.
+Older turns without a matching source receipt cannot establish a regression.
+
+Each shared combination contributes one first-pass rate per version, with
+equal weight across combinations. This keeps changes in the client or task
+mix from looking like a change in success rate. `matched_families` counts
+these combinations and `matched_measured_tasks` retains their sample sizes.
+Repeated problems must occur in the same previously passing combination.
+A directly checked failure for the enrolled snapshot can independently
+prioritize a review even with an unknown client or no predecessor.
+For repeated inputs, join both literal and normalized checks within the
+same group. A failure from a task spanning versions retains its own
+direct signal without lending a verdict to a comparable copy.
+Existing separately configured audits run according
 to their approved policy. Managed reviews otherwise use the local evidence report
 and can pass eligible corrections to the Reflect queue. A/B stages use the existing
 consent and runner checks against approved train and independent holdout inputs.
