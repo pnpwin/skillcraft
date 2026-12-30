@@ -313,6 +313,64 @@ class SampleTests(SampleFixture):
 
 
 class ProfileSampleTests(SampleFixture):
+    def _import_correction(self, profile, name, reference):
+        for turn, prompt, answer, target in [
+                ('quote', reference, 'Done.', None),
+                ('later', 'Return the middle label in the chart.', 'elm', None),
+                ('feedback', 'Correction: the answer should be a plain list.', 'OK.', 'later')]:
+            self.send('shared', prompt, client='hermes', profile=profile, turn=name + turn, answer=answer,
+                      target=name + target if target else None, start=None)
+            result = self.sync(profile, session='shared')
+        self.assertEqual(result['imported'], 1)
+        self.assertEqual(result['observations'], 1)
+
+    def test_import_while_source_turn_is_unfinished_disqualifies_unverified_task(self):
+        profile = self.enroll()
+        self.open_window()
+        started = time.time_ns() // 1_000_000
+        learning.observe(self.project, 'codex', 'chosen', 'first', 'user', REQUEST, [], defer_feedback=True)
+        self._import_correction(profile, 'during', 'Copy of the prompt: ' + REQUEST)
+        self.send('chosen', send_user=False, start=started)
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('fresh', 'Sort these colors: white, red.', answer='red, white')
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_same_native_session_and_distinct_profile_turns_stay_independent(self):
+        from scripts import learning_worker
+        from scripts.learning_reflection import _without_holdout
+
+        held, control = self.enroll(), self.enroll('second')
+        self.open_window()
+        self.send('chosen')
+        self.assertEqual(self.assess()['ready'], 1)
+        self._import_correction(held, 'held-', 'Use the earlier chart with ASH / ELM / WILLOW.')
+        self._import_correction(control, 'ordinary-', 'Make a chart of seasonal colors.')
+        with learning.connection(self.config) as db:
+            rows = db.execute("SELECT * FROM evidence WHERE session='shared'").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r['turn'] for r in learning_worker._scheduled_training_evidence(self.config, db, rows)],
+                             ['ordinary-later'])
+            rows = db.execute("SELECT * FROM observations WHERE session='shared'").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r['turn'] for r in _without_holdout(db, rows, [])], ['ordinary-later'])
+
+    def test_duplicate_import_repairs_missing_link_without_new_observations(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_holdout, learning_worker
+
+        profile = self.enroll()
+        self.open_window()
+        self.send('chosen')
+        self.assertEqual(self.assess()['ready'], 1)
+        with patch.object(learning_followup_holdout, 'link_imported_sessions'):
+            self._import_correction(profile, 'repeat-', 'Use the earlier chart with ASH / ELM / WILLOW.')
+        repeated = self.sync(profile, session='shared')
+        self.assertEqual((repeated['imported'], repeated['observations'], repeated['duplicates']), (0, 0, 1))
+        with learning.connection(self.config) as db:
+            evidence = db.execute("SELECT * FROM evidence WHERE session='shared'").fetchall()
+            self.assertEqual(len(evidence), 1)
+            self.assertEqual(learning_worker._scheduled_training_evidence(self.config, db, evidence), [])
+
     def test_import_withholds_correction_after_profile_only_quote(self):
         from scripts import learning_worker
         from scripts.learning_reflection import _without_holdout

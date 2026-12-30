@@ -12,7 +12,7 @@ def _fingerprints(db):
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_samples'").fetchone():
         return []
     return db.execute("""
-        SELECT s.session_id,s.prompt_key,s.answer_key,s.prompt_words,s.answer_words,t.harness,s.attempt
+        SELECT s.session_id,s.prompt_key,s.answer_key,s.prompt_words,s.answer_words,t.harness,s.attempt,t.profile_id
         FROM followup_samples s JOIN outcome_attempts a ON a.id=s.attempt
         JOIN outcome_tasks t ON t.id=a.task WHERE s.prompt_key IS NOT NULL""").fetchall()
 
@@ -22,7 +22,7 @@ def _matcher(retained):
     from scripts.learning_history import _spellings
 
     prompts, lengths = defaultdict(set), defaultdict(lambda: defaultdict(set))
-    for _, prompt, answer, n, m, _, attempt in retained:
+    for _, prompt, answer, n, m, _, attempt, _ in retained:
         prompts[prompt].add(attempt)
         lengths[n][prompt].add(attempt)
         # Common one-word replies such as "OK" cannot identify a copied task.
@@ -60,20 +60,23 @@ def _session_query(db):
 
 def link_imported_sessions(db, source, sessions):
     """Keep the holdout link, never a copy of the Hermes dialogue."""
+    from scripts.learning_journal_hermes import _profile
+
     retained = _fingerprints(db)
     if not retained:
         return
     matches = _matcher(retained)
     query = _session_query(source)
-    links = {(_id(session), attempt) for session in sessions if session
+    profile = _profile(source) or ''
+    links = {(_id(session), profile, attempt) for session in sessions if session
              for key, *texts in source.execute(query, ('hermes', session))
              for attempt in matches(texts, (key,))}
     if links:
         db.execute("""CREATE TABLE IF NOT EXISTS followup_hermes_links (
-            session_id TEXT, attempt TEXT, PRIMARY KEY(session_id,attempt))""")
+            session_id TEXT, profile_id TEXT, attempt TEXT, PRIMARY KEY(session_id,profile_id,attempt))""")
         db.execute("""CREATE TRIGGER IF NOT EXISTS followup_link_removed AFTER DELETE ON followup_samples BEGIN
             DELETE FROM followup_hermes_links WHERE attempt=OLD.attempt; END""")
-        db.executemany("INSERT OR IGNORE INTO followup_hermes_links VALUES(?,?)", links)
+        db.executemany("INSERT OR IGNORE INTO followup_hermes_links VALUES(?,?,?)", links)
 
 
 def protected(db, config=None):
@@ -86,30 +89,51 @@ def protected(db, config=None):
     if not retained:
         return None
 
-    sessions = {(harness, session) for session, _, _, _, _, harness, _ in retained}
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_hermes_links'").fetchone():
-        sessions.update(('hermes', row[0]) for row in db.execute("""
-            SELECT l.session_id FROM followup_hermes_links l JOIN followup_samples s USING(attempt)
-            WHERE s.prompt_key IS NOT NULL"""))
+    sessions = defaultdict(set)
+    for session, _, _, _, _, harness, _, profile in retained:
+        sessions[harness, session].add(profile)
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'followup_hermes_links' in tables:
+        for session, profile in db.execute("""
+                SELECT l.session_id,l.profile_id FROM followup_hermes_links l JOIN followup_samples s USING(attempt)
+                WHERE s.prompt_key IS NOT NULL"""):
+            sessions['hermes', session].add(profile)
     matches = _matcher(retained)
     query = _session_query(db)
     checked = set()
 
-    def blocked(harness, session, fields, keys=()):
+    profiles = {}
+
+    def owner(session_id, turn):
+        # Feedback keeps native session IDs. Only distinguish owners
+        # when the existing turn receipt identifies exactly one profile.
+        if not turn or not {'outcome_tasks', 'outcome_attempts'} <= tables:
+            return ''
+        key = session_id, _id(turn)
+        if key not in profiles:
+            owners = db.execute("""
+                SELECT DISTINCT t.profile_id FROM outcome_tasks t JOIN outcome_attempts a ON a.task=t.id
+                WHERE t.harness='hermes' AND t.session_id=? AND a.turn_id=?""", key).fetchall()
+            profiles[key] = owners[0][0] if len(owners) == 1 else ''
+        return profiles[key]
+
+    def blocked(harness, session, fields, keys=(), *, turn=None):
         # A later turn can depend on an earlier quote without repeating it.
         # Only inspect sessions present in this training or import request.
         identity = harness, _id(session)
-        if session and identity not in checked and identity not in sessions:
+        profile = owner(identity[1], turn) if harness == 'hermes' and session else ''
+        if session and identity not in checked:
             checked.add(identity)
             for key, *texts in db.execute(query, (harness, session)):
                 if any(matches(texts, (key,))):
-                    sessions.add(identity)
+                    sessions[identity].add(profile)
                     break
-        if identity in sessions:
+        held = sessions.get(identity)
+        if held and (not profile or '' in held or profile in held):
             return True
         if any(matches(fields, keys)):
             if session:
-                sessions.add(identity)
+                sessions[identity].add(profile)
             return True
         return False
     return blocked
@@ -135,7 +159,8 @@ def training_rows(db, rows, *, config=None):
                 WHERE harness=? AND session=? AND turn=? AND json_valid(details)""", (*key, *key)))
         if isinstance(details.get('case'), dict):
             fields.append(details['case'].get('prompt'))
-        if not withheld(row['harness'], row['session'], fields, details.get('history_prompt_keys') or ()):
+        if not withheld(row['harness'], row['session'], fields, details.get('history_prompt_keys') or (),
+                        turn=row['turn']):
             result.append(row)
     # A full observation can reveal a copy after a later note was visited.
-    return [row for row in result if not withheld(row['harness'], row['session'], ())]
+    return [row for row in result if not withheld(row['harness'], row['session'], (), turn=row['turn'])]

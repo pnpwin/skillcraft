@@ -413,6 +413,8 @@ second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
 approval and the matching mirror. To detect a repeat of an earlier Hermes
 import, it checks the request fingerprint in the approved original profile.
+If a Hermes import writes message stubs between a request and its answer,
+Learning skips that comparison. The stubs cannot rule out overlapping work.
 If it cannot establish independence, the task stays out of comparisons.
 The status shows counts only.
 
@@ -427,8 +429,10 @@ The selected session, retries, recognized copies and quoted exchanges
 remain separate from optimizer inputs, including later history imports.
 Checks include complete redacted messages when already retained. When
 importing feedback from Hermes, Learning checks the corresponding session
-in the profile. For a match, it links the session fingerprint to the
-selected attempt in the project journal. The link expires with the attempt.
+in the profile. For a match, it links the profile and session identifiers
+to the selected attempt in the project journal. The link expires with the
+attempt. A repeated import can restore a missing link. Matching native
+session IDs remain separate when the turn identifies a unique profile.
 The original observations and linked feedback remain available for
 assessment. Renewing permission cannot reuse old selections.
 

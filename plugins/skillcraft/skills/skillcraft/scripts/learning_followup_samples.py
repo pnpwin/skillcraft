@@ -96,6 +96,13 @@ def _reason(db, config, row, window, started):
     if db.execute("SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
                   (row['user_seq'], row['case_key'])).fetchone():
         return 'overlap'
+    # A profile import during this turn could already have used the task
+    # before reservation. Its empty shared stubs cannot prove independence.
+    if row['answer_seq'] > row['user_seq'] + 1 and db.execute("""
+            SELECT 1 FROM messages WHERE seq>? AND seq<? AND harness='hermes'
+              AND excerpt IS NULL AND case_key IS NULL LIMIT 1""",
+            (row['user_seq'], row['answer_seq'])).fetchone():
+        return 'overlap'
     return None
 
 

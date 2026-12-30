@@ -2010,12 +2010,14 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                                                "AND name='observations'").fetchone())
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
                                      if has_observations else 0)
+            imported_sessions = set()
             if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
                 from scripts.learning_batch import due
                 from scripts.learning_observations import import_observations
                 source_profile = sha256(str(source['state']).encode()).hexdigest()
                 counts['observations'] = import_observations(db, hermes, completed_session, target,
-                                                            source_profile=source_profile)
+                                                            source_profile=source_profile,
+                                                            imported_sessions=imported_sessions)
                 if not activity_enabled:
                     checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
                 if activity_enabled:
@@ -2043,7 +2045,6 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         learning_experience.enqueue(db, target, after_id=new_observation_start)
                     if learning_experience.pending(db):
                         checkpoint |= budget_available(db)
-            imported_sessions = set()
             for entry in rows:
                 try:
                     witness = json.loads(entry['witness'])
@@ -2084,13 +2085,13 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                         (name, version, entry['case_id']),
                     ).fetchone()
                 identity = hermes_feedback_identity(witness)
+                imported_sessions.add(entry['session'])
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],
                           reproduction['independent'] if reproduction else entry['independent'],
                           entry['case_id'], kind, entry['note'], bool(reproduction)):
                     counts['imported'] += 1
                     imported.update(identity.encode())
-                    imported_sessions.add(entry['session'])
                 else:
                     counts['duplicates'] += 1
             if counts['imported'] and not activity_enabled:
@@ -2158,10 +2159,6 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             if automatic and 'followup_starts' in source_tables:
                 from scripts.learning_followup_hermes import sync as sync_followup
                 sync_followup(db, target, hermes, profile, completed_session)
-            if counts.get('observations'):
-                imported_sessions.update(r[0] for r in db.execute(
-                    "SELECT DISTINCT session FROM observations WHERE harness='hermes' AND id>?",
-                    (new_observation_start,)))
             if imported_sessions:
                 from scripts.learning_followup_holdout import link_imported_sessions
                 link_imported_sessions(db, hermes, imported_sessions)
