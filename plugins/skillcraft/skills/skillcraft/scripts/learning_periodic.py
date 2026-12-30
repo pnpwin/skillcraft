@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 from tempfile import mkdtemp
 
+from scripts.inputs import InputUnavailable, checking_inputs, reading_fixtures
 from scripts.learning import config_for, sanitize
 from scripts.learning_automation import automation_approval, permits
 from scripts.learning_candidates import (
@@ -19,7 +20,7 @@ from scripts.learning_periodic_evaluation import evaluate, evaluate_static, revi
 from scripts.learning_periodic_schedule import approval_hash
 from scripts.learning_promotion import requires_code_verification, write_recovery_record
 from scripts.learning_publications import list_pending_publications
-from scripts.learning_reflection import _holdout_cases, _without_holdout, collision_roots
+from scripts.learning_reflection import _holdout_cases, _without_holdout, approved_cases, collision_roots
 from scripts.learning_resources import _attempts, _eval_attempts, _groups, _revision_review_attempts, _script_ab_attempts, _summary
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped, WorkerInspection
 from scripts.learning_worker import (
@@ -45,11 +46,11 @@ def _same_review(config, current):
             and current.get('automation_inputs') == config.get('automation_inputs'))
 
 
-def review_policy(config):
+def review_policy(config, *, background=True):
     """Recheck a grant without scanning skill trees under a lock or on exit."""
     try:
         current = config_for(config['root'], trusted_internal=True, _clock_only=True)
-        if (_same_review(config, current) and permits(current, 'background')
+        if (_same_review(config, current) and (not background or permits(current, 'background'))
                 and current['root'] == config['root'] and current['state'] == config['state']):
             return current
     except (OSError, ValueError, EnrollmentUnavailable):
@@ -71,7 +72,32 @@ def _check_reader(reader):
         reader.check()
 
 
+@contextmanager
+def input_reader(config, db):
+    """Keep automatic input work resumable and explicit permission errors visible."""
+    from scripts import learning_dispatch
+
+    automatic = learning_dispatch.current() is not None
+    reader = WorkerInspection(db, lambda: review_policy(config, background=automatic) is not None)
+    try:
+        yield reader
+        reader.check()
+    except InspectionStopped as error:
+        if automatic:
+            raise
+        raise ValueError('Periodic review approval changed; re-enable Learning') from error
+    except sqlite3.OperationalError as error:
+        if automatic and getattr(error, 'sqlite_errorcode', None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise InspectionStopped from error
+        raise
+    except (OSError, InputUnavailable) as error:
+        if automatic:
+            raise InspectionStopped from error
+        raise
+
+
 def _require_current(config, *, publish=False, reload_config=None, skill_name=None, reader=None):
+    _check_reader(reader)
     recheck = reader.check if isinstance(reader, Inspection) else None
     try:
         current = reload_config() if reload_config else config_for(
@@ -84,7 +110,11 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
         if recheck is not None:
             raise InspectionStopped
         raise ValueError('Periodic review approval changed; re-enable Learning')
-    if automation_approval(current, recheck=recheck) != config.get('automation_inputs'):
+    # Only an active automatic comparison converts a transient read into
+    # an inspection stop. Planning and forced commands handle it themselves.
+    with reading_fixtures():
+        approved = automation_approval(current, recheck=recheck)
+    if approved != config.get('automation_inputs'):
         raise ValueError('Periodic review approval changed; re-enable Learning')
     policy = current['automation']
     review = policy['periodic_review']
@@ -98,6 +128,13 @@ def _require_current(config, *, publish=False, reload_config=None, skill_name=No
     if publish and not (policy.get('improve') and policy.get('auto_apply') and review.get('mode') == 'improve'
                         and settings.get('auto_apply') is not False):
         raise ValueError('Periodic publication is outside the approved policy')
+    _check_reader(reader)
+
+
+def check_changed_source(config, name, live, reader, reload_config):
+    """Distinguish a missing approved train input inside the skill from an edit."""
+    _require_current(config, reload_config=reload_config, skill_name=name, reader=reader)
+    approved_cases(config, name, {'source_path': str(live)}, require_editable_body=False, recheck=reader.check)
 
 
 def _snapshot(path, version, root, *, recheck=None):
@@ -914,10 +951,12 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     name = plan['name']
 
     def guard():
-        _require_current(config, reload_config=reload_config, skill_name=name)
+        with input_reader(config, db) as reader:
+            _require_current(config, reload_config=reload_config, skill_name=name, reader=reader)
 
     def publication_guard():
-        _require_current(config, publish=True, reload_config=reload_config, skill_name=name)
+        with input_reader(config, db) as reader:
+            _require_current(config, publish=True, reload_config=reload_config, skill_name=name, reader=reader)
 
     guard()
     if not permits(config, 'comparison'):
@@ -932,23 +971,27 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     live, linked = source_identity(config, settings)
     if linked or str(live) != plan['target']:
         raise ValueError('Periodic review source changed or is read-only')
-    live_hash = tree_hash(live)
-    qualification = directory / 'qualification.json'
-    if live_hash != latest['after_hash']:
-        if not qualification.is_file():
-            raise ValueError('Active skill changed since selecting the periodic cohort')
-        recovery, _ = load_candidate(candidate_id=read_json(qualification)['candidate_id'], state_dir=state)
-        if (recovery['status'] not in {'applying', 'applied_verified', 'applied_checked'}
-                or recovery['candidate_hash'] != live_hash
-                or recovery['source_hash'] != latest['after_hash'] or recovery['target_path'] != str(live)):
-            raise ValueError('Active skill changed outside periodic review')
-    current = _snapshot(latest['after_path'], latest['after_hash'], state)
-    previous = None
-    if start['before_hash'] and start['before_hash'] != latest['after_hash']:
-        if start['before_path']:
-            previous = _snapshot(start['before_path'], start['before_hash'], state)
-        else:
-            entry['baseline_note'] = 'The preceding published snapshot is unavailable; compared only with no skill.'
+    with input_reader(config, db) as reader:
+        live_hash = tree_hash(live, recheck=reader.check)
+        qualification = directory / 'qualification.json'
+        if live_hash != latest['after_hash']:
+            if not qualification.is_file():
+                check_changed_source(config, name, live, reader, reload_config)
+                raise ValueError('Active skill changed since selecting the periodic cohort')
+            reader.check()
+            recovery, _ = load_candidate(candidate_id=read_json(qualification)['candidate_id'],
+                                         state_dir=state, recheck=reader.check)
+            if (recovery['status'] not in {'applying', 'applied_verified', 'applied_checked'}
+                    or recovery['candidate_hash'] != live_hash
+                    or recovery['source_hash'] != latest['after_hash'] or recovery['target_path'] != str(live)):
+                raise ValueError('Active skill changed outside periodic review')
+        current = _snapshot(latest['after_path'], latest['after_hash'], state, recheck=reader.check)
+        previous = None
+        if start['before_hash'] and start['before_hash'] != latest['after_hash']:
+            if start['before_path']:
+                previous = _snapshot(start['before_path'], start['before_hash'], state, recheck=reader.check)
+            else:
+                entry['baseline_note'] = 'The preceding published snapshot is unavailable; compared only with no skill.'
     options = policy.get('harnesses') or settings.get('harnesses') or config['automation']['harnesses']
     if not options:
         raise ValueError('Configure evaluation harnesses for periodic review')
@@ -958,7 +1001,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     if type(repeats) is not int or repeats < 1:
         raise ValueError('Periodic A/B requires at least one repeat')
     inputs_directory = Path(mkdtemp(prefix='approved-inputs-', dir=directory))
-    splits, fixtures = review_inputs(config, db, name, live, latest['after_hash'], inputs_directory)
+    with input_reader(config, db) as reader:
+        splits, fixtures = review_inputs(config, reader, name, live, latest['after_hash'], inputs_directory)
     cases = splits['train'] + splits['holdout']
     evals = inputs_directory / 'evals.json'
     write_json(evals, {'evals': cases})
@@ -1233,7 +1277,11 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         # A committed review must remain resumable on withdrawal. Explicit
         # commands retain their diagnostic instead of a worker deferral.
         try:
-            _require_current(config, reload_config=reload_config, reader=reader)
+            if reader is db:
+                with input_reader(config, db) as inputs:
+                    _require_current(config, reload_config=reload_config, reader=inputs)
+            else:
+                _require_current(config, reload_config=reload_config, reader=reader)
         except (OSError, ValueError) as error:
             if learning_dispatch.current() is not None:
                 raise learning_dispatch.Deferred('policy_unavailable_or_disabled') from error
@@ -1309,7 +1357,8 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         pair = permits(config, 'comparison')
         static = plan.get('evidence_review') or plan.get('outcome_only') or not pair
         try:
-            with periodic_plan(reader, plan):
+            recheck = reader.check if not static and isinstance(reader, Inspection) else None
+            with periodic_plan(reader, plan), checking_inputs(recheck):
                 _check_reader(reader)
                 if not static and prior.get('status') != 'rolled_back':
                     settings = config.get('skills', {}).get(plan['name'], {})
@@ -1329,7 +1378,6 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                         raise ValueError('A/B is disabled for this saved selection comparison')
                     retry = _review_evidence(config, db, plan, entry, reload_config, reader=reader)
                 elif plan.get('description'):
-                    recheck = reader.check if isinstance(reader, Inspection) else None
                     if not policy.get('include_existing', True) and not any(
                             group['target'] == plan['target']
                             and group['events'][-1]['after_hash'] == entry['active_hash']

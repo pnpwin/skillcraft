@@ -3093,7 +3093,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     return result
 
 
-def approved_cases(config, name, candidate, *, require_editable_body=True):
+def approved_cases(config, name, candidate, *, require_editable_body=True, recheck=None):
     """Select an approved dataset pair without reading any unapproved fixtures."""
     from scripts.learning import approval_still_current, require_model_approval
     from scripts.learning_automation import projected_splits_overlap
@@ -3111,7 +3111,7 @@ def approved_cases(config, name, candidate, *, require_editable_body=True):
             editable_path(source, 'SKILL.md', settings.get('editable', EDITABLE))
         if {'train', 'holdout'} <= settings.keys() and not (candidate.get('lesson') or {}).get('experience_hypothesis'):
             approval = require_model_approval(config, name=name)
-            if not approval_still_current(config, approval, name=name):
+            if not approval_still_current(config, approval, name=name, recheck=recheck):
                 raise ValueError('Reflected revision inputs changed; re-enable Learning')
             record = approval[name]
             datasets = {split: {**data, 'fixtures': {}} for split, data in record['datasets'].items()}

@@ -1,11 +1,13 @@
 """Selection learning uses real policy, journal, staging and publication boundaries."""
 import json
 from pathlib import Path
+import shutil
 import unittest
 from unittest.mock import patch
 
 from scripts import learning, learning_automation, learning_candidates, learning_description as selection
 from scripts import learning_periodic, learning_worker
+from scripts.run_eval import run_eval
 from scripts.utils import frontmatter, read_json, tree_hash, write_json
 from tests import test_learning_periodic as fixtures
 
@@ -501,6 +503,128 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
         self.optimizer.assert_not_called()
         self.assertEqual((self.live / 'SKILL.md').read_text(), 'Owner edit')
+
+    def test_description_stops_during_the_approved_validation_scan(self):
+        self.pause_selection('validation')
+
+    def test_description_rechecks_after_freezing_the_inputs(self):
+        self.pause_selection('frozen')
+
+    def test_description_rechecks_between_source_files(self):
+        (self.live / 'notes.md').write_text('Synthetic notes')
+        self.pause_selection('source')
+
+    def test_missing_holdout_during_selection_is_resumable(self):
+        self.pause_selection('missing')
+
+    def test_description_does_not_consume_a_review_when_approved_train_disappears_during_hashing(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.approved_cases()
+        train = self.live / 'train.json'
+        shutil.copy2(self.fx.project / 'train.json', train)
+        settings = self.policy['skills'] = self.auto.pop('cases')
+        settings['fixture-skill']['train'] = train.relative_to(self.fx.project).as_posix()
+        self.fx.enroll()
+        config = learning.config_for(self.fx.project)
+        held = self.fx.home / 'held'
+        check = selection.approval_still_current
+
+        def verify(*args, **kwargs):
+            approved = check(*args, **kwargs)
+            if approved and train.exists():
+                train.rename(held)
+            return approved
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(selection, 'approval_still_current', side_effect=verify),
+              self.assertRaises(InspectionStopped)):
+            learning_periodic.run_review(config, db, 1)
+        self.runner.assert_not_called()
+        held.rename(train)
+        self.failure = 'no_miss'
+        self.assertEqual(self.fx.review(1)['items'][0]['status'], 'selection_no_repeated_miss')
+        self.fx.review(2)
+        self.runner.assert_called_once()
+
+    def test_description_stops_between_native_probe_fixtures(self):
+        project = self.fx.project
+        path = project / 'train.json'
+        cases = read_json(path)
+        files = ['first.txt', 'second.txt']
+        for name in files:
+            (project / name).write_text('Synthetic input for ' + name)
+        cases['evals'][0]['files'] = files
+        write_json(path, cases)
+        self.pause_selection('probe')
+
+    def pause_selection(self, point):
+        from scripts import learning_dispatch, learning_periodic_evaluation
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.approved_cases()
+        if point == 'validation':
+            self.policy['skills'] = self.auto.pop('cases')
+            self.fx.enroll()
+        self.failure = 'no_miss'
+        config = learning.config_for(self.fx.project)
+        marker = config['state'] / 'enabled'
+        if point == 'missing':
+            marker = self.fx.project / 'holdout.json'
+        held = marker.with_name('withheld')
+        prepare = learning_periodic_evaluation.review_inputs
+        read = Path.read_bytes
+        copy = shutil.copy2
+        protect = selection.holdout_resource_guard
+        later = []
+
+        def copying(src, dst, **kwargs):
+            if held.exists():
+                later.append('copy')
+            result = copy(src, dst, **kwargs)
+            if point == 'source' and src.parent == self.live and marker.exists():
+                marker.rename(held)
+            if point == 'probe' and 'trigger-codex-train-before' in dst.parts and marker.exists():
+                marker.rename(held)
+            return result
+
+        def guard(*args, **kwargs):
+            if point == 'missing' and marker.exists():
+                marker.rename(held)
+            return protect(*args, **kwargs)
+
+        def observe(path):
+            if held.exists() and path.name == 'holdout.json':
+                later.append(path.name)
+            data = read(path)
+            if point == 'validation' and path.name == 'train.json' and marker.exists():
+                marker.rename(held)
+            return data
+
+        def freeze(*args):
+            result = prepare(*args)
+            if point == 'frozen':
+                marker.rename(held)
+            return result
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(learning_periodic_evaluation, 'review_inputs', side_effect=freeze),
+              patch('scripts.run_eval.run_eval', run_eval if point == 'probe' else self.runner),
+              patch('scripts.run_eval.run_model', side_effect=AssertionError('unexpected launch')) as launch,
+              patch.object(selection, 'holdout_resource_guard', side_effect=guard),
+              patch.object(shutil, 'copy2', copying),
+              patch.object(Path, 'read_bytes', observe), self.assertRaises(InspectionStopped)):
+            learning_periodic.run_review(config, db, 1)
+        self.assertTrue(held.exists())
+        self.assertEqual(later, [])
+        launch.assert_not_called()
+        self.runner.assert_not_called()
+        self.optimizer.assert_not_called()
+        held.rename(marker)
+        self.assertEqual(self.fx.review(1)['items'][0]['status'], 'selection_no_repeated_miss')
+        self.fx.review(2)
+        self.runner.assert_called_once()
 
     def test_edited_skill_dataset_blocks_use_of_prior_approval(self):
         self.approved_cases()

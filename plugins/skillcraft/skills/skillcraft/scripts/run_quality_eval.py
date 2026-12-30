@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.runtime import add_runtime_args, run_model, profile_settings
+from scripts.inputs import reading_fixtures, recheck_input
 from scripts.harness import harness_metadata, model_ref, parse_harness_args
 from scripts.compliance import require_standard, assess
 from scripts.utils import copy_tree, digest, load_evals, read_json, safe_id, snapshot_fixtures, tree_hash, write_json
@@ -31,7 +32,9 @@ def run_quality(skill, evals, workspace, model, *, repeats=3, workers=1, previou
     if repeats < 1 or workers < 1 or stop_threshold < 1:
         raise ValueError('repeats, workers and stop_threshold must be positive')
     workspace.mkdir(parents=True, exist_ok=False)
-    rows = load_evals(evals)
+    with reading_fixtures():
+        recheck_input()
+        rows = load_evals(evals)
     pilot_ids = list(dict.fromkeys(pilot_ids or [rows[0]['id']]))
     if not set(pilot_ids) <= {row['id'] for row in rows}:
         raise ValueError('Unknown pilot case ID')
@@ -68,13 +71,13 @@ def run_quality(skill, evals, workspace, model, *, repeats=3, workers=1, previou
         configs = {'prompt_a': None, 'prompt_b': None}
     else:
         candidate = workspace / 'snapshots' / 'candidate' / skill_id
-        candidate_hash = copy_tree(skill, candidate, skill=True, readonly=True)
+        candidate_hash = copy_tree(skill, candidate, skill=True, readonly=True, recheck=recheck_input)
         write_json(workspace / 'compliance.json', assess(candidate, harness=harness))
         require_standard(candidate)
         configs = {'without_skill': None, 'with_skill': candidate}
     if previous:
         old = workspace / 'snapshots' / 'previous' / skill_id
-        copy_tree(previous, old, skill=True, readonly=True)
+        copy_tree(previous, old, skill=True, readonly=True, recheck=recheck_input)
         if historical_baseline is None:
             require_standard(old)
         else:
@@ -85,7 +88,8 @@ def run_quality(skill, evals, workspace, model, *, repeats=3, workers=1, previou
     runtime = selection['harness']
     manifest = {'schema_version': 1, 'kind': 'prompt_ab' if prompt_pair else 'quality', 'skill_id': None if prompt_pair else skill_id, **selection, 'model': model,
                 'judge_model': judge_model, 'repeats': repeats, 'workers': workers,
-                'configurations': {k: {'role': k, 'snapshot_hash': tree_hash(v) if v else None} for k, v in configs.items()},
+                'configurations': {k: {'role': k, 'snapshot_hash': tree_hash(v, recheck=recheck_input) if v else None}
+                                   for k, v in configs.items()},
                 'candidate_hash': candidate_hash, 'evals': rows, 'controlled_requested': profile is None,
                 **({'instruction_files': {key: {'sha256': value, 'placement': 'appended to the shared system instructions'} for key, value in instruction_hashes.items()}} if prompt_pair else {}),
                 'learning_internal': os.environ.get('SKILLCRAFT_LEARNING_INTERNAL') == '1',
@@ -129,8 +133,9 @@ def run_quality(skill, evals, workspace, model, *, repeats=3, workers=1, previou
                     'error': result.get('error') or grade.get('error') or grade['eval_feedback'].get('reason')}
         except Exception as error:
             from scripts.learning_dispatch import Deferred
+            from scripts.learning_scheduler_registry import InspectionStopped
 
-            if isinstance(error, Deferred):
+            if isinstance(error, (Deferred, InspectionStopped)):
                 raise
             write_json(target / 'orchestration-error.json', {'stage': stage, 'error': str(error)})
             if not (target / 'run.json').exists():

@@ -708,7 +708,10 @@ flowchart TD
     INPUTS -->|Yes| P["Select targets or resume unfinished items"]
     INPUTS -->|Yes, eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
     VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
-    VISIBLE -->|Yes| TRIGGER{"Repeated misses on training positives?"}
+    VISIBLE -->|Yes| PREP{"Approval and inputs available before the next read, copy or SQLite retry?"}
+    PREP -->|No, automatic| PAUSE
+    PREP -->|No, forced| BLOCK["Report the blocked item"]
+    PREP -->|Ready, description| TRIGGER{"Repeated misses on training positives?"}
     TRIGGER -->|No| END
     TRIGGER -->|Yes| DESC["Optimize only the description with one training retry"]
     DESC -->|Training passes| CHOICE["Check new positives and close negatives on holdout"]
@@ -717,7 +720,8 @@ flowchart TD
     P --> KIND{"Built-in review with A/B disabled?"}
     KIND -->|Yes| EVIDENCE["Check the live version, snapshot, and new evidence"]
     EVIDENCE --> QUEUE["Queue eligible corrections for Reflect and report zero A/B calls"]
-    KIND -->|No| A["Compare active version, predecessor when available, and clean baseline"]
+    KIND -->|No| PREP
+    PREP -->|Ready, quality| A["Compare active version, predecessor when available, and clean baseline"]
     A --> R["Record audit and per-harness reports"]
     R --> M{"Improve mode and eligible training evidence?"}
     M -->|No| END["Keep the report"]

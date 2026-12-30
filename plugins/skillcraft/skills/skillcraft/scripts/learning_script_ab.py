@@ -10,7 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 
 from scripts.grade import FIXTURE_MULTISET_CHECK, check_input_name, check_snapshot, validate_check_inputs
-from scripts.inputs import input_spec
+from scripts.inputs import input_spec, reading_fixtures, recheck_input
 from scripts.runtime import run_model, require_model_consent
 from scripts.utils import digest, parse_json_response, safe_id, tree_hash, write_json
 
@@ -33,7 +33,7 @@ OUTPUT_SCHEMA = {
 def _read_text(path, limit, label):
     from scripts.learning import read_regular
 
-    saved = read_regular(Path(path), max_bytes=limit)
+    saved = read_regular(Path(path), max_bytes=limit, missing_ok=False)
     if saved is None or b'\0' in saved[0]:
         raise ValueError(f'{label} is missing, binary, or exceeds the text limit')
     try:
@@ -42,7 +42,8 @@ def _read_text(path, limit, label):
         raise ValueError(f'{label} is not UTF-8 text') from error
 
 
-def _snapshot_skill(root):
+@reading_fixtures()
+def _snapshot_skill(root, *, recheck=recheck_input):
     from scripts.learning import SECRET
 
     root = Path(root)
@@ -68,6 +69,8 @@ def _snapshot_skill(root):
             relative = path.relative_to(root).as_posix()
             if not relative or any(not part or part.startswith('.') for part in relative.split('/')):
                 raise ValueError('Unsafe skill snapshot path')
+            if recheck is not None:
+                recheck()
             text = _read_text(path, MAX_SKILL_FILE, f'Skill file {relative}')
             if path.suffix.lower() in {'.key', '.pem', '.p12'} or SECRET.search(text):
                 raise ValueError('Skill snapshot has material that cannot be sent for script A/B')
@@ -80,6 +83,7 @@ def _snapshot_skill(root):
     return files
 
 
+@reading_fixtures()
 def _frozen_fixture(case, fixture_base):
     from scripts.learning import SECRET
 
@@ -95,6 +99,7 @@ def _frozen_fixture(case, fixture_base):
         source = Path(spec['source']).resolve(strict=True)
         if not source.is_relative_to(base) or source.is_symlink():
             raise ValueError('Fixture is outside the approved frozen fixture directory')
+        recheck_input()
         text = _read_text(source, MAX_FIXTURE_FILE, f"Fixture {spec['destination']}")
         if SECRET.search(text):
             raise ValueError('Approved fixture has material that cannot be sent for script A/B')
@@ -253,7 +258,7 @@ def evaluate_static_pair(config, name, versions, cases, output, harness, models,
             version_hashes[label] = None
             skill_content[label] = None
         else:
-            version_hashes[label] = tree_hash(root)
+            version_hashes[label] = tree_hash(root, recheck=recheck_input)
             skill_content[label] = _snapshot_skill(root)
     validated = {case['id']: _checks(case) for case in cases}
     fixtures = {case['id']: _frozen_fixture(case, fixture_base) for case in cases}

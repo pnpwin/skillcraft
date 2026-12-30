@@ -2398,7 +2398,7 @@ def work(config, *, lock_fd=None, reflect_topic=None, periodic_review_now=False,
                     return config_for(config['root'], trusted_internal=True, _recheck=review_db.check)
 
                 def consent():
-                    _require_current(config, reload_config=reload_review)
+                    _require_current(config, reload_config=reload_review, reader=review_db)
 
                 from scripts.learning_timing_background import job as timing_job
                 pending_timings = []

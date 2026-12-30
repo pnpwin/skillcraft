@@ -82,14 +82,16 @@ def _input_identity(roles):
     ])
 
 
-def guard_independent_inputs(config, roles, holdout_prompts):
-    protected = holdout_resource_guard(config)
+def guard_independent_inputs(config, roles, holdout_prompts, *, recheck=None):
+    protected = holdout_resource_guard(config, recheck=recheck)
     holdout_hashes = {value for role in roles for case in role['splits']['holdout']
                       for value in role['fixtures'][case['id']].values()}
     for role in roles:
         for case in role['splits']['train']:
             for fixture in case['files']:
-                saved = read_regular(Path(fixture['source']), max_bytes=MAX_FIXTURE_FILE)
+                if recheck is not None:
+                    recheck()
+                saved = read_regular(Path(fixture['source']), max_bytes=MAX_FIXTURE_FILE, missing_ok=recheck is None)
                 if saved is None:
                     raise ValueError('Training fixture exceeds the isolated evaluation limit')
                 contents = ' ' + re.sub(r'\W+', ' ', saved[0].decode('utf-8').casefold()).strip() + ' '
@@ -97,8 +99,12 @@ def guard_independent_inputs(config, roles, holdout_prompts):
                         or any(f' {prompt} ' in contents for prompt in holdout_prompts if prompt)
                         or protected(None, saved[0])):
                     raise ValueError('Training fixtures overlap an approved holdout')
-        for relative, content in _snapshot_skill(role['snapshot']).items():
+        if recheck is not None:
+            recheck()
+        for relative, content in _snapshot_skill(role['snapshot'], recheck=recheck).items():
             text = ' ' + re.sub(r'\W+', ' ', content.casefold()).strip() + ' '
+            if recheck is not None:
+                recheck()
             if (digest(role['snapshot'] / relative) in holdout_hashes
                     or protected(role['live'] / relative, content.encode('utf-8'))
                     or any(f' {prompt} ' in text for prompt in holdout_prompts if prompt)):

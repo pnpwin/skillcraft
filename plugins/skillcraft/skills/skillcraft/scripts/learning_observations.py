@@ -480,7 +480,10 @@ def _read_inspection_input(root, path, expected, *, max_bytes=MAX_ARTIFACT_BYTES
     with ExitStack() as descriptors:
         root_fd = _open_artifact_directories(root.parts, descriptors)
         captured = _capture_artifact_file(root_fd, relative, max_bytes=max_bytes)
-    if captured is None or captured[1]['sha256'] != expected:
+    if captured is None:
+        from scripts.inputs import InputUnavailable
+        raise InputUnavailable('Inspection input changed since approval')
+    if captured[1]['sha256'] != expected:
         raise ValueError('Inspection input changed since approval')
     return captured[0]
 

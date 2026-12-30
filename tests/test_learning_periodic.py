@@ -446,6 +446,202 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual('publication_restored', self.review(2)['items'][0]['status'])
         self.assertEqual(previous, tree_hash(self.live))
 
+    def test_withdrawal_after_the_selected_train_manifest_stops_before_fixtures(self):
+        self.interrupt_inputs('manifest')
+
+    def test_withdrawal_in_skill_validation_stops_before_the_holdout(self):
+        self.interrupt_inputs('validation')
+
+    def test_withdrawal_after_the_first_fixture_copy_stops_before_hashing_it(self):
+        self.interrupt_inputs('copy')
+
+    def test_withdrawal_between_evidence_queries_stops_before_protected_cases(self):
+        self.interrupt_inputs('evidence')
+
+    def test_temporarily_missing_validation_fixture_keeps_the_same_review(self):
+        self.interrupt_inputs('missing')
+
+    def test_withdrawal_between_runner_fixture_copies_resumes_the_audit(self):
+        self.interrupt_inputs('runner')
+
+    def test_interrupted_fixture_named_like_a_request_is_still_only_input(self):
+        self.interrupt_inputs('runner', destination='request.pending.json')
+
+    def test_missing_frozen_fixture_does_not_finish_the_selected_review(self):
+        self.interrupt_inputs('frozen-missing')
+
+    def test_missing_evaluation_manifest_does_not_finish_the_selected_review(self):
+        self.interrupt_inputs('missing-evals')
+
+    def test_missing_approved_dataset_during_runner_consent_does_not_seal_a_result(self):
+        self.interrupt_inputs('missing-at-consent')
+
+    def test_explicit_review_identifies_a_missing_dataset_without_claiming_approval_changed(self):
+        self.publish('Use the word correct.')
+        self.interrupt_audit(1)
+        (self.project / 'train.json').unlink()
+        item, = self.review(1)['items']
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('train.json', item['reason'])
+        self.assertEqual(self.quality_calls, [])
+
+    def test_absent_approved_dataset_inside_live_skill_pauses_instead_of_finishing_as_an_edit(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        proposal = self.home / 'proposal'
+        proposal.mkdir()
+        shutil.copy2(self.project / 'train.json', proposal / 'train.json')
+        self.publish('Use the word correct.')
+        dataset = self.live / 'train.json'
+        skills = self.policy['skills'] = self.policy['automation'].pop('cases')
+        skills['fixture-skill']['train'] = dataset.relative_to(self.project).as_posix()
+        self.enroll()
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        dataset.rename(self.home / 'withheld')
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch('scripts.learning_periodic_evaluation.run_quality') as run,
+              self.assertRaises(InspectionStopped)):
+            periodic.run_review(config, db, 1)
+        run.assert_not_called()
+        (self.home / 'withheld').rename(dataset)
+        self.assertEqual(frozen, cohort.read_bytes())
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(len(self.quality_calls), 1)
+
+    def test_interrupted_launch_does_not_seal_an_incomplete_benchmark(self):
+        self.interrupt_inputs('launch')
+
+    def test_withdrawal_during_last_manifest_read_prevents_the_native_grant(self):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+        from scripts.runtime import model_consent
+
+        self.publish('Use the word correct.')
+        config = learning.config_for(self.project)
+        enabled = config['state'] / 'enabled'
+        reads, grants = [], []
+        read = Path.read_bytes
+
+        def capture(path):
+            data = read(path)
+            if path == self.project / 'holdout.json':
+                reads.append(path)
+                if len(reads) == 2:
+                    enabled.rename(enabled.with_name('withheld'))
+            return data
+
+        with learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True):
+            reader = periodic.review_reader(config, db)
+            worker = learning_dispatch.current()
+            with (model_consent(lambda: periodic._require_current(config, reader=reader)),
+                  patch.object(worker, 'demand', return_value=False), patch.object(Path, 'read_bytes', capture),
+                  self.assertRaises(InspectionStopped)):
+                worker.grant(lambda: grants.append(True))
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(grants, [])
+
+    def interrupt_inputs(self, point, *, destination=None):
+        from scripts import learning_dispatch
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        self.publish('Use the word correct.')
+        auto = self.policy['automation']
+        auto.update(auto_apply=False, periodic_review={'mode': 'audit'})
+        if point in {'validation', 'missing'}:
+            self.policy['skills'] = auto.pop('cases')
+        for split in ('train', 'holdout'):
+            fixture = self.project / f'{split}.txt'
+            write_json(fixture, {'example': split})
+            path = self.project / f'{split}.json'
+            data = json.loads(path.read_text())
+            data['evals'][0]['files'] = [{'source': str(fixture), 'destination': destination or fixture.name}]
+            write_json(path, data)
+        self.enroll()
+        cohort = self.interrupt_audit(1)
+        frozen = cohort.read_bytes()
+        config = learning.config_for(self.project)
+        watched = self.project / 'train.txt' if point == 'missing' else config['state'] / 'enabled'
+        if point == 'missing-at-consent':
+            watched = self.project / 'train.json'
+        held = watched.with_name('withheld')
+        after = []
+        prepare, read, copy = periodic.review_inputs, Path.read_bytes, shutil.copy2
+        original_open = Path.open
+
+        def opening(path, *args, **kwargs):
+            if point == 'missing-evals' and path.name == 'evals.json' and path.exists() and not args:
+                raise FileNotFoundError('Frozen manifest unavailable')
+            if held.exists() and path.name == destination and 'snapshots' in path.parts:
+                after.append(path.name)
+            return original_open(path, *args, **kwargs)
+
+        def observe(path):
+            if held.exists() and path.name in {'holdout.json', 'train.txt', 'holdout.txt'}:
+                after.append(path.name)
+            data = read(path)
+            if path.name == 'train.json' and point in {'manifest', 'validation'} and watched.exists():
+                watched.rename(held)
+            return data
+
+        def copying(src, dst, **kwargs):
+            if held.exists():
+                after.append('copy')
+            if point == 'frozen-missing' and 'audit-codex' in dst.parts:
+                raise FileNotFoundError('Frozen input unavailable')
+            result = copy(src, dst, **kwargs)
+            if (point == 'copy' or point == 'runner' and 'audit-codex' in dst.parts) and watched.exists():
+                watched.rename(held)
+            return result
+
+        def trace(sql):
+            if 'FROM evidence WHERE' in sql or 'FROM protected_session_cases' in sql:
+                if held.exists():
+                    after.append('query')
+                elif point == 'evidence':
+                    watched.rename(held)
+
+        def selected(*args):
+            if point == 'missing':
+                watched.rename(held)
+            db.set_trace_callback(trace)
+            try:
+                with patch.object(Path, 'read_bytes', observe):
+                    return prepare(*args)
+            finally:
+                db.set_trace_callback(None)
+
+        def before_launch(*args, **kwargs):
+            if watched.exists():
+                watched.rename(held)
+            if point == 'missing-at-consent':
+                periodic._require_current(config, reader=periodic.review_reader(config, db))
+            raise InspectionStopped
+
+        with (learning.connection(config) as db, learning_dispatch.automatic(config, db, background=True),
+              patch.object(periodic, 'review_inputs', side_effect=selected),
+              patch.object(Path, 'open', opening),
+              patch.object(shutil, 'copy2', copying),
+              patch('scripts.run_quality_eval.run_model', side_effect=before_launch) as launch,
+              patch('scripts.learning_periodic_evaluation.render_quality_review', side_effect=OSError),
+              self.assertRaises(InspectionStopped)):
+            periodic.run_review(config, db, 1)
+        self.assertEqual(launch.call_count, int(point in {'launch', 'missing-at-consent'}))
+        self.assertEqual(held.exists(), point not in {'frozen-missing', 'missing-evals'})
+        self.assertEqual(after, [])
+        self.assertFalse(list(cohort.parent.rglob('benchmark.json')))
+        if point in {'evidence', 'manifest', 'missing', 'copy', 'validation'}:
+            self.assertFalse(list(cohort.parent.rglob('evals.json')))
+        self.assertEqual(frozen, cohort.read_bytes())
+        if held.exists():
+            held.rename(watched)
+        self.assertEqual('audited', self.review(1)['items'][0]['status'])
+        self.assertEqual('empty', self.review(2)['status'])
+        self.assertEqual(len(self.quality_calls), 1)
+
     def test_same_approval_resumes_after_temporary_loss(self):
         from scripts import learning_dispatch
 

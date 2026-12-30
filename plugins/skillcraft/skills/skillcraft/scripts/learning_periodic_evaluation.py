@@ -2,12 +2,13 @@
 from hashlib import sha256
 from pathlib import Path
 
-from scripts.inputs import input_specs, serial_inputs
+from scripts.inputs import input_specs, recheck_input, serial_inputs
 from scripts.learning import dataset_snapshot, local_path
 from scripts.learning_candidates import _check_matrix, _evaluation_hash, render_quality_review
 from scripts.learning_dispatch import validation_workspace
 from scripts.learning_reflection import approved_cases, independent_checks
 from scripts.learning_resources import _attempts, _eval_attempts, _summary
+from scripts.learning_scheduler_registry import Inspection
 from scripts.learning_worker import approved_runner, families
 from scripts.run_quality_eval import run_quality
 from scripts.runtime import require_model_consent
@@ -16,19 +17,24 @@ from scripts.utils import digest, read_json, snapshot_fixtures, write_json
 
 def review_inputs(config, db, name, live, version, directory):
     """Use only the dataset and fixture bytes explicitly approved for this skill."""
+    recheck = db.check if isinstance(db, Inspection) else None
     identity = {'name': name, 'source_path': str(live), 'source_hash': version}
-    approved, fixture_root = approved_cases(config, name, identity, require_editable_body=False)
+    approved, fixture_root = approved_cases(config, name, identity, require_editable_body=False, recheck=recheck)
     if not approved:
         raise ValueError('Approve train and independent holdout cases for this skill')
     root = config['root'].resolve()
     splits, expected_hashes = {}, {}
     for split in ('train', 'holdout'):
         approval = approved[split]
+        if recheck is not None:
+            recheck()
         contents, cases = dataset_snapshot(local_path(root, approval['path']))
         if sha256(contents).hexdigest() != approval['sha256']:
             raise ValueError('Approved dataset changed; re-enable Learning')
         splits[split] = cases
         for row in cases:
+            if recheck is not None and row.get('files'):
+                recheck()
             specs = input_specs(row.get('files', []), fixture_root)
             expected = expected_hashes[row['id']] = {}
             for spec in specs:
@@ -38,6 +44,8 @@ def review_inputs(config, db, name, live, version, directory):
                 relative = source.relative_to(root).as_posix()
                 expected_digest = approval['fixtures'].get(
                     (row['id'], spec['destination'], relative) if fixture_root != root else relative)
+                if recheck is not None:
+                    recheck()
                 if not expected_digest or digest(source) != expected_digest:
                     raise ValueError('Approved fixture changed; re-enable Learning')
                 expected[spec['destination']] = expected_digest
@@ -52,7 +60,7 @@ def review_inputs(config, db, name, live, version, directory):
     for row in train + holdout:
         if ('session_fixture_hashes' in row and row['session_fixture_hashes'] != expected_hashes[row['id']]):
             raise ValueError('Approved fixture differs from an inherited protected case')
-    frozen, actual = snapshot_fixtures(train + holdout, root, directory)
+    frozen, actual = snapshot_fixtures(train + holdout, root, directory, recheck=recheck)
     if actual != expected_hashes:
         raise ValueError('Evaluation inputs changed while taking their snapshot')
     for row in train + holdout:
@@ -65,9 +73,9 @@ def review_inputs(config, db, name, live, version, directory):
 def evaluate(config, name, current, previous, cases, evals, workspace, harness, models, *, repeats, timeout,
              before_model=None):
     """Open or reuse a completed quality workspace, then verify every pair."""
-    expected_arms = {'with_skill': _evaluation_hash(current), 'without_skill': None}
+    expected_arms = {'with_skill': _evaluation_hash(current, recheck=recheck_input), 'without_skill': None}
     if previous:
-        expected_arms['previous_skill'] = _evaluation_hash(previous)
+        expected_arms['previous_skill'] = _evaluation_hash(previous, recheck=recheck_input)
     if workspace.exists():
         manifest = workspace / 'review-result.json'
         if not manifest.is_file():
@@ -80,7 +88,7 @@ def evaluate(config, name, current, previous, cases, evals, workspace, harness, 
         require_model_consent()
         if before_model:
             before_model()
-        with approved_runner(config, harness, models, skill_name=name), validation_workspace(workspace):
+        with approved_runner(config, harness, models, skill_name=name), validation_workspace(workspace, audit=True):
             report = run_quality(current, evals, workspace, models['model'], previous=previous, repeats=repeats,
                                  timeout=timeout, judge_model=models.get('judge_model'), harness=harness)
         if (workspace / 'benchmark.json').is_file():
@@ -143,7 +151,7 @@ def evaluate_static(config, name, versions, cases, workspace, harness, models, *
                   'report': str(report), 'report_hash': saved['report_hash'],
                   'harness': harness, 'model': models['model']}
     else:
-        with validation_workspace(workspace):
+        with validation_workspace(workspace, audit=True):
             result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
                                           repeats=repeats, timeout=timeout, fixture_base=fixture_base,
                                           before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)
