@@ -17,7 +17,7 @@ def protect(f, text):
 
 class MissingContextTests(unittest.TestCase):
     def run_unbound(self, *, change=None, second='draft', first='draft', reconsider=True, apply=True,
-                    early_limit=None, read_only=False, duplicate=False, first_fields=None,
+                    early_limit=None, read_only=False, first_fields=None,
                     description='Process ledger transfers.', extra='', before_send=None):
         f = test_learning_task_review.TaskReviewTests()
         self.addCleanup(f.doCleanups)
@@ -74,8 +74,6 @@ class MissingContextTests(unittest.TestCase):
                     second(answer, path)
                 else:
                     answer['decision'] = second
-            elif duplicate:
-                answer['matches'].append(f.skill.name)
             elif first_fields:
                 answer.update(first_fields)
             if len(calls) == 1:
@@ -187,6 +185,7 @@ class MissingContextTests(unittest.TestCase):
     def test_no_fallback_to_first_draft_on_unusable_second_response(self):
         for second in ('failed', lambda reply, path: reply.update(old_text='Missing quote'),
                        lambda reply, path: reply.update(name='other-skill'),
+                       lambda reply, path: reply.update(matches=['ledger-guide', 'ledger-guide']),
                        lambda reply, path: reply.update(name='ledger-guide', skill_md='Create instead'),
                        lambda reply, path: reply.update(matches=[]),
                        lambda reply, path: reply.update(skill_md='Create instead')):
@@ -445,10 +444,23 @@ class MissingContextTests(unittest.TestCase):
         self.assertTrue(f.lesson()['candidate_id'])
 
     def test_repeated_name_still_refers_to_one_unique_target(self):
-        f, calls, before, after = self.run_unbound(duplicate=True)
+        for name in ('', 'ledger-guide'):
+            with self.subTest(name=name):
+                fields = {'name': name, 'matches': ['ledger-guide', 'ledger-guide']}
+                f, calls, before, after = self.run_unbound(first_fields=fields)
+                self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
+                self.assertEqual(f.lesson()['targets'], ['ledger-guide'])
+                self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+
+    def test_exact_quote_in_first_draft_cannot_replace_failed_lookup(self):
+        fields = {'name': 'ledger-guide', 'old_text': 'List each current holder.',
+                  'new_text': 'List each current holder using the most recent transfer.'}
+        f, calls, before, after = self.run_unbound(first_fields=fields, second='failed')
         self.assertEqual(calls, [('reflector', False), ('reflector-target', True)])
-        self.assertEqual(f.lesson()['targets'], ['ledger-guide'])
-        self.assertEqual(after, before.replace(f.old, f.old + ' ' + f.step))
+        self.assertIn(fields['old_text'], before)
+        self.assertEqual(before, after)
+        self.assertFalse(f.calls)
+        self.assertFalse(learning.staged_candidates(f.config['state']))
 
     def test_skip_and_conflict_also_require_the_compared_file_version(self):
         for decision in ('skip', 'conflict'):
