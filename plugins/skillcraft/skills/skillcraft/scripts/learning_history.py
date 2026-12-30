@@ -1506,7 +1506,7 @@ def history_observations(sessions, turn_ids=(), *, holdout=(), excluded=(), db=N
     kept_holdout = sorted(holdout_identities(holdout))
     for session in sessions:
         held_session = withheld and withheld(session.get('harness', 'codex'), session['session'],
-                                             (t['user'] for t in session['turns']))
+                                             (t.get(role) for t in session['turns'] for role in ('user', 'assistant')))
         previous = None
         for turn in session['turns']:
             turn_id = turn['id']
@@ -1947,10 +1947,12 @@ def _repeated_evidence(config, db, sessions, turn_ids):
         raise ValueError('A selected turn is missing or incomplete in the selected native sessions')
 
     evidence = []
+    held_sessions = {id(s) for s in sessions if withheld and withheld(
+        s.get('harness', 'codex'), s['session'], (t.get(role) for t in s['turns'] for role in ('user', 'assistant')))}
     for turn_id, (session, turn) in selected.items():
         session_id = session['session']
         harness = session.get('harness', 'codex')
-        if withheld and withheld(harness, session_id, (t['user'] for t in session['turns'])):
+        if id(session) in held_sessions:
             continue
         if _excluded_turn(db, config['root'], session, (turn_id,)):
             continue
@@ -1959,8 +1961,7 @@ def _repeated_evidence(config, db, sessions, turn_ids):
                                               profile=session.get('history_profile')))
         if excluded and (not bindings or excluded.intersection(bindings)):
             continue
-        if (_matches_holdout((turn['user'], turn['assistant']), heldout_ids, heldout_prompts)
-                or (withheld and withheld(harness, session_id, (turn['user'], turn['assistant'])))):
+        if _matches_holdout((turn['user'], turn['assistant']), heldout_ids, heldout_prompts):
             continue
         request = _excerpt(turn['user'], limit=_PAIRED_EXCERPT_LIMIT)
         outcome = _excerpt(turn['assistant'], limit=_PAIRED_EXCERPT_LIMIT)

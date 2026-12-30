@@ -41,6 +41,44 @@ class SampleFixture(FollowupFixture):
 
 
 class SampleTests(SampleFixture):
+    def test_instruction_referring_to_unavailable_inputs_is_not_a_text_task(self):
+        self.open_window()
+        missing = ['Sort the records in ledger.csv: ascending by amount.',
+                   'Summarize our conversation: hello',
+                   'Translate the last message from our other chat: into French.',
+                   'Rewrite the text from our last conversation: keep its tone.',
+                   'Переведи последнее сообщение из нашего чата: на английский.']
+        for i, prompt in enumerate(missing):
+            self.send(f'missing-{i}', prompt, answer='Please provide the missing text.')
+        self.send('real', 'Отсортируй названия: ясень, клён.', answer='клён, ясень')
+        self.assertEqual(self.assess()['exclusions'], {'not_self_contained': len(missing)})
+        with learning.connection(self.config) as db:
+            tasks = db.execute("""SELECT m.session FROM followup_samples s JOIN outcome_attempts a ON a.id=s.attempt
+                                  JOIN messages m ON m.seq=a.user_seq WHERE s.status='ready'""").fetchall()
+            self.assertEqual([r[0] for r in tasks], ['real'])
+
+    def test_quote_in_either_role_excludes_later_turns_in_the_same_session(self):
+        from scripts import learning_history as history
+
+        self.open_window()
+        self.send('chosen')
+        self.assertEqual(self.assess()['ready'], 1)
+        for role in ('user', 'assistant'):
+            prompt = 'Please reverse this result: ASH / ELM / WILLOW' if role == 'user' else 'Repeat the results.'
+            answer = 'Done.' if role == 'user' else 'The list is ASH / ELM / WILLOW.'
+            self.send(role, prompt, answer=answer, start=None)
+            self.send(role, 'Return the middle label in the chart.', turn='later', answer='elm', start=None)
+            turns = [dict(id='quote', user=prompt, assistant=answer),
+                     dict(id='later', user='Return the middle label in the chart.', assistant='elm')]
+            sessions = [dict(session='import', harness='codex', history_profile='b' * 64, turns=turns)]
+            with self.subTest(role=role):
+                self.assertEqual(self.entered(), [])
+                with learning.connection(self.config) as db:
+                    observations, _ = history._observations_for(self.config, db, sessions, ['later'], True)
+                    self.assertEqual(observations, [])
+                    self.assertEqual(history._repeated_evidence(self.config, db, sessions, ['later']), [])
+        self.assertEqual(len(self.entered(assessment=True)), 5)
+
     def test_select_one_pending_task_without_withholding_the_rest_of_learning(self):
         self.open_window()
         self.send('first')
@@ -173,6 +211,46 @@ class SampleTests(SampleFixture):
 
 
 class ProfileSampleTests(SampleFixture):
+    def test_native_session_metadata_requires_active_project_approval(self):
+        profile = self.enroll()
+        local = learning.config_for(self.project, hermes_home=profile)
+        view = learning._hermes_view_inventory
+        self.assertTrue(view(local, profile, 'first').get('followup_comparisons'))
+        (self.state / 'enabled').unlink()
+        self.assertNotIn('followup_comparisons', view(local, profile, 'second'))
+
+    def test_prior_project_prompt_prevents_hermes_replay(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('early')
+        self.open_window()
+        self.send('same', REQUEST.upper(), client='hermes', profile=profile)
+        self.sync(profile)
+        self.assertEqual(self.assess()['exclusions'], {'overlap': 1})
+        self.assertEqual(self.status()['ready'], 0)
+
+    def test_withdrawal_between_profile_read_and_shared_commit(self):
+        from unittest.mock import patch
+        from scripts import learning_followup_hermes as hermes
+
+        profile = self.enroll()
+        self.open_window()
+        self.send('same', client='hermes', profile=profile)
+        self.sync(profile)
+        original = hermes.original_request
+
+        def withdraw(*args, **kwargs):
+            answer = original(*args, **kwargs)
+            self.assertEqual(answer, REQUEST)
+            self.enroll(automatic=False)
+            return answer
+
+        with patch.object(hermes, 'original_request', side_effect=withdraw) as read:
+            self.assess()
+            read.assert_called_once()
+        self.assertEqual(self.status()['ready'], 0)
+        self.assertEqual(self.assess()['ready'], 0)
+
     def enroll(self, name='test', *, automatic=True):
         from types import SimpleNamespace
         profile = self.home / name

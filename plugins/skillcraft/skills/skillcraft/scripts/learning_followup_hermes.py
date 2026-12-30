@@ -10,10 +10,10 @@ from scripts.learning_followup_samples import _exists, _reads, _request, _turn, 
 from scripts.learning_journal import _digest
 from scripts.learning_journal_hermes import _profile
 from scripts.learning_scheduler import timer_target
-from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, Inspection, InspectionStopped, WorkerInspection
 
 
-def _stamp(scope, shared=None):
+def _permitted_profile(scope, shared=None):
     pair = scope and learning_profile.connected_policies(scope, clock_only=True)
     if not pair:
         return None
@@ -22,7 +22,21 @@ def _stamp(scope, shared=None):
     if (not identity or (shared is not None and identity != grant(shared))
             or not local.get('continuous_v1') or not permits(local, 'comparison')):
         return None
-    return timer_target({**local, **scope})
+    return {**local, **scope}
+
+
+def _stamp(scope, shared=None):
+    profile = _permitted_profile(scope, shared)
+    return timer_target(profile) if profile else None
+
+
+def session_metadata_allowed(config, profile):
+    """Recheck the project grant before asking Hermes for the live session start."""
+    try:
+        # A first capture may still need to create its local journal.
+        return bool(_permitted_profile(learning_profile.profile_context(config['root'], profile)))
+    except (InspectionStopped, EnrollmentUnavailable, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return False
 
 
 def remember(db, config, profile, key, seq, role, started):
@@ -93,7 +107,8 @@ def original_request(db, config, sample, held):
         return None
 
     def approved():
-        return _stamp(scope, config) == sample['profile_stamp']
+        return (_stamp(scope, config) == sample['profile_stamp']
+                and learning_profile.same_profile(scope, learning_profile.profile_context(config['root'], profile)))
 
     if not approved():
         return None
@@ -109,4 +124,6 @@ def original_request(db, config, sample, held):
                                       (row['user_seq'], sample['profile_stamp'], sample['started_ms'])).fetchone()):
             return None
         text = _request(source, config, sample, row, held)
+        if text and isinstance(db, WorkerInspection):
+            db.require_at_commit(approved)
         return text if approved() else None

@@ -2900,8 +2900,11 @@ def _record_hermes_view_receipts(db, session, events):
 def _hermes_view_inventory(config, home, session):
     if home is None or not session or len(session) > 256:
         return {}
-    sampling = ({'followup_comparisons': True} if config.get('auto_import') and
-                (config.get('automation') or {}).get('followup_comparisons') is True else {})
+    sampling = {}
+    if config.get('auto_import') and (config.get('automation') or {}).get('followup_comparisons') is True:
+        from scripts.learning_followup_hermes import session_metadata_allowed
+        if session_metadata_allowed(config, home):
+            sampling['followup_comparisons'] = True
     journal = config['state'] / 'journal.sqlite'
     if journal.is_file() and journal.resolve() == journal:
         try:

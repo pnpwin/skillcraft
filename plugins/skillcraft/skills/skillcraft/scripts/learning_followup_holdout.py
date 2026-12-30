@@ -42,10 +42,6 @@ def protected(db, config=None):
         # Common one-word replies such as "OK" cannot identify a copied task.
         if answer and m > 1:
             lengths[m].add(answer)
-    for harness, session, key in db.execute(
-            "SELECT harness,session,case_key FROM messages WHERE role='user' AND case_key IS NOT NULL"):
-        if key in prompts:
-            sessions.add((harness, _id(session)))
 
     def matches(text):
         for spelling in _spellings(text):
@@ -56,8 +52,20 @@ def protected(db, config=None):
                         return True
         return False
 
+    checked = set()
+
     def blocked(harness, session, fields, keys=()):
-        return ((harness, _id(session)) in sessions or not prompts.isdisjoint(keys)
+        # A later turn can depend on an earlier quote without repeating it.
+        # Only inspect sessions present in this training or import request.
+        identity = harness, _id(session)
+        if session and identity not in checked and identity not in sessions:
+            checked.add(identity)
+            for key, text in db.execute("SELECT case_key,excerpt FROM messages WHERE harness=? AND session=?",
+                                        (harness, session)):
+                if key in prompts or (text and matches(text)):
+                    sessions.add(identity)
+                    break
+        return (identity in sessions or not prompts.isdisjoint(keys)
                 or any(matches(field) for field in fields if isinstance(field, str)))
     return blocked
 

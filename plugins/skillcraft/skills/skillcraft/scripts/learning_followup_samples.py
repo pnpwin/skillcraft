@@ -52,7 +52,11 @@ def _standalone(prompt):
     # The first supported comparison is a transformation of supplied text.
     # A runner cannot reconstruct an attachment, prior conversation or live state.
     instruction, *data = re.split(r'[:\n]', prompt, maxsplit=1)
-    return (data and data[0].strip() and re.search(
+    if (not data or not data[0].strip() or re.search(
+            r'\b\w+\.[a-z]+\b|\b(?:chat|conversation|discussion|dialogue|message|reply|session|last|'
+            r'чат\w*|разговор\w*|бесед\w*|диалог\w*|сообщени\w*|прошл\w*|последн\w*)\b', instruction, re.I)):
+        return False
+    return (re.search(
         r'\b(?:sort|format|convert|rewrite|categorize|classify|group|count|list|extract|summarize|translate|'
         r'compute|calculate|total|normalize|reorder|return|render|transform|arrange|'
         r'отсортируй|упорядочь|преобразуй|переведи|сгруппируй|посчитай|подсчитай|'
@@ -133,6 +137,10 @@ def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, 
     reason = _reason(source, config, row, window, started)
     if shared['user_seq'] <= window['after_seq'] or (received_ms is not None and received_ms <= window['opened_ms']):
         reason = 'not_a_new_session'
+    if not reason and original is not None and db.execute(
+            "SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
+            (shared['user_seq'], row['case_key'])).fetchone():
+        reason = 'overlap'
     if not reason and _exists(db, 'followup_samples'):
         if db.execute("SELECT 1 FROM followup_samples WHERE prompt_key=? AND attempt<>? LIMIT 1",
                       (row['case_key'], attempt)).fetchone():
@@ -222,6 +230,7 @@ def pending(db, identity):
 
 
 def prepare(db, reader, config, identity, unchanged):
+    revision = reader.execute("PRAGMA data_version").fetchone()[0]
     samples = pending(reader, identity)
     if not samples:
         return
@@ -246,6 +255,8 @@ def prepare(db, reader, config, identity, unchanged):
         return
     reader.begin_immediate()
     try:
+        if reader.execute("PRAGMA data_version").fetchone()[0] != revision:
+            raise InspectionStopped
         reader.require_at_commit(unchanged)
         for status, reason, sample in updates:
             reader.execute("""UPDATE followup_samples SET status=?,reason=?
