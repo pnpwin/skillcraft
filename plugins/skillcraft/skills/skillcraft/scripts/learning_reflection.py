@@ -128,6 +128,8 @@ def _key(row):
 
     key = [POLICY, row['topic'], row['skill'], row['version'], row['kind'], row['independent'],
            prompt_key(row['excerpt'])]
+    if row['kind'] == 'correction' and 'details' in row.keys() and row['harness'] == 'hermes':
+        key[-1] = json.loads(row['details']).get('hermes_feedback_digest', key[-1])
     if row['kind'] == 'task' and 'details' in row.keys():
         details = json.loads(row['details'] or '{}')
         if 'outcome_key' in details:
@@ -200,6 +202,8 @@ def _evidence(row):
                 'answer': clean(answer)[:700], 'feedback': clean(row['excerpt'])[:700],
                 'skill': row['skill'], 'version': row['version'],
                 'ambiguous_use': detail.get('ambiguous_use') is True}
+    if authority == 'user_rule' and detail.get('hermes_feedback_digest') and row['harness'] == 'hermes':
+        evidence['feedback'] = clean(row['excerpt'])
     case = detail.get('case')
     if authority == 'verified_result' and isinstance(case, dict):
         requirements = [item for item in case.get('expectations', [])[:8] if isinstance(item, str)]

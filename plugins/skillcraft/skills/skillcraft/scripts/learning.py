@@ -2025,40 +2025,6 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
                                      if has_observations else 0)
             imported_sessions = set()
-            if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
-                from scripts.learning_batch import due
-                from scripts.learning_observations import import_observations
-                source_profile = sha256(str(source['state']).encode()).hexdigest()
-                counts['observations'] = import_observations(db, hermes, completed_session, target,
-                                                            source_profile=source_profile,
-                                                            imported_sessions=imported_sessions)
-                if not activity_enabled:
-                    checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
-                if activity_enabled:
-                    allowed_turns = {row[0] for row in hermes.execute(
-                        'SELECT turn FROM hermes_activity_turns WHERE session=?', (completed_session,))}
-                    from scripts.learning_after_turn import enqueue_observations
-                    imported_rows = db.execute("SELECT * FROM observations WHERE id>? AND harness='hermes' "
-                                               "AND session=? ORDER BY id",
-                                               (new_observation_start, completed_session)).fetchall()
-                    from scripts.learning_automation import options
-
-                    triggers = options(target['automation'], 'after_turn')
-                    eligible = [r for r in imported_rows if triggers['on_correction'] or r['kind'] != 'correction']
-                    queued = (enqueue_observations(db, eligible, allowed_hermes_turns=allowed_turns)
-                              if triggers['enabled'] else [])
-                    if queued:
-                        from scripts.learning_after_turn import budget_available
-                        checkpoint |= budget_available(db)
-                if (automatic and source['automation'].get('reflect') is True
-                        and target['automation'].get('reflect') is True):
-                    from scripts.learning_after_turn import budget_available
-                    from scripts import learning_experience
-
-                    if counts['observations']:
-                        learning_experience.enqueue(db, target, after_id=new_observation_start)
-                    if learning_experience.pending(db):
-                        checkpoint |= budget_available(db)
             for entry in rows:
                 try:
                     witness = json.loads(entry['witness'])
@@ -2108,6 +2074,42 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     imported.update(identity.encode())
                 else:
                     counts['duplicates'] += 1
+            # Only a receipt admitted by the checks above may supply the
+            # rest of a correction beyond the observation preview.
+            if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
+                from scripts.learning_batch import due
+                from scripts.learning_observations import import_observations
+                source_profile = sha256(str(source['state']).encode()).hexdigest()
+                counts['observations'] = import_observations(db, hermes, completed_session, target,
+                                                            source_profile=source_profile,
+                                                            imported_sessions=imported_sessions)
+                if not activity_enabled:
+                    checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
+                if activity_enabled:
+                    allowed_turns = {row[0] for row in hermes.execute(
+                        'SELECT turn FROM hermes_activity_turns WHERE session=?', (completed_session,))}
+                    from scripts.learning_after_turn import enqueue_observations
+                    imported_rows = db.execute("SELECT * FROM observations WHERE id>? AND harness='hermes' "
+                                               "AND session=? ORDER BY id",
+                                               (new_observation_start, completed_session)).fetchall()
+                    from scripts.learning_automation import options
+
+                    triggers = options(target['automation'], 'after_turn')
+                    eligible = [r for r in imported_rows if triggers['on_correction'] or r['kind'] != 'correction']
+                    queued = (enqueue_observations(db, eligible, allowed_hermes_turns=allowed_turns)
+                              if triggers['enabled'] else [])
+                    if queued:
+                        from scripts.learning_after_turn import budget_available
+                        checkpoint |= budget_available(db)
+                if (automatic and source['automation'].get('reflect') is True
+                        and target['automation'].get('reflect') is True):
+                    from scripts.learning_after_turn import budget_available
+                    from scripts import learning_experience
+
+                    if counts['observations']:
+                        learning_experience.enqueue(db, target, after_id=new_observation_start)
+                    if learning_experience.pending(db):
+                        checkpoint |= budget_available(db)
             if counts['imported'] and not activity_enabled:
                 checkpoint |= queue(db, 'hermes-import:' + imported.hexdigest())
 

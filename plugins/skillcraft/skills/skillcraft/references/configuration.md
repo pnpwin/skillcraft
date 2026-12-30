@@ -819,9 +819,11 @@ When separately enrolled profiles reuse the same native message IDs, the
 importer also checks the skill version, case and retained correction text.
 A replay or a copy of the same exchange adds no second correction. Distinct
 corrections keep separate receipts, including case-sensitive instructions.
-The comparison uses only the sanitized text already retained by Learning.
-It cannot distinguish differences beyond that limit. Existing receipts
-and their processing status stay in place.
+For a matching approved session receipt, Reflect and periodic review use
+the same sanitized correction (up to 1,200 characters), including the holdout
+check. Without that receipt only the observation preview is available (up to
+700 characters). Differences beyond the retained text cannot be distinguished.
+Existing receipts and their processing status stay in place.
 With current project and profile enrollment and `ab_before_apply: false`,
 completed local tasks also wake scheduled Reflect in the active profile.
 Ordinary task evidence stays in that profile and model settings must be
