@@ -729,12 +729,14 @@ class PeriodicReviewTest(unittest.TestCase):
         })
 
         with (learning.connection(config) as db,
-              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]),
+              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]) as publications,
               patch('scripts.learning_periodic._evidence') as evidence):
             periodic._ensure_review_state(db)
             self.assertEqual([], periodic._plans(config, db, config['automation']['periodic_review']))
             evidence.assert_not_called()
+            publications.reset_mock()
             report = periodic.run_review(config, db, 8)
+            publications.assert_not_called()
 
         self.assertEqual('blocked', report['items'][0]['status'])
         self.assertIn('excluded', report['items'][0]['reason'])

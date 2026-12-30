@@ -1405,13 +1405,14 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                     if frozen_exists:
                         # The same bytes can return with a different predecessor.
                         # A changed hash has a separate recovery path in _review_item.
+                        _require_current(config, reload_config=reload_config, skill_name=plan['name'], reader=reader)
                         if resumed_publications is None:
                             resumed_publications = {
                                 group['target']: group['events'][-1]
                                 for group in list_pending_publications(config['state'], recheck=recheck)}
                         active = resumed_publications.get(plan['target'])
                         if (active and active['after_hash'] == latest['after_hash']
-                                and active['event_id'] != latest['event_id']):
+                                and active['event_id'] != latest.get('event_id')):
                             raise ValueError('Active publication changed since selecting the periodic cohort')
                     retry = _review_item(config, db, plan, entry, item_directory, policy,
                                          lambda: _write_report(directory, report), reload_config)
