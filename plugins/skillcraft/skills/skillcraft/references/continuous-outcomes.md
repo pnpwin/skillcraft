@@ -280,6 +280,9 @@ The new report describes retained observations as of `as_of` in UTC.
 Reading status recomputes the view locally from retained rows and never
 runs a model. Compare `data_version` to identify a changed estimate.
 `as_of` is the report time and can change on an identical reading.
+Numbered model labels apply only within a report. A version's `data_version`
+tracks the model used for each attempt even if its display label stays the
+same. Renumbering caused by unrelated timing records does not change it.
 Missing history stays missing.
 
 Each row separates scope, profile, source, skill name, snapshot hash and

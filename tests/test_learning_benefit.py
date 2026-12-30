@@ -1006,6 +1006,71 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(status['current_assessment']['judge']['unavailable'],
                          'hermes_profile_requires_ab_before_apply_false')
 
+    def timed_read(self, turn, version, model):
+        self.install('ledger', version)
+        self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+        facts = {'journal': {'client': 'codex_cli', 'timing': {'live': True, 'model': model},
+                             'usage': {'cost_usd': 0.04}}}
+        key = self.project, 'codex', turn, turn
+        learning.observe(*key, 'user', 'Count the records.', [], capture_facts=facts)
+        learning.observe(*key, 'assistant', 'Eight records.', self.inventory[:1], capture_facts=facts)
+        return self.inventory[0]['snapshot_hash']
+
+    def test_expiring_another_versions_model_does_not_change_this_estimate(self):
+        def read():
+            return {r['version']: r for r in self.summary()['versions']}
+
+        a = self.timed_read('first', 'A', 'private-one')
+        b = self.timed_read('second', 'B', 'private-two')
+        original = read()
+        self.assertNotEqual(original[a]['models'], original[b]['models'])
+        with learning.connection(self.config) as db:
+            db.execute("DELETE FROM request_timings WHERE rowid=(SELECT MIN(rowid) FROM request_timings)")
+        after = read()
+        self.assertEqual(after[a]['models'], {'unknown': 1})
+        self.assertNotEqual(after[a]['data_version'], original[a]['data_version'])
+        self.assertEqual(after[b]['resources'], original[b]['resources'])
+        self.assertEqual(after[b]['recent'][0]['data_version'], original[b]['recent'][0]['data_version'])
+        self.assertEqual(after[b]['data_version'], original[b]['data_version'])
+
+    def test_model_order_is_irrelevant_but_swapping_models_between_attempts_is_not(self):
+        self.timed_read('first', 'A', 'private-one')
+        self.timed_read('second', 'A', 'private-two')
+        original, = self.summary()['versions']
+        self.assertEqual(sorted(original['models'].values()), [1, 1])
+        with learning.connection(self.config) as db:
+            a, b = db.execute('SELECT rowid, sample FROM request_timings ORDER BY rowid')
+            db.execute('UPDATE request_timings SET rowid=? WHERE rowid=?', (b[0]+1, a[0]))
+        reordered, = self.summary()['versions']
+        self.assertEqual(reordered['data_version'], original['data_version'])
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE request_timings SET sample=CASE WHEN rowid=? THEN ? ELSE ? END', (b[0], a[1], b[1]))
+        swapped, = self.summary()['versions']
+        self.assertEqual(swapped['models'], original['models'])
+        self.assertNotEqual(swapped['data_version'], original['data_version'])
+
+    def test_same_display_label_cannot_hide_a_changed_model_or_cost(self):
+        from scripts import learning_timing_store as store
+
+        self.timed_read('first', 'A', 'private-one')
+        self.timed_read('second', 'A', 'private-one')
+        original, = self.summary()['versions']
+        self.assertEqual(list(original['models'].values()), [2])
+        tag = store._tag('model', 'private-two')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE request_timings SET sample=json_set(sample,'$.model',?)", (tag,))
+        changed, = self.summary()['versions']
+        self.assertEqual(changed['models'], original['models'])
+        self.assertNotIn(tag, json.dumps(changed))
+        self.assertNotIn('private-two', json.dumps(changed))
+        self.assertNotEqual(changed['data_version'], original['data_version'])
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE request_timings SET sample=json_set(sample,'$.cost_usd',0.10)")
+        updated, = self.summary()['versions']
+        self.assertEqual(updated['resources']['cost_usd']['total'], 0.20)
+        self.assertNotEqual(updated['data_version'], changed['data_version'])
+        self.assertEqual(self.summary()['versions'][0]['data_version'], updated['data_version'])
+
     def test_bad_optional_timing_does_not_obscure_a_loaded_version(self):
         self.turn('one')
         with learning.connection(self.config) as db:
