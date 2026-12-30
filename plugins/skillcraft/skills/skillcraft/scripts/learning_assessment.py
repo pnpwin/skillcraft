@@ -6,7 +6,7 @@ from math import sqrt
 from scripts import learning_timing_store as timing
 from scripts.learning_journal import DIGEST, _digest
 from scripts.learning_journal_schema import enabled, installed
-from scripts.learning_outcomes import _mapping, input_representatives, native_proof, verified_receipt
+from scripts.learning_outcomes import _mapping, input_representatives, native_proof, task_input, verified_receipt
 from scripts.learning_resources import resource_totals
 
 OUTCOMES = ('success', 'corrected', 'failure', 'unknown')
@@ -44,11 +44,8 @@ def attempts(db, config, *, focus=None):
         raw = item.pop('checked')
         check = _mapping(raw) if raw else None
         bindings = item.pop('bindings')
-        if check and verified_receipt(check, _mapping(bindings)):
-            facts = check['result']
-            alias = facts.get('normalized_body')
-            value = alias if isinstance(alias, str) and alias else facts['input']
-            item['checked'] = (_digest('task_check', facts['family']), _digest(facts['input']), _digest(value))
+        if check and row['origin'] != 'hermes_mirror' and verified_receipt(check, _mapping(bindings)):
+            item['checked'] = task_input(check['result'])
             item['checked_bindings'] = check['bindings']
         rows[row['id']] = item
         tasks[row['task']].append(item)
@@ -63,12 +60,17 @@ def attempts(db, config, *, focus=None):
             continue
         a['reads'][r['source_id'], r['skill'], r['version']].append(r['read_id'])
     relevant = {a['id'] for group in tasks.values() if any(x['reads'] for x in group) for a in group}
+    from scripts.learning_journal_hermes import mirror_inputs
+
+    mirrored = mirror_inputs(db, focus) if any(rows[k]['origin'] == 'hermes_mirror' for k in relevant) else {}
     for event in db.execute("""
             SELECT e.*,o.skill,o.version,o.topic,o.case_id,o.details FROM outcome_events e
             LEFT JOIN observations o ON o.id=e.observation_id""" + where + ' ORDER BY e.seq', params):
         if event['attempt'] in relevant:
             entry = dict(event)
             details = entry.pop('details')
+            if event['seq'] in mirrored and rows[event['attempt']]['origin'] == 'hermes_mirror':
+                entry['mirror_input'] = mirrored[event['seq']]
             if details and (proof := native_proof(entry, _mapping(details))) and proof['input_hash']:
                 entry['checked_input'] = _digest(proof['input_hash'])
             rows[event['attempt']]['events'].append(entry)
@@ -86,10 +88,11 @@ def attempts(db, config, *, focus=None):
 
 def _fact(a, receipt):
     """Only checks of this loaded snapshot may establish its individual result."""
-    _, name, version = receipt
+    source, name, version = receipt
     native, feedback, ids = set(), [], []
     family = a['case_key']
     checked = set()
+    task_check = a.get('checked') if a.get('checked_bindings') == {name: version} else None
     methods = set()
     for e in a['events']:
         if e['kind'] != 'verdict':
@@ -97,7 +100,15 @@ def _fact(a, receipt):
         if e['origin'] == 'feedback':
             feedback.append(e['status'])
         elif e['origin'] in ('artifact', 'task_check'):
-            if e['observation_id'] is not None:
+            if identity := e.get('mirror_input'):
+                if identity[:2] != (source, version):
+                    continue
+                if e['origin'] == 'artifact':
+                    family = identity[2]
+                    checked.add(identity[2:])
+                else:
+                    task_check = identity[2:]
+            elif e['observation_id'] is not None:
                 if (e['skill'], e['version']) != (name, version):
                     continue
                 family = _digest('approved_case', e['topic'], e['case_id'])
@@ -113,9 +124,9 @@ def _fact(a, receipt):
     negative = pending or 'failure' in feedback or 'failure' in native
     positive = 'success' in feedback or bool(native & {'success', 'correction'})
     # Prefer the approved artifact identity if both checks covered this turn.
-    if not checked and 'task_check' in methods and a.get('checked_bindings') == {name: version}:
-        family = a['checked'][0]
-        checked.add(a['checked'])
+    if not checked and 'task_check' in methods and task_check:
+        family = task_check[0]
+        checked.add(task_check)
     conflict = positive and negative
     outcome = ('failure' if negative and not pending else 'unknown' if pending else
                'corrected' if 'correction' in native else 'success' if positive else 'unknown')

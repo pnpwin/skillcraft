@@ -137,6 +137,60 @@ def shared_session(db, hermes, source, session):
     return alias
 
 
+def _input_receipt(hermes, event, read):
+    """Match the original checked turn, not an output, message stub or session name."""
+    from scripts.learning_outcomes import _mapping, native_proof, task_input, verified_receipt
+
+    if not read:
+        return None
+    source, skill, version = read
+    key = event['native_session'], event['native_turn']
+    if event['origin'] == 'artifact':
+        row = hermes.execute("""SELECT id,skill,version,kind,case_id,topic,details FROM observations
+            WHERE id=? AND harness='hermes' AND session=? AND turn=?""", (event['observation_id'], *key)).fetchone()
+        if (not row or (row['skill'], row['version'], row['kind']) != (skill, version, event['status'])
+                or event['event_id'] != _digest('artifact', row['id'])):
+            return None
+        details = _mapping(row['details'])
+        proof = native_proof(row, details)
+        if not proof or not proof['input_hash'] or details.get('history_import') or details.get('historical_context'):
+            return None
+        identity = _digest(proof['input_hash'])
+        return source, version, _digest('approved_case', row['topic'], row['case_id']), identity, identity
+
+    row = hermes.execute("""SELECT receipt FROM task_checks WHERE harness='hermes'
+                            AND session=? AND turn=? AND status='verified'""", key).fetchone()
+    receipt = _mapping(row[0]) if row else {}
+    if (verified_receipt(receipt, {skill: version}) and event['event_id'] == _digest('task_check', receipt['writer'])
+            and event['status'] == ('correction' if receipt.get('corrected') else 'success')):
+        return source, version, *task_input(receipt['result'])
+    return None
+
+
+def _save_inputs(db, inputs):
+    """Optional extension of the existing journal. No input text or new verdicts."""
+    db.execute("""CREATE TABLE IF NOT EXISTS outcome_mirror_inputs(
+        event_seq INTEGER PRIMARY KEY, source_id TEXT NOT NULL, version TEXT NOT NULL,
+        family TEXT NOT NULL, literal TEXT NOT NULL, normalized TEXT NOT NULL)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS outcome_mirror_input_removed AFTER DELETE ON outcome_events BEGIN
+        DELETE FROM outcome_mirror_inputs WHERE event_seq=OLD.seq;
+    END""")
+    db.executemany("""INSERT INTO outcome_mirror_inputs
+        SELECT seq,?,?,?,?,? FROM outcome_events WHERE attempt=? AND kind='verdict' AND event_id=?
+        ON CONFLICT(event_seq) DO UPDATE SET
+            family=excluded.family, literal=excluded.literal, normalized=excluded.normalized
+        WHERE source_id=excluded.source_id AND version=excluded.version
+          AND (family,literal,normalized) != (excluded.family,excluded.literal,excluded.normalized)""", inputs)
+
+
+def mirror_inputs(db, focus):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_inputs'").fetchone():
+        return {}
+    rows = db.execute("""SELECT i.* FROM outcome_mirror_inputs i JOIN outcome_events e ON e.seq=i.event_seq
+                         WHERE ? IS NULL OR e.attempt=?""", (focus, focus))
+    return {row[0]: row[1:] for row in rows if all(_hash(value) for value in row[1:])}
+
+
 def _copy_event(db, event, messages, retained):
     key, kind, origin, status = (event[k] for k in ('event_id', 'kind', 'origin', 'status'))
     attempt = event['attempt']
@@ -189,6 +243,7 @@ def mirror(db, hermes, source, target, session, destination):
           AND (? IS NULL OR t.session_id=?)""", (profile, scope, session, _id(session)))}
     from scripts.learning_timing_store import mirror as mirror_timing
     from scripts.learning_benefit_store import mirror as mirror_assessments
+    from scripts.learning_outcomes import _mapping
 
     if not enabled(source) or not enabled(target):
         # Pausing measurements stops new copies, never the expiry of old
@@ -208,8 +263,9 @@ def mirror(db, hermes, source, target, session, destination):
                                (attempt, key))
         return
     copied, messages, retained = set(), {}, set()
+    bound, inputs = {}, []
     pairs = hermes.execute("""
-        SELECT a.*,t.native_id,t.session_id,u.session,u.turn
+        SELECT a.*,t.native_id,t.session_id,u.session,u.turn,v.bindings
         FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
         JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
         WHERE t.scope_id=? AND t.profile_id=? AND t.harness='hermes' AND a.origin='live'
@@ -248,17 +304,32 @@ def mirror(db, hermes, source, target, session, destination):
             db.execute("""UPDATE outcome_attempts SET user_seq=?, answer_seq=?
                           WHERE id=? AND answer_seq IS NULL""", (user, answer, attempt))
         db.executemany('INSERT OR IGNORE INTO outcome_reads VALUES(?,?,?,?,?,?)', reads)
+        receipts = {(r[1], r[2], r[3]) for r in reads if r[3]}
+        if len(receipts) == 1 and not reason:
+            receipt, = receipts
+            if _mapping(row['bindings']) == {receipt[1]: receipt[2]}:
+                bound[attempt] = receipt
         copied.add(attempt)
         messages[row['user_seq']] = user, attempt, row['session']
     mirror_timing(db, hermes, copied)
     # Keep feedback order across attempts even when all turns arrive together.
     if copied:
         for event in hermes.execute("""
-                SELECT e.*,u.session AS native_session FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
+                SELECT e.*,u.session AS native_session,u.turn AS native_turn
+                FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
                 JOIN messages u ON u.seq=a.user_seq
                 WHERE u.harness='hermes' AND (? IS NULL OR u.session=?) ORDER BY e.seq""", (session, session)):
-            if event['attempt'] in copied:
-                _copy_event(db, event, messages, retained)
+            if event['attempt'] not in copied:
+                continue
+            if (event['kind'] == 'verdict' and event['origin'] in ('artifact', 'task_check')
+                    and event['event_id'] != _digest('joint', event['origin'])):
+                identity = _input_receipt(hermes, event, bound.get(event['attempt']))
+                if not identity:
+                    continue
+                inputs.append((*identity, event['attempt'], event['event_id']))
+            _copy_event(db, event, messages, retained)
+    if inputs:
+        _save_inputs(db, inputs)
     # A later import reflects removal of a source attempt or its proof. A
     # manual import has no shared message rows to supply a deletion trigger.
     db.executemany("DELETE FROM outcome_attempts WHERE id=? AND origin='hermes_mirror'",

@@ -611,6 +611,155 @@ class JournalTest(unittest.TestCase):
             stats = status(db, self.config)['versions'][0]
             self.assertEqual((stats['measured_tasks'], stats['corrections'], stats['first_pass']), (1, 1, 0))
 
+    def checked_profile_turn(self, profile, session, value, *, task=False, alias=None, case='rows'):
+        from scripts import learning_journal as journal
+        from scripts.learning_observations import write_observation
+
+        key = ('hermes', session, 'work')
+        self.turn('work', session=session, profile=profile, harness='hermes', loaded=self.loaded[:1],
+                  facts={'client': 'hermes', 'usage': {'input_tokens': 10, 'output_tokens': 3}})
+        source = learning.config_for(self.project, hermes_home=profile)
+        with learning.connection(source) as db:
+            bindings = {'one': self.loaded[0]['snapshot_hash']}
+            if task:
+                facts = {'family': case, 'input': value, 'output': 'a' * 64, 'checks': ['verified']}
+                if alias:
+                    facts['normalized_body'] = alias
+                receipt = {'bindings': bindings, 'writer': 'write', 'tools': ['write'], 'events': ['write'],
+                           'result': facts}
+                db.execute("INSERT INTO task_checks VALUES(?,?,?,?,?,'verified',?)",
+                           (*key, source['fingerprint'], '{}', json.dumps(receipt)))
+            else:
+                proof = {'provenance': 'native', 'case_id': case, 'skill': 'one', 'version': bindings['one'],
+                         'input_hash': journal._digest(value), 'artifacts': {'result': 'a' * 64},
+                         'tool_event_hashes': ['b' * 64]}
+                write_observation(db, *key, 'check', 'success', 'table', 'row', bindings=bindings,
+                                  case_id=case, details={'proof': proof})
+            journal._verdicts(db, journal._keys(db, source, key)[1], key, bindings)
+        return source
+
+    def assessment_rows(self, config):
+        from scripts.learning_assessment import current_assessment
+
+        with learning.connection(config) as db:
+            report = current_assessment(db, config)
+        return sorted((v['loaded_tasks'], v['resources']['tokens']['total'], len(v['recent']))
+                      for v in report['versions'])
+
+    def test_auto_mirror_folds_checked_inputs_without_discarding_deliveries(self):
+        profile = self.profile('first')
+        for session in ('s', 'different'):
+            source = self.checked_profile_turn(profile, session, 'sample')
+            for _ in range(2):
+                learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        self.assertEqual(self.assessment_rows(source), [(1, 26, 2)])
+        self.assertEqual(self.assessment_rows(self.config), [(1, 26, 2)])
+        self.checked_profile_turn(profile, 'third', 'other')
+        self.checked_profile_turn(profile, 'fourth', 'sample', case='different-case')
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.assessment_rows(self.config), [(3, 52, 4)])
+
+    def test_checked_task_aliases_survive_manual_then_automatic_sync(self):
+        from scripts.learning_outcomes import publication_outcomes
+
+        profile = self.profile('first')
+        for session, value, alias in [('a', 'Synthetic literal', 'first alias'), ('b', 'second', 'first alias'),
+                                      ('c', 'second', 'third alias')]:
+            source = self.checked_profile_turn(profile, session, value, task=True, alias=alias)
+        self.assertEqual(self.assessment_rows(source), [(1, 39, 3)])
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.assessment_rows(self.config), [(1, 39, 3)])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0], 0)
+            outcome = publication_outcomes(db, self.config)('one', self.loaded[0]['snapshot_hash'], None)
+            self.assertFalse(outcome['risk'])
+            self.assertEqual(outcome['active']['loaded_turns'], 0)
+        for session in ('a', 'b', 'c'):
+            learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        self.assertEqual(self.assessment_rows(self.config), [(1, 39, 3)])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM task_checks").fetchone()[0], 0)
+            self.assertFalse(db.execute("SELECT 1 FROM messages WHERE bindings!='{}'").fetchone())
+
+    def test_two_profiles_with_equal_native_ids_keep_separate_checked_input_counts(self):
+        for name in ('first', 'second'):
+            profile = self.profile(name)
+            for session in ('s', 'other'):
+                self.checked_profile_turn(profile, session, 'same')
+                learning.import_hermes(self.project, profile, completed_session=session, automatic=True)
+        self.assertEqual(self.assessment_rows(self.config), [(1, 26, 2), (1, 26, 2)])
+
+    def test_receipt_identity_is_opaque_and_expires_with_a_withdrawn_check(self):
+        profile = self.profile('first')
+        source = self.checked_profile_turn(profile, 's', 'unpublished literal', task=True, alias='private alias')
+        learning.import_hermes(self.project, profile, completed_session='s', automatic=True)
+        with learning.connection(self.config) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_inputs'").fetchone())
+            row, = db.execute('SELECT * FROM outcome_mirror_inputs')
+            for field in row[1:]:
+                self.assertRegex(field, r'^[0-9a-f]{64}$')
+            self.assertNotIn('private alias', str(tuple(row)))
+            self.assertNotIn('unpublished literal', str(tuple(row)))
+        with learning.connection(source) as db:
+            db.execute("DELETE FROM task_checks WHERE session='s'")
+        self.checked_profile_turn(profile, 'another', 'never admitted')
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_mirror_inputs').fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 1)
+
+    def test_reimport_reconciles_normalized_identity_without_a_new_verdict(self):
+        profile = self.profile('first')
+        for value in ('first', 'second'):
+            source = self.checked_profile_turn(profile, value, value, task=True)
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.assessment_rows(self.config), [(2, 26, 2)])
+        with learning.connection(source) as db:
+            db.execute("""UPDATE task_checks SET receipt=json_set(receipt,'$.result.normalized_body','first')
+                          WHERE session='second'""")
+        for _ in range(2):
+            learning.import_hermes(self.project, profile, completed_session='second', automatic=True)
+        self.assertEqual(self.assessment_rows(source), [(1, 26, 2)])
+        self.assertEqual(self.assessment_rows(self.config), [(1, 26, 2)])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 2)
+
+    def test_checked_identity_replays_into_old_mirrors_without_new_events(self):
+        profile = self.profile('first')
+        for session in ('s', 't'):
+            self.checked_profile_turn(profile, session, 'first')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            before = list(db.execute('SELECT * FROM outcome_events ORDER BY seq'))
+            db.execute('DROP TRIGGER IF EXISTS outcome_mirror_input_removed')
+            db.execute('DROP TABLE IF EXISTS outcome_mirror_inputs')
+        self.assertEqual(self.assessment_rows(self.config), [(2, 26, 2)])
+        learning.import_hermes(self.project, profile)
+        self.assertEqual(self.assessment_rows(self.config), [(1, 26, 2)])
+        with learning.connection(self.config) as db:
+            self.assertEqual(before, list(db.execute('SELECT * FROM outcome_events ORDER BY seq')))
+            db.execute('DELETE FROM outcome_attempts')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_mirror_inputs').fetchone()[0], 0)
+            self.assertEqual(db.execute('PRAGMA quick_check').fetchone()[0], 'ok')
+
+    def test_changed_receipt_is_not_valid_for_the_original_turn(self):
+        profile = self.profile('first')
+        source = self.checked_profile_turn(profile, 's', 'first', task=True)
+        self.checked_profile_turn(profile, 't', 'first')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(source) as db:
+            db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.bindings.one',?)", ('f' * 64,))
+            db.execute("UPDATE observations SET details='{}' WHERE kind='success'")
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_events WHERE kind='verdict'").fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_mirror_inputs').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM outcome_attempts').fetchone()[0], 2)
+
     def test_manual_mirror_later_binds_feedback_and_does_not_merge_profile_lifetimes(self):
         first, second = self.profile('first'), self.profile('second')
         for profile in (first, second):

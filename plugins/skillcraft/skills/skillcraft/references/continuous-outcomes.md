@@ -45,7 +45,12 @@ The first import binds the journal ID to a digest of its enrolled location.
 A copy at a different location returns `duplicate_profile`. This binding
 survives receipt deletion so a stale copy cannot restore a removed result.
 A separately enrolled profile can use the same session and turn IDs without
-sharing message references.
+sharing message references. For an individual check of the approved source
+and version, the mirror keeps digests of the verified input and its task
+family. A later permitted sync fills in older mirrors and reconciles aliases
+or withdrawn checks. Repeated inputs count once per profile and version,
+while all deliveries retain their costs. Matching outputs alone never join
+tasks. This adds no check to the project's publication evidence.
 
 The schema stores digests of identifiers, categorical events, references to
 local evidence, and available time and token measurements. It adds no copy
