@@ -794,6 +794,11 @@ On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.
 Its observation IDs and those of repeated training examples are withheld
 from ordinary improvement while the independent evidence is insufficient.
+For feedback without a task check, Learning compares the complete retained
+prompt, answer and correction with the inputs of the published repair.
+It checks the source, client, profile, family and original training receipt.
+A matching prompt or a clipped preview alone cannot exclude new feedback.
+An exact copy costs no additional Reflect attempt and cannot prove success.
 Learning rechecks feedback before sending it to the model. If a late check
 identifies an input in a prepared request as a copy, the request stops.
 The next pass can still select other eligible inputs from that request.

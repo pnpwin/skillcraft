@@ -376,6 +376,86 @@ class RepairTests(FollowupFixture):
         self.assertEqual(result['candidate']['candidate_hash'], tree_hash(self.skill))
         self.assertEqual(result['candidate']['lesson']['problem']['queue_id'], job['id'])
 
+    def after_publication(self, session, *, client='codex_cli', note=None, **changes):
+        row = self.fact(session)
+        original = self.db.execute("SELECT excerpt,details FROM observations WHERE session='owner'").fetchone()
+        details = dict(json.loads(original['details']), **changes)
+        # A new queue topic avoids the early deduplication of identical delivery witnesses.
+        self.db.execute("UPDATE observations SET topic='ledger',excerpt=?,details=? WHERE id=?",
+                        (note or original['excerpt'], json.dumps(details), row['id']))
+        current = learning.staged_candidates(self.state, limit=None, publication_times=True)[0]
+        stamp = current['publication_ms'][1] + 10
+        self.db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=?,client=?
+            WHERE answer_seq IN (SELECT seq FROM messages WHERE session=?)""", (stamp, stamp, client, session))
+        self.db.commit()
+        return self.db.execute("SELECT * FROM observations WHERE id=?", (row['id'],)).fetchone()
+
+    def withheld_feedback(self):
+        problems = learning_problems.status(self.db, self.config)['problems']
+        repair, = [p['repair'] for p in problems if p.get('repair')]
+        self.assertEqual((repair['status'], repair['evidence']), ('awaiting_use', []))
+        return repair['withheld_observation_ids']
+
+    def test_unchecked_training_feedback_spends_no_new_early_slot(self):
+        self.publication()
+        row = self.after_publication('copy')
+        job, = learning_after_turn.enqueue_observations(self.db, [row])
+        self.db.commit()
+        calls = []
+        with self.respond(calls, draft=False):
+            self.run_item(job)
+        self.assertEqual(calls, [])
+        self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'], 1)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.withheld_feedback(), [row['id']])
+
+    def test_periodic_feedback_omits_all_unchecked_training_copies(self):
+        self.publication()
+        rows = [self.after_publication(s) for s in ('copy', 'another')]
+        item, = self.review(2)['items']
+        self.assertEqual(item['reflect_queue']['eligible'], 0)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.withheld_feedback(), [r['id'] for r in rows])
+
+    def test_scheduled_feedback_keeps_the_new_answer_with_the_same_instruction(self):
+        self.publication()
+        self.after_publication('copy')
+        fresh = self.after_publication('fresh', answer='Different totals.')
+        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        calls = []
+        with self.respond(calls, draft=False):
+            learning_batch.run_batch(self.config, self.db, update=self.fail)
+        self.assertEqual([[r['id'] for r in c['turns']] for c in calls], [[fresh['id']]])
+
+    def test_same_prompt_does_not_hide_unrelated_feedback(self):
+        self.publication()
+        self.after_publication('other-client', client='codex_desktop')
+        self.after_publication('another-note', note='Always also include the invoice dates.')
+        self.after_publication('check', check={'type': 'contains', 'value': 'date'})
+        self.after_publication('tools', recovered_tools=['read'])
+        self.after_publication('case', prompt='List EACH invoice in the selected report.')
+        self.assertEqual(self.withheld_feedback(), [])
+
+    def test_rewritten_feedback_cannot_supply_a_new_training_identity(self):
+        self.publication()
+        self.db.execute("UPDATE observations SET excerpt='Always include invoice dates.' WHERE session='owner'")
+        self.db.commit()
+        self.after_publication('later')
+        self.assertEqual(self.withheld_feedback(), [])
+
+    def test_recheck_blocks_a_training_copy_identified_after_selection(self):
+        from scripts import learning_repairs
+
+        self.publication()
+        row = self.after_publication('late', client='codex_desktop')
+        learning_repairs.require(self.db, self.config, None, rows=[row])
+        self.db.execute("""UPDATE outcome_attempts SET client='codex_cli'
+            WHERE answer_seq IN (SELECT seq FROM messages WHERE session='late')""")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, 'repeat an earlier repair input'):
+            learning_repairs.require(self.db, self.config, None, rows=[row])
+
     def test_authorized_owner_instruction_keeps_exact_review_and_catalog_check(self):
         self.publication()
 

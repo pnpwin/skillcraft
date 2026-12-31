@@ -72,9 +72,51 @@ def _primary(db, problem):
     return observation_ids(db, problem['name'], problem['version'], _support(problem['evidence']))
 
 
-def repair_exclusions(db, name, version, result, *, recurring):
+def _feedback_copies(db, name, version, repair, facts):
+    """A repeated prompt alone does not identify a repeated correction."""
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+    from scripts.learning_outcomes import _mapping
+    from scripts.learning_repair_history import _family
+
+    families, inputs = set(repair['families']), set(repair['excluded_inputs'])
+    current = {i: (f['client'], f['profile_id']) for f in facts
+               if f['role'] == 'current' and not f['task_check'] and 'correction' in f['verdicts']
+               and f['input_id'] in inputs and _family(f) in families for i in f['observation_ids']}
+    if not current or not (job := _job(db, repair)) or not (queued := _queued_inputs(db, job)):
+        return set()
+
+    def correction(row):
+        details = _mapping(row['details'])
+        texts = details.get('prompt'), details.get('answer'), row['excerpt']
+        if row['kind'] == 'correction' and all(isinstance(s, str) and 0 < len(s) < LEGACY_EXCERPT_LIMIT
+                                               for s in texts):
+            return _digest(*texts, row['case_id'], details.get('check'), details.get('recovered_tools', []))
+
+    # A job can also own supporting signals that were never used for training.
+    # Match the actual request and its original receipt, including any late edits.
+    binding = json.loads(job['receipt'])
+    previous = db.execute("""
+        SELECT o.*,a.client,t.profile_id FROM observations o
+        JOIN messages m USING(harness,session,turn)
+        JOIN outcome_attempts a ON a.answer_seq=m.seq
+        JOIN outcome_tasks t ON t.id=a.task
+        JOIN outcome_reads r ON r.attempt=a.id AND r.skill=o.skill AND r.version=o.version
+        WHERE o.id IN (SELECT value FROM json_each(?)) AND m.role='assistant'
+          AND o.skill=? AND o.version=? AND r.source_id=? ORDER BY o.id""",
+        (queued['row_ids'], name, binding['version'], repair['source_id'])).fetchall()
+    if _receipt(db, previous) != binding.get('inputs'):
+        return set()
+    known = {(r['client'], r['profile_id'], key) for r in previous if (key := correction(r))}
+    return {r['id'] for r in _observations(db, current)
+            if r['skill'] == name and r['version'] == version
+            and (*current[r['id']], correction(r)) in known}
+
+
+def repair_exclusions(db, name, version, result, *, recurring, repair=None):
     """Reserve shared feedback once for all consumers, including a resumed ordinary plan."""
     held, copies = _observation_links(db, name, version, result.get('withheld', ()))
+    if repair and repair['status'] != 'superseded':
+        held.update(_feedback_copies(db, name, version, repair, result.get('evidence', ())))
     if recurring and result['risk']:
         # A confirmed recurrence owns its primary feedback. A duplicate
         # on another profile is neither fresh ordinary work nor a new owner.
@@ -114,6 +156,12 @@ def _job(db, problem):
     if _table(db):
         return db.execute("""SELECT * FROM learning_repair_jobs WHERE problem_id=? AND evidence_hash=?
             AND (queue_id IS NOT NULL OR batch_item_id IS NOT NULL)""", _key(problem)).fetchone()
+
+
+def _queued_inputs(db, job):
+    if job['batch_item_id']:
+        return db.execute('SELECT row_ids FROM learning_batch_items WHERE id=?', (job['batch_item_id'],)).fetchone()
+    return db.execute('SELECT row_ids FROM after_turn_queue WHERE id=?', (job['queue_id'],)).fetchone()
 
 
 def queue_states(db, problem_ids):
@@ -644,10 +692,7 @@ def require(db, config, binding, *, rows=None, candidate=None, source='observati
     job = _job(db, problem)
     if not job or json.loads(job['receipt']) != binding:
         raise ValueError('The repair is no longer bound to its original job')
-    if job['batch_item_id']:
-        queued = db.execute('SELECT row_ids FROM learning_batch_items WHERE id=?', (job['batch_item_id'],)).fetchone()
-    else:
-        queued = db.execute('SELECT row_ids FROM after_turn_queue WHERE id=?', (job['queue_id'],)).fetchone()
+    queued = _queued_inputs(db, job)
     if not queued:
         raise ValueError('The repair job is unavailable')
     actual = _observations(db, json.loads(queued['row_ids']))
