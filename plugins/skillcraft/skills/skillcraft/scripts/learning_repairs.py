@@ -1,0 +1,451 @@
+"""Bind existing Reflect work to a current first-pass problem, without a second queue."""
+import json
+
+from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, witness_key
+from scripts.learning_automation import permits
+from scripts.learning_journal import _digest
+
+
+def _table(db, name='learning_repair_jobs'):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+
+
+def reference(problem):
+    return {key: problem[key] for key in ('problem_id', 'source_id', 'version', 'name', 'defect', 'evidence_hash')}
+
+
+def _primary(db, problem):
+    support = [f for f in problem['evidence'] if f['role'] == 'current'
+               and f['basis'] in ('independently_checked_failure', 'repeated_problem')]
+    ids = {i for fact in support for i in fact['observation_ids']}
+    mirrors = {f['attempt_id']: f['verdicts'] for f in support if f['client'] == 'hermes' and f['profile_id']}
+    if mirrors:
+        for i, kind, attempt in db.execute("""SELECT id,kind,json_extract(details,'$.hermes_attempt')
+                FROM observations WHERE harness='hermes' AND skill=? AND version=? AND json_valid(details)
+                AND kind IN ('failure','correction')""", (problem['name'], problem['version'])):
+            if kind in mirrors.get(attempt, ()):
+                ids.add(i)
+    return ids
+
+
+def _key(problem):
+    return problem['problem_id'], problem['evidence_hash']
+
+
+def _job(db, problem):
+    if _table(db):
+        return db.execute("""SELECT * FROM learning_repair_jobs WHERE problem_id=? AND evidence_hash=?
+            AND (queue_id IS NOT NULL OR batch_item_id IS NOT NULL)""", _key(problem)).fetchone()
+
+
+def blocked(config, problem):
+    from scripts.learning import skill_source
+    from scripts.learning_curator import pinned_source
+
+    policy = config.get('automation') or {}
+    settings = config.get('skills', {}).get(problem['name'])
+    if (not settings or not permits(config, 'background') or not policy.get('reflect')
+            or not policy.get('improve') or settings.get('auto_apply') is False):
+        return 'improvement_disabled'
+    if pinned_source(config['root'], skill_source(config, settings)):
+        return 'pinned'
+    return None
+
+
+def describe(db, problems):
+    """Report the actual queue state. Reading never creates a table or claims work."""
+    if not problems:
+        return
+    jobs = {}
+    if _table(db):
+        for row in db.execute("""SELECT j.problem_id,j.evidence_hash,j.queue_id,j.batch_item_id,q.status,j.reason
+                FROM learning_repair_jobs j LEFT JOIN after_turn_queue q ON q.id=j.queue_id"""):
+            jobs[_key(row)] = row
+    budget = None
+    for problem in problems:
+        if problem['state'] != 'confirmed':
+            continue
+        row = jobs.get(_key(problem))
+        if not row:
+            problem['improve'] = {'status': 'pending_review'}
+        elif row['reason']:
+            problem['improve'] = {'status': 'deferred', 'reason': row['reason']}
+        elif row['batch_item_id']:
+            state = db.execute('SELECT status FROM learning_batch_items WHERE id=?', (row['batch_item_id'],)).fetchone()
+            problem['improve'] = {'status': state[0] if state else 'unknown', 'batch_item_id': row['batch_item_id']}
+        else:
+            problem['improve'] = {'status': row['status'], 'queue_id': row['queue_id']}
+            if row['status'] == 'pending':
+                from scripts.learning_after_turn import status
+
+                budget = budget or status(db)
+                if budget['attempts_24h'] >= budget['attempt_limit_24h']:
+                    problem['improve']['reason'] = 'attempt_budget'
+
+
+def _record(db, problem, *, job=None, reason=None, owned=()):
+    if not _table(db, 'after_turn_queue'):
+        from scripts.learning_after_turn import ensure_schema
+
+        ensure_schema(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS learning_repair_jobs (
+        problem_id TEXT NOT NULL, evidence_hash TEXT NOT NULL, queue_id INTEGER UNIQUE, batch_item_id INTEGER UNIQUE,
+        receipt TEXT, reason TEXT, owned TEXT NOT NULL, PRIMARY KEY(problem_id,evidence_hash))""")
+    db.execute("""INSERT INTO learning_repair_jobs VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(problem_id,evidence_hash) DO UPDATE SET queue_id=excluded.queue_id,
+        batch_item_id=excluded.batch_item_id,receipt=excluded.receipt,reason=excluded.reason,owned=excluded.owned
+        WHERE learning_repair_jobs.queue_id IS NULL AND learning_repair_jobs.batch_item_id IS NULL
+        AND (excluded.queue_id IS NOT NULL OR excluded.batch_item_id IS NOT NULL
+            OR learning_repair_jobs.reason IS NOT excluded.reason)""",
+               (*_key(problem), (job or {}).get('queue_id'), (job or {}).get('batch_item_id'),
+                json.dumps(job) if job else None, reason, json.dumps(sorted(owned))))
+
+
+def retire(db, problems):
+    """Retract only unstarted work. Running work rechecks its binding at use."""
+    if not _table(db):
+        return
+    for problem in problems:
+        db.execute("""UPDATE learning_repair_jobs SET reason='problem_changed'
+            WHERE problem_id=? AND (evidence_hash<>? OR ?) AND reason IS NOT 'problem_changed'
+            AND queue_id IN (SELECT id FROM after_turn_queue WHERE status='pending'
+                AND attempt_batch_id IS NULL AND batch_id IS NULL)""",
+                   (*_key(problem), problem['state'] != 'confirmed'))
+        db.execute("""UPDATE after_turn_queue SET status='done' WHERE status='pending' AND id IN
+            (SELECT queue_id FROM learning_repair_jobs WHERE problem_id=? AND reason='problem_changed')""",
+                   (problem['problem_id'],))
+
+
+def reserved(db, config, rows):
+    """Keep scheduled feedback from bypassing a retired, consumed or pinned repair."""
+    ids = set()
+    if _table(db):
+        ids = {r[0] for r in db.execute("""SELECT s.value FROM learning_repair_jobs j
+            JOIN json_each(j.owned) s WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL""")}
+    sources = {}
+    for row in rows:
+        if row['id'] not in ids and row['kind'] == 'correction' and row['skill']:
+            sources.setdefault((row['skill'], row['version']), []).append(row)
+    if sources:
+        for key, problem in confirmed(db, config).items():
+            if key in sources:
+                primary = _primary(db, problem)
+                ids.update(primary if blocked(config, problem) else primary & _handled(db, sources[key]))
+    return ids
+
+
+def unreserved_evidence(db, rows):
+    """Keep the ordinary optimizer from spending again on the same receipts."""
+    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_periodic import _same_finding
+
+    if not rows or not _table(db):
+        return rows
+    mirrors = {(r['origin'], r['witness']): r for r in rows if r['origin'] in ('session', 'tool_check')}
+    if not mirrors:
+        return rows
+    owned = set()
+    for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=? AND id IN (
+            SELECT s.value FROM learning_repair_jobs j JOIN json_each(j.owned) s
+            WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL)""",
+                          (rows[0]['skill'], rows[0]['version'])):
+        for key in evidence_witnesses(row):
+            if _same_finding(row, mirrors.get(key)):
+                owned.add(mirrors[key]['id'])
+    return [r for r in rows if r['id'] not in owned]
+
+
+def _handled(db, rows):
+    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_periodic import _observation_receipt, _same_finding
+
+    if not rows:
+        return set()
+    used = {}
+    if _table(db, 'learning_periodic_used'):
+        used = dict(db.execute("""SELECT observation_id,receipt FROM learning_periodic_used
+            WHERE observation_id IN (SELECT value FROM json_each(?))""", (json.dumps([r['id'] for r in rows]),)))
+    consumed = {(r['origin'], r['witness']): r for r in db.execute(
+        """SELECT * FROM evidence WHERE skill=? AND version=? AND consumed=1
+           AND origin IN ('session','tool_check')""", (rows[0]['skill'], rows[0]['version']))}
+    return {r['id'] for r in rows if used.get(r['id']) == _observation_receipt(r)
+            or any(_same_finding(r, consumed.get(k)) for k in evidence_witnesses(r))}
+
+
+def confirmed(db, config):
+    from scripts import learning_problems
+
+    return {(p['name'], p['version']): p for p in learning_problems.status(db, config)['problems']
+            if p['state'] == 'confirmed'}
+
+
+def current(db, config, ref, *, candidate=None):
+    from scripts.learning_problems import confirmed_problem
+
+    p = confirmed_problem(db, config, ref, pending=candidate)
+    if p and reference(p) == {k: ref[k] for k in reference(p)}:
+        return p
+    return None
+
+
+def _observations(db, ids):
+    return db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id',
+                      (json.dumps(sorted(ids)),)).fetchall()
+
+
+def _receipt(db, rows):
+    from scripts.learning_observations import with_hermes_note
+
+    fields = ('id', 'witness', 'skill', 'version', 'kind', 'topic', 'excerpt', 'details',
+              'case_id', 'independent', 'harness', 'session', 'turn')
+    return _digest([tuple(row[k] for k in fields) for row in (with_hermes_note(db, r) for r in rows)])
+
+
+def _eligible_jobs(db, config, problem, primary):
+    from scripts.learning_reflection import early_evidence, _holdout_cases, _without_holdout, _key as lesson_key
+
+    if not primary or not _table(db, 'after_turn_queue'):
+        return [], []
+    # A new fact may change the problem without supplying an instruction.
+    # Retain a previous unspent input only while its original receipt and
+    # eligibility still match. A real attempt is never recycled.
+    reusable = {}
+    if _table(db):
+        reusable = {r[0]: json.loads(r[1]) for r in db.execute("""SELECT q.id,j.receipt
+            FROM learning_repair_jobs j JOIN after_turn_queue q ON q.id=j.queue_id
+            WHERE j.problem_id=? AND j.evidence_hash<>? AND q.status='done' AND q.batch_id IS NULL
+            AND q.attempt_batch_id IS NULL""", _key(problem))}
+    jobs = db.execute("""SELECT * FROM after_turn_queue q WHERE attempt_batch_id IS NULL AND batch_id IS NULL
+        AND (status='pending' OR q.id IN (SELECT value FROM json_each(?)))
+        AND EXISTS(SELECT 1 FROM json_each(q.row_ids) WHERE value IN (SELECT value FROM json_each(?)))
+        ORDER BY q.status='done',q.id""", (json.dumps(list(reusable)), json.dumps(sorted(primary)))).fetchall()
+    if not jobs:
+        return [], []
+    ids = {i for q in jobs for i in json.loads(q['row_ids'])}
+    rows = [r for r in _observations(db, ids) if (r['skill'], r['version']) == (problem['name'], problem['version'])]
+    allowed = _without_holdout(db, rows, _holdout_cases(config, db), config=config)
+    by_id = {r['id']: r for r in allowed}
+    handled = _handled(db, allowed)
+    seen = set()
+    if _table(db, 'learning_lessons'):
+        seen = {key for row in db.execute('SELECT source_keys FROM learning_lessons')
+                for key in json.loads(row[0])}
+    experience, feedback = [], []
+    for job in jobs:
+        keys = set(json.loads(job['row_ids']))
+        if not keys or not keys <= by_id.keys():
+            continue
+        if keys & handled:
+            _settle(db, job['id'])
+            continue
+        if old := reusable.get(job['id']):
+            if old['inputs'] != _receipt(db, [by_id[i] for i in sorted(keys)]):
+                continue
+            if all(by_id[i]['kind'] == 'correction' for i in keys) and keys <= primary:
+                feedback.append((job, keys))
+                continue
+        if job['witness'].startswith(EXPERIENCE_WITNESS_PREFIX):
+            if any(by_id[i]['kind'] == 'failure' and i in primary for i in keys):
+                experience.append((job, keys))
+        elif len(keys) == 1:
+            row = by_id[next(iter(keys))]
+            if early_evidence(row) and witness_key(row) == job['witness']:
+                if lesson_key(row) in seen:
+                    _settle(db, job['id'])
+                elif row['kind'] == 'correction':
+                    feedback.append((job, keys))
+    return experience, feedback
+
+
+def _settle(db, queue_id):
+    db.execute("""UPDATE after_turn_queue SET status='done' WHERE id=? AND status='pending'
+                  AND attempt_batch_id IS NULL AND batch_id IS NULL""", (queue_id,))
+
+
+def _settle_overlaps(db, queue_id, owned):
+    """Same verdict on a repeated input adds references, not a second attempt."""
+    for row in db.execute("""SELECT id,row_ids FROM after_turn_queue WHERE status='pending'
+            AND id<>? AND attempt_batch_id IS NULL AND batch_id IS NULL AND row_ids<>'[]'""", (queue_id,)):
+        if set(json.loads(row['row_ids'])) <= owned:
+            _settle(db, row['id'])
+
+
+def bind(db, config, problem):
+    """Prefer a complete checked repair over its singleton result. Keep the oldest feedback slot."""
+    from scripts.learning_reflection import MAX_TURNS
+
+    existing = _job(db, problem)
+    reason = blocked(config, problem)
+    if existing:
+        queue_id = existing['queue_id']
+        if reason and queue_id:
+            _settle(db, queue_id)
+            db.execute('UPDATE learning_repair_jobs SET reason=? WHERE queue_id=?', (reason, queue_id))
+            return {'status': 'deferred', 'reason': reason}
+        if existing['reason'] and queue_id:
+            db.execute("""UPDATE after_turn_queue SET status='pending' WHERE id=? AND status='done'
+                       AND attempt_batch_id IS NULL AND batch_id IS NULL""", (queue_id,))
+            db.execute('UPDATE learning_repair_jobs SET reason=NULL WHERE queue_id=?', (queue_id,))
+        owned = set(json.loads(existing['owned']))
+        primary = _primary(db, problem)
+        if primary - owned:
+            owned.update(primary)
+            db.execute('UPDATE learning_repair_jobs SET owned=? WHERE problem_id=? AND evidence_hash=?',
+                       (json.dumps(sorted(owned)), *_key(problem)))
+        _settle_overlaps(db, queue_id or 0, owned)
+        link = {'queue_id': queue_id} if queue_id else {'batch_item_id': existing['batch_item_id']}
+        return {'status': 'duplicate', **link}
+    # A previous worker may have prepared an attempt before this
+    # feature existed. Its saved input and retry state take precedence.
+    primary = _primary(db, problem)
+    if _table(db, 'after_turn_queue'):
+        for row in db.execute("""SELECT id,row_ids FROM after_turn_queue WHERE status='running'
+                OR (status='pending' AND (attempt_batch_id IS NOT NULL OR batch_id IS NOT NULL))"""):
+            claimed = set(json.loads(row['row_ids']))
+            if claimed & primary:
+                _settle_overlaps(db, row['id'], claimed)
+                _record(db, problem, reason='existing_attempt')
+                return {'status': 'deferred', 'reason': 'existing_attempt'}
+    try:
+        experience, feedback = _eligible_jobs(db, config, problem, primary)
+    except (OSError, KeyError, TypeError, ValueError):
+        # The normal preflight reports changed inputs without a call.
+        return {'status': 'deferred', 'reason': 'holdout_unavailable'}
+    if not experience and not feedback:
+        reason = reason or 'needs_instruction_or_verified_repair'
+        _record(db, problem, reason=reason)
+        return {'status': 'deferred', 'reason': reason}
+
+    if experience:
+        job, ids = experience[0]
+    else:
+        job, ids = feedback[0]
+        for extra, more in feedback[1:MAX_TURNS]:
+            if extra['topic'] == job['topic']:
+                ids.update(more)
+        db.execute('UPDATE after_turn_queue SET row_ids=? WHERE id=?', (json.dumps(sorted(ids)), job['id']))
+    if job['status'] == 'done':
+        db.execute("""UPDATE learning_repair_jobs SET queue_id=NULL,reason='problem_changed'
+                      WHERE queue_id=?""", (job['id'],))
+        db.execute("UPDATE after_turn_queue SET status='pending' WHERE id=?", (job['id'],))
+    binding = dict(reference(problem), queue_id=job['id'], inputs=_receipt(db, _observations(db, ids)))
+    owned = primary | ids
+    _settle_overlaps(db, job['id'], owned)
+    _record(db, problem, job=binding, reason=reason, owned=owned)
+    if reason:
+        _settle(db, job['id'])
+        return {'status': 'deferred', 'reason': reason}
+    return {'status': 'enqueued', 'queue_id': job['id']}
+
+
+def pending(db, config, *, reader=None):
+    """Adopt native deliveries before either scheduler can consume the same observations."""
+    journal = reader if reader is not None else db
+    if (not _table(journal, 'after_turn_queue')
+            or not journal.execute("""SELECT 1 FROM after_turn_queue WHERE status='pending'
+                               AND attempt_batch_id IS NULL AND row_ids<>'[]' LIMIT 1""").fetchone()):
+        return
+    from scripts import learning_problems
+
+    problems = learning_problems.reconcile(db, config, reader=reader)['problems']
+    for problem in problems:
+        if problem['state'] == 'confirmed':
+            bind(journal, config, problem)
+
+
+def bound_queue(db, queue_id):
+    return _table(db) and db.execute('SELECT 1 FROM learning_repair_jobs WHERE queue_id=?',
+                                    (queue_id,)).fetchone()
+
+
+def scheduled(db, config, item_id, rows, *, reader=None):
+    """Bind the ordinary scheduler's own selection without enabling an early trigger."""
+    if not rows or any(r['kind'] not in ('correction', 'success') for r in rows):
+        return
+    sources = {(r['skill'], r['version']) for r in rows}
+    if len(sources) != 1 or not rows[0]['skill']:
+        return
+    from scripts import learning_problems
+
+    journal = reader if reader is not None else db
+    problems = learning_problems.reconcile(db, config, reader=reader)['problems']
+    problem = next((p for p in problems if p['state'] == 'confirmed' and (p['name'], p['version']) in sources), None)
+    if not problem or _job(journal, problem) or blocked(config, problem):
+        return
+    primary = _primary(journal, problem)
+    ids = {r['id'] for r in rows}
+    if not ids & primary or _handled(journal, rows):
+        return
+    binding = dict(reference(problem), batch_item_id=item_id, inputs=_receipt(journal, _observations(journal, ids)))
+    _record(journal, problem, job=binding, owned=primary | ids)
+
+
+def for_batch(db, batch_id, slot, topic):
+    if _table(db, 'learning_batch_items') and _table(db):
+        row = db.execute("""SELECT j.receipt FROM learning_repair_jobs j
+            JOIN learning_batch_items i ON i.id=j.batch_item_id
+            WHERE i.batch_id=? AND i.operation='reflect' AND i.name=? AND i.topic=?""",
+                         (batch_id, slot, topic)).fetchone()
+        if row:
+            return json.loads(row[0])
+    return None
+
+
+def for_witness(db, witness):
+    if witness and _table(db):
+        row = db.execute("""SELECT receipt FROM learning_repair_jobs j JOIN after_turn_queue q
+                            ON q.id=j.queue_id WHERE q.witness=?""", (witness,)).fetchone()
+        if row:
+            return json.loads(row[0])
+    return None
+
+
+def guard_inputs(db, config, binding, **checks):
+    """Recheck the original decision at each actual model admission."""
+    from scripts.runtime import guard_model_input, ModelLaunchDenied
+
+    def check(_):
+        try:
+            require(db, config, binding, **checks)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise ModelLaunchDenied('Repair evidence or permission changed before model use') from error
+
+    require(db, config, binding, **checks)
+    guard_model_input(check)
+
+
+def require_before_write(db, config, binding, record):
+    from scripts.learning_reflection import _candidate_already_written
+
+    if not _candidate_already_written(config, record):
+        require(db, config, binding, candidate=record)
+
+
+def require(db, config, binding, *, rows=None, candidate=None):
+    """A problem is justification to reconsider a lesson, never approval to publish it."""
+    from scripts.learning_reflection import _holdout_cases, _without_holdout
+
+    if not binding:
+        return
+    problem = current(db, config, binding, candidate=candidate)
+    if not problem or blocked(config, problem):
+        raise ValueError('The confirmed problem, permission or active version changed')
+    job = _job(db, problem)
+    if not job or json.loads(job['receipt']) != binding:
+        raise ValueError('The repair is no longer bound to its original job')
+    if job['batch_item_id']:
+        queued = db.execute('SELECT row_ids FROM learning_batch_items WHERE id=?', (job['batch_item_id'],)).fetchone()
+    else:
+        queued = db.execute('SELECT row_ids FROM after_turn_queue WHERE id=?', (job['queue_id'],)).fetchone()
+    if not queued:
+        raise ValueError('The repair job is unavailable')
+    actual = _observations(db, json.loads(queued['row_ids']))
+    allowed = _without_holdout(db, actual, _holdout_cases(config, db), config=config)
+    if (_receipt(db, allowed) != binding['inputs'] or rows is not None and _receipt(db, rows) != binding['inputs']
+            or not _primary(db, problem).intersection(r['id'] for r in allowed)):
+        raise ValueError('The approved repair observations changed')
+    if candidate is not None and (candidate['kind'] != 'revision' or candidate['name'] != binding['name']
+                                  or candidate.get('source_hash') != binding['version']
+                                  or _digest(candidate.get('source_path')) != binding['source_id']
+                                  or (candidate.get('lesson') or {}).get('problem') != binding):
+        raise ValueError('The repair does not target its confirmed source and version')

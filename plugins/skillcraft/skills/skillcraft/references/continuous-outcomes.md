@@ -678,6 +678,38 @@ projection with `persisted: false`. It never saves the projection, starts
 improvement or changes a skill. Disabling detection or excluding a source
 hides its history without treating the problem as fixed.
 
+#### From a confirmed problem to a repair
+
+A confirmed problem can bind an eligible owner instruction or checked
+recovery to one existing Reflect job. The journal keeps the queue or
+scheduled item ID and evidence hash. The same receipt cannot also start an ordinary
+optimizer run. An approved comparative audit can still check for a regression
+and apply its separate rollback rules. New independent facts can reopen
+work. An unused instruction can follow the new facts only if its inputs
+still match. Replaying a delivery adds no attempt.
+
+Read `improve` on a confirmed problem. `pending_review` means a worker has
+yet to consider the evidence. A bound job reports its `queue_id` or
+`batch_item_id` and state. Scheduled work can run first without enabling
+an after-turn trigger. `done` only describes delivery. Check the lesson and the catalog
+receipt for publication. The following reasons explain common waits.
+
+| Reason | Next opportunity |
+|---|---|
+| `needs_instruction_or_verified_repair` | An eligible instruction or verified recovery becomes available |
+| `attempt_budget` | The existing rolling attempt budget admits work |
+| `existing_attempt` | A previously prepared attempt finishes or resumes |
+| `problem_changed` | Current evidence supports a fresh check of the unused job |
+| `pinned` | The owner removes the pin and the same source remains eligible |
+| `improvement_disabled` | The existing policy permits background reflection and improvement again |
+
+Reflect receives the defect, skill and version with the already permitted
+inputs. Protected checks stay with the evaluator. Before using a model
+and before writing, the worker rechecks the evidence and current target.
+The usual exact-change checks and catalog verification still apply.
+With automatic publication disabled, an eligible proposal stays private.
+Disabling A/B leaves inferred repairs that require comparison pending.
+
 ### Quality rollback
 
 The automatic Learning preset enables `automation.continuous_learning.rollback_on_regression`.

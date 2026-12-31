@@ -2086,6 +2086,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                 source_profile = sha256(str(source['state']).encode()).hexdigest()
                 counts['observations'] = import_observations(db, hermes, completed_session, target,
                                                             source_profile=source_profile,
+                                                            automatic=automatic,
                                                             corrections=corrections,
                                                             imported_sessions=imported_sessions)
                 if not activity_enabled:

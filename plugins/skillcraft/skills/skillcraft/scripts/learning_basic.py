@@ -319,7 +319,7 @@ def publish(config, db, rows, lesson, record, *, promotion_guard=None):
                 record = publish_creation(
                     config, record, harnesses, roots,
                     basic_review=lambda current, snapshot: review(config, db, rows, lesson, current, snapshot),
-                    promotion_guard=promotion_guard,
+                    promotion_guard=promotion_guard, **({'experience_db': db} if lesson.get('problem') else {}),
                 )
             result['status'] = record['status']
         except ReviewConflict as error:

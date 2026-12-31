@@ -1216,8 +1216,13 @@ def with_hermes_note(db, row):
 
 
 def import_observations(db, source, session, config=None, *, source_profile=None, imported_sessions=None,
-                        corrections=None):
+                        corrections=None, automatic=False):
     """Copy completed observations from an enrolled Hermes profile to its shared scope."""
+    from scripts.learning_journal import _digest, _id
+    from scripts.learning_journal_hermes import _profile
+    from scripts.learning_journal_schema import enabled
+
+    profile = _profile(source) if automatic and config and enabled(config) else None
 
     rows = source.execute("""
         WITH native_artifact_turns AS (
@@ -1267,6 +1272,9 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             elif 'skill' in proof or 'version' in proof:
                 continue
         values = dict(row)
+        if isinstance(detail, dict) and 'hermes_attempt' in detail:
+            detail.pop('hermes_attempt')
+            values['details'] = json.dumps(detail, sort_keys=True)
         if (row['kind'] == 'correction' and isinstance(detail, dict) and detail.get('review_turn')
                 and not proof and not detail.get('history_import') and not detail.get('historical_context')):
             if not _imported_correction(db, values, detail, corrections or {}):
@@ -1285,6 +1293,13 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             detail['hermes_profile'] = source_profile
             values['details'] = json.dumps(detail, sort_keys=True)
             values['witness'] = json.dumps([*witness, source_profile], separators=(',', ':'))
+        if (profile and row['kind'] in ('failure', 'correction', 'success') and row['skill']
+                and isinstance(detail, dict) and row['session'] == session):
+            # Only an automatic import can link this observation to a
+            # mirrored attempt. Native turn IDs alone collide across profiles.
+            scope = _digest(config['scope'], str(config['root']))
+            detail['hermes_attempt'] = _digest(scope, profile, 'hermes', _id(session), _id(row['turn']))
+            values['details'] = json.dumps(detail, sort_keys=True)
         inserted = db.execute(
             'INSERT OR IGNORE INTO observations(' + ','.join(columns) + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
             tuple(values[key] for key in columns),

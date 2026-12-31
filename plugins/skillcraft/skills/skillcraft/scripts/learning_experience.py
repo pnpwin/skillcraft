@@ -98,6 +98,11 @@ def enqueue(db, config, *, after_id, source_ids=(), reader=None):
             "SELECT id,row_ids FROM after_turn_queue WHERE instr(witness,?)=1 AND status='pending' "
             "AND attempt_batch_id IS NULL ORDER BY id LIMIT 1", (family,),
         ).fetchone()
+        if pending:
+            from scripts.learning_repairs import bound_queue
+
+            if bound_queue(reader, pending['id']):
+                pending = None  # The problem receipt freezes the original inputs.
         cohort = cohort[-MAX_EPISODES:]
         witness = _witness(family, cohort)
         row_ids = _ids(cohort)

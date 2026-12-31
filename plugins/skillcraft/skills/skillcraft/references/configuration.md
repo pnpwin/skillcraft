@@ -510,6 +510,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   With `detect_regressions` enabled, [problem history](continuous-outcomes.md#problem-history)
   uses the same local evidence. Approved workers record changes in the Learning
   journal. Reading status only projects the current evidence.
+  When Reflect and improvement are approved, one existing queue item can
+  carry a confirmed problem. It shares the normal attempt budget. Check
+  `problem_history.problems[].improve` for its state or reason for waiting.
+  Detection alone cannot authorize a draft, comparison or installation.
   The same controls govern [selection diagnostics](continuous-outcomes.md#selection-diagnostics).
   They run locally when you request status, even with A/B disabled. No model or
   additional configuration is needed.
