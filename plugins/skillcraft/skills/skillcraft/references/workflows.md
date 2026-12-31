@@ -196,6 +196,8 @@ flowchart TD
     CURRENT_ESTIMATE --> OBS_ONLY["Report keep, monitor or improve. No automatic action from status"]
     ASSESS -.->|Complete saved verification pairs| PUBLISHED_PAIRS["Report publication deltas separately from later observations"]
     PUBLISHED_PAIRS --> OBS_ONLY
+    ASSESS -.->|Read only| OBSERVED_PROBLEMS["Project first-pass problems for the enrolled versions"]
+    OBSERVED_PROBLEMS --> OBS_ONLY
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
     HISTORY -->|No| HISTORY_STOP["Reject before saving"]
@@ -783,6 +785,8 @@ flowchart LR
     B -->|Reflect enabled and eligible chat signals| REF["Extract a reusable lesson and check skill coverage"]
     B -->|No eligible batch items| EMPTY["Skip drafting"]
     EMPTY -->|Scheduled worker only| OPTIONAL["Check separate permissions, evidence and budget for the benefit judge and follow-up comparisons"]
+    OPTIONAL -->|Reuse and detection enabled| PROBLEM_HISTORY["Reconcile supported first-pass problems in the existing journal"]
+    PROBLEM_HISTORY --> HISTORY_STATE["Keep the problem ID and record new evidence, withdrawal or version changes"]
     OPTIONAL -->|Approved follow-up trials| PAIRS["Report pairs and costs separately"]
     PAIRS --> COMPLETE{"Current publication, complete independent trials and consistent wins across groups?"}
     COMPLETE -->|Yes, no observed veto| FOLLOWUP_CHOICE["Report the winning variant for forced use only"]

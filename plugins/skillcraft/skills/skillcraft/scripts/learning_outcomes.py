@@ -115,7 +115,7 @@ def _mirror_facts(db):
     if not has_automatic_inputs(db):
         return checked
     for row in db.execute("""
-            SELECT e.attempt,e.origin,e.status,i.source_id,i.version,i.family,i.literal,i.normalized
+            SELECT e.seq,e.attempt,e.origin,e.status,i.source_id,i.version,i.family,i.literal,i.normalized
             FROM outcome_mirror_inputs i JOIN outcome_events e ON i.event_seq=e.seq
             WHERE i.automatic=1 AND e.kind='verdict' AND e.origin IN ('artifact','task_check')
             ORDER BY e.seq"""):
@@ -124,6 +124,7 @@ def _mirror_facts(db):
         key = row['attempt'], row['source_id'], row['version']
         fact = checked.setdefault(key, {'verdicts': set(), 'verified': True, 'native_failure': False})
         fact['verdicts'].add(row['status'])
+        fact.setdefault('event_seqs', set()).add(row['seq'])
         fact.setdefault('inputs', set()).add((row['family'], row['literal'], row['normalized']))
         fact['native_failure'] |= row['origin'] == 'artifact' and row['status'] == 'failure'
     for fact in checked.values():
@@ -175,6 +176,7 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                     }))
                 if key in attempts:
                     attempts[key]['owner'] = owner
+                    attempts[key]['attempt_id'] = row['id']
             else:
                 disputed.add(key)
             if row['reason'] in ('missing_snapshot', 'unbound_read'):
@@ -182,12 +184,14 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
         if key in attempts and (not links[task] or key != links[task][-1]):
             links[task].append(key)
     revisions = defaultdict(set)
-    for task, kind, origin, attempt in db.execute("""
-        SELECT a.task,e.status,a.origin,a.id FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
+    feedback = defaultdict(set)
+    for task, kind, origin, attempt, seq in db.execute("""
+        SELECT a.task,e.status,a.origin,a.id,e.seq FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
         WHERE a.origin IN ('live','hermes_mirror') AND e.kind='verdict' AND e.origin='feedback'
           AND e.status IN ('failure','correction') AND e.review_seq IS NOT NULL"""):
         if origin == 'live' or attempt in automatic:
             revisions[task].add(kind)
+            feedback[task].add(seq)
     for task, group in links.items():
         for key in group:
             current = attempts[key]
@@ -218,6 +222,8 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 current['first_attempt'] = group[0]
             if current['verdicts'] or key == group[0]:
                 current['verdicts'].update(revisions[task])
+                if feedback.get(task):
+                    current.setdefault('event_seqs', set()).update(feedback[task])
     return Counter((name, version) for _, name, version in loads)
 
 
@@ -250,7 +256,7 @@ def _attempts(db, config, *, sources=None, turns=None):
             'verdicts': set(), 'verified': False, 'native_failure': False,
         }
     for row in db.execute("""
-        SELECT harness,session,turn,kind,skill,version,topic,case_id,details,excerpt
+        SELECT id,harness,session,turn,kind,skill,version,topic,case_id,details,excerpt
         FROM observations WHERE kind IN ('success','failure','correction')
         ORDER BY id
         """):
@@ -264,6 +270,7 @@ def _attempts(db, config, *, sources=None, turns=None):
         if not (proof or feedback) or details.get('historical_context') or details.get('history_import'):
             continue
         attempt['verdicts'].add(row['kind'])
+        attempt.setdefault('observation_ids', []).append(row['id'])
         if proof:
             attempt['family'] = ('approved_case', row['topic'], row['case_id'])
             attempt['input'] = proof['input_hash']
@@ -281,6 +288,7 @@ def _attempts(db, config, *, sources=None, turns=None):
             facts = receipt.get('result')
             if not verified_receipt(receipt, {attempt['name']: attempt['version']}):
                 continue
+            attempt['task_check'] = True
             if not attempt['verified']:
                 attempt['family'] = ('checked_task', facts['family'])
                 attempt['literal'] = facts['input']
@@ -341,7 +349,7 @@ def _ratio(numerator, denominator):
     return round(numerator / denominator, 4) if denominator else None
 
 
-def _summarize(db, config, *, sources=None, turns=None):
+def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
     attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns)
     versions = defaultdict(_stats)
     families = defaultdict(set)
@@ -380,6 +388,9 @@ def _summarize(db, config, *, sources=None, turns=None):
         if previous is not None:
             for field in ('bad', 'corrected', 'failed', 'verified', 'native_failure'):
                 current[field] |= previous[field]
+        if include_evidence:
+            current['receipts'] = previous['receipts'] if previous else []
+            current['receipts'].append((original, attempt))
         measured[name, version][identity] = current
     for key, records in measured.items():
         summary = versions[key]
@@ -427,7 +438,7 @@ def _matched_rate(rows):
     return _ratio(fsum(passed[k] / n for k, n in counts.items()), len(counts))
 
 
-def publication_turns(db, config, *, recheck=None):
+def publication_turns(db, config, *, recheck=None, candidates=None):
     """Map dated reads to whether their entire task belongs to the same period."""
     from itertools import groupby
     from scripts.learning import skill_source, staged_candidates
@@ -436,7 +447,8 @@ def publication_turns(db, config, *, recheck=None):
 
     if not config.get('state'):
         return {}
-    candidates = staged_candidates(config['state'], limit=None, publication_times=True, recheck=recheck)
+    if candidates is None:
+        candidates = staged_candidates(config['state'], limit=None, publication_times=True, recheck=recheck)
     windows = {}
     allowed = {}
     for (source, name), rows in revision_groups(candidates).items():
@@ -487,7 +499,7 @@ def period_rows(rows, turns):
     return rows if turns is None else [row for row in rows if turns.get(_key(row))]
 
 
-def publication_outcomes(db, config, *, turns=None):
+def publication_outcomes(db, config, *, turns=None, include_evidence=False):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)
     if not policy or not policy.get('track_reuse_after_patch', True):
@@ -506,7 +518,7 @@ def publication_outcomes(db, config, *, turns=None):
             continue
     if turns is None:
         turns = publication_turns(db, config)
-    versions, measured, _ = _summarize(db, config, sources=sources, turns=turns)
+    versions, measured, _ = _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence)
 
     def compare(name, current, previous):
         active = measured.get((name, current), {})
@@ -534,7 +546,7 @@ def publication_outcomes(db, config, *, turns=None):
                 signals.append('correction_or_failure_in_previously_passing_family')
             if native_failures:
                 signals.append('independently_checked_failure')
-        return {
+        result = {
             'active': {'version': current, **versions.get((name, current), _stats())},
             'previous': {'version': previous, **versions.get((name, previous), _stats())} if previous else None,
             'matched_families': len(comparable),
@@ -546,5 +558,10 @@ def publication_outcomes(db, config, *, turns=None):
             'signal_hash': (sha256(json.dumps([linked_failures, native_failures]).encode()).hexdigest()
                             if signals else None),
         }
+        if include_evidence:
+            from scripts.learning_problems import evidence
+
+            result['evidence'] = evidence(active, baseline, linked)
+        return result
 
     return compare

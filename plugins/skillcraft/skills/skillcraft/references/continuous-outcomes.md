@@ -641,6 +641,45 @@ Automatic A/B stages, including audits and consolidation, require
 `ab_before_apply: true`. A local signal can prioritize analysis. Publication still needs the applicable
 qualification and publication checks.
 
+### Problem history
+
+Read `current_assessment.problem_history` in the project or Home status.
+Approved scheduled work and periodic reviews save changes in the existing
+SQLite journal. The project includes eligible imports from Hermes profiles.
+The history uses existing capture, reuse and regression detection settings.
+It requires no model, new permission or A/B run.
+
+A first-pass problem belongs to one scope, local source and exact version.
+The problem ID survives additional feedback. Its evidence records the client,
+profile, task family, counted unit and references to original checks or
+observations. The rows contain no request or reply text. Count distinct
+`unit_id` values for each role, since repeated deliveries may add references.
+The journal keeps state changes and evidence hashes separately.
+
+- `monitoring` records a signal without enough independent support.
+  An unpaired correction cannot establish a regression.
+- `confirmed` requires an independent checked failure or repeated problems
+  in the same previously passing combination. It identifies an observed
+  problem. It cannot establish causation or grant permission to publish.
+  A first version can have a checked failure with no known predecessor.
+- `withdrawn` means the retained evidence no longer supports the problem.
+  Removing a prerequisite can also return a problem to `monitoring`.
+- `superseded` means the active version changed. A manual edit alone cannot
+  establish that a problem was fixed.
+
+When a version changes or the evidence is withdrawn, the journal retains the
+transition history and clears primary references from the inactive record.
+A returning version uses its latest eligible predecessor even before a new
+verdict arrives. An overlapping source or journal change can defer the write.
+
+Check `basis`, `missing`, `revision` and `age_seconds`. Age starts with the
+first saved observation of the problem. A status read may show a more recent
+projection with `persisted: false`. It never saves the projection, starts
+improvement or changes a skill. Disabling detection or excluding a source
+hides its history without treating the problem as fixed.
+
+### Quality rollback
+
 The automatic Learning preset enables `automation.continuous_learning.rollback_on_regression`.
 When enabled, improve mode and the approved publication policy allow restoring the
 immediate predecessor of a local automatic revision. A protected deterministic check

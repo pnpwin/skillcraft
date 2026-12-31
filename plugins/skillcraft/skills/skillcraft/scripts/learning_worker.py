@@ -2251,6 +2251,9 @@ def _assess_due(config, db, report, reload_config):
         require_worker_enrollment(config)
         return reload_config()
 
+    from scripts import learning_problems
+
+    learning_problems.reconcile(db, config)
     if policy.get('followup_comparisons') is True:
         from scripts.learning_followup import refresh
 
