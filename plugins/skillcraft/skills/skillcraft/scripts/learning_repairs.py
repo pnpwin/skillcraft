@@ -272,6 +272,18 @@ def periodic_withheld(db, repairs):
     return excluded
 
 
+def current_withheld(db, config, name, *, repair=None, candidate=None):
+    """Recheck a late task receipt even when the frozen plan had no known repeat."""
+    from scripts.learning_problems import for_skill
+
+    if not repair and not _table(db, 'learning_problems'):
+        return set()
+    problems = for_skill(db, config, name, pending=candidate)
+    if repair and not _confirmed(problems, repair):
+        raise ValueError('The confirmed problem changed during periodic improvement')
+    return periodic_withheld(db, [p['repair'] for p in problems.values() if p.get('repair')])
+
+
 def confirmed(db, config, *, withheld=None):
     from scripts import learning_problems
 
@@ -282,10 +294,14 @@ def confirmed(db, config, *, withheld=None):
 
 
 def current(db, config, ref, *, candidate=None):
-    from scripts.learning_problems import confirmed_problem
+    from scripts.learning_problems import for_skill
 
-    p = confirmed_problem(db, config, ref, pending=candidate)
-    if (p and p.get('recurrence') == ref.get('recurrence')
+    return _confirmed(for_skill(db, config, ref['name'], pending=candidate), ref)
+
+
+def _confirmed(problems, ref):
+    p = problems.get(ref['problem_id'])
+    if (p and p['state'] == 'confirmed' and p.get('recurrence') == ref.get('recurrence')
             and all(ref.get(k) == v for k, v in reference(p).items())):
         return p
     return None
@@ -294,6 +310,11 @@ def current(db, config, ref, *, candidate=None):
 def _observations(db, ids):
     return db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id',
                       (json.dumps(sorted(ids)),)).fetchall()
+
+
+def trains_on_problem(db, problem, signals):
+    """A reproduced regression can be unrelated to the defect that raised priority."""
+    return any(row['case_id'] in signals for row in _observations(db, _primary(db, problem)))
 
 
 def _receipt(db, rows):

@@ -155,17 +155,14 @@ def _current(db, config, scope, known, *, pending=None):
     return live, problems
 
 
-def confirmed_problem(db, config, ref, *, pending=None):
-    """Recompute a single approval on its current source, not a stored projection."""
-    if not tracking_enabled(db, config) or ref['name'] not in config.get('skills', {}):
-        return None
+def for_skill(db, config, name, *, pending=None):
+    """Recompute the repair and any successor problem on the same live source."""
+    if not tracking_enabled(db, config) or name not in config.get('skills', {}):
+        return {}
     scope = _digest(config['scope'], str(config['root']))
-    local = dict(config, skills={ref['name']: config['skills'][ref['name']]})
+    local = dict(config, skills={name: config['skills'][name]})
     _, problems = _current(db, local, scope, _known(db, scope), pending=pending)
-    problem = problems.get(ref['problem_id'])
-    if problem and problem['state'] == 'confirmed':
-        return problem
-    return None
+    return problems
 
 
 def _projection(db, config, now):

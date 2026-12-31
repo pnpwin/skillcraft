@@ -697,8 +697,8 @@ def _plans(config, db, policy):
     periods = publication_turns(db, config, recheck=recheck)
     from scripts import learning_problems, learning_repairs
 
-    history = learning_problems.status(db, config)['problems'] if improve else []
-    problems = {(p['name'], p['version']): p for p in history if p['state'] == 'confirmed'}
+    history = learning_problems.status(db, config)['problems']
+    problems = {(p['name'], p['version']): p for p in history if improve and p['state'] == 'confirmed'}
     repairs = {(p['name'], r['version']): r for p in history
                if (r := p.get('repair')) and r['status'] != 'superseded'}
     withheld = learning_repairs.periodic_withheld(db, repairs.values())
@@ -1001,17 +1001,19 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
 
     name = plan['name']
     repair = candidate = None
+    selected = {}
 
     def check_repair(reader):
-        if not repair:
+        if not repair and not selected:
             return
         if candidate:
             from scripts.learning_reflection import _candidate_already_written
 
             if _candidate_already_written(config, candidate):
                 return
-        if not learning_repairs.current(reader, config, repair, candidate=candidate):
-            raise ValueError('The confirmed problem changed during periodic improvement')
+        reserved = learning_repairs.current_withheld(reader, config, name, repair=repair, candidate=candidate)
+        if any(row['id'] in reserved for row in selected.values()):
+            raise ValueError('Selected training evidence is no longer eligible')
 
     def guard():
         with input_reader(config, db) as reader:
@@ -1145,13 +1147,20 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     if not signals:
         entry['reason'] = 'No independently reproducible defect in approved training cases'
         return False
+    if repair and not learning_repairs.trains_on_problem(review_reader(config, db), problem, signals):
+        # Another approved case can still justify its own ordinary improvement.
+        # It cannot provide a publication receipt for this repair.
+        repair = None
+        entry.pop('problem')
     selected = {row['case_id']: row for row in plan['evidence'] if row['case_id'] in signals}
     if selected and live_hash == latest['after_hash']:
         # A pause can span another queue's completion or a newly protected turn.
         # Revalidate the frozen inputs without adding fresh evidence to this job.
         reader = review_reader(config, db)
         turns = publication_turns(reader, config, recheck=getattr(reader, 'check', None))
-        eligible = _evidence(reader, config, name, latest['after_hash'], turns=turns.get((name, latest['after_hash'])))
+        reserved = learning_repairs.current_withheld(reader, config, name)
+        eligible = _evidence(reader, config, name, latest['after_hash'],
+                             turns=turns.get((name, latest['after_hash'])), reserved=reserved)
         if any(row not in eligible for row in selected.values()):
             entry['reason'] = 'Selected training evidence is no longer eligible'
             return False
@@ -1579,7 +1588,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         report['status'] = 'stale_inputs'
         _write_report(directory, report)
         return report
-    if any(item.get('problem') and item.get('status') == 'applied' for item in report['items']):
+    if any(item.get('status') == 'applied' for item in report['items']):
         # A strict optimizer may have just published in this same window.
         report_repairs()
     continuous = continuous_controls(config)

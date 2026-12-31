@@ -151,6 +151,79 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         self.assertFalse(entry['evidence'])
         self.assertIn('train', entry['handled_cases'])
 
+    def test_audit_and_improvement_exclude_the_same_training_copies(self):
+        for source in ('owner', 'support'):
+            self.checked('duplicate-' + source, 'correction', value=source)
+        self.repair('awaiting_use', write=True)
+        self.fixture.rules.update(periodic_review={'enabled': True, 'mode': 'audit'})
+        self.fixture.enable()
+        self.config = self.fixture.config
+        entry, = self.fixture.review(2)['items']
+        self.assertFalse(entry['outcomes']['risk'])
+        self.assertNotIn('problem', entry)
+        self.assertEqual(entry['signal_count'], 0)
+        self.assertFalse(self.fixture.pending())
+
+    def late_task_check(self, *, during_audit, related=True):
+        from scripts import learning_periodic as periodic
+
+        row = self.checked('late-check-copy', 'correction', value='owner' if related else 'separate',
+                           family='invoice-check' if related else 'currency-check')
+        self.db.execute("UPDATE observations SET case_id='train' WHERE id=?", (row['id'],))
+        receipt = self.db.execute("SELECT * FROM task_checks WHERE session='late-check-copy'").fetchone()
+        self.db.execute("DELETE FROM task_checks WHERE session='late-check-copy'")
+        self.db.commit()
+        self.fixture.rules.update(ab_before_apply=True)
+        self.fixture.enable()
+        self.config = self.fixture.config
+        cases = dict(train=[{'id': 'train', 'prompt': 'Compare two invoices.'}], holdout=[])
+
+        def deliver():
+            self.db.execute("INSERT INTO task_checks VALUES (?,?,?,?,?,?,?)", tuple(receipt))
+            self.db.commit()
+            withheld = self.repair('awaiting_use')['withheld_observation_ids']
+            self.assertEqual(row['id'] in withheld, related)
+
+        def evaluate(*args, **kwargs):
+            if during_audit:
+                deliver()
+            failed = dict(case_id='train', deterministic=True, active_passes=0, baseline_passes=0)
+            return dict(complete=True, resources=dict(model_runs=0, tokens={'total': 0}),
+                        comparisons={'without_skill': dict(checks=[failed], paired=1, expected=1)})
+
+        requests = []
+
+        def prepare(config, entry, options, settings, policy, current, live, train, signals, key, folder, guard, *, db):
+            if not during_audit:
+                deliver()
+            guard()
+            requests.append(signals)
+
+        with (patch.object(periodic, 'review_inputs', return_value=(cases, {})),
+              patch.object(periodic, '_cached_evaluation', side_effect=evaluate) as audit,
+              patch.object(periodic, '_draft', side_effect=prepare) as draft):
+            item, = periodic.run_review(self.config, self.db, 2)['items']
+        audit.assert_called_once()
+        return item, draft.call_count, requests
+
+    def test_late_task_check_retires_frozen_signal_before_optimizer(self):
+        item, drafts, requests = self.late_task_check(during_audit=True)
+        self.assertEqual((drafts, requests), (0, []))
+        self.assertEqual(item['status'], 'audited', item.get('reason'))
+        self.assertIn('no longer eligible', item['reason'])
+
+    def test_last_check_rejects_reuse_after_the_audit(self):
+        item, drafts, requests = self.late_task_check(during_audit=False)
+        self.assertEqual((drafts, requests), (1, []))
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('no longer eligible', item['reason'])
+
+    def test_other_family_is_still_available_after_late_receipt(self):
+        item, drafts, requests = self.late_task_check(during_audit=True, related=False)
+        self.assertEqual((drafts, len(requests)), (1, 1))
+        self.assertIn('train', requests[0])
+        self.assertEqual(item['status'], 'no_change', item.get('reason'))
+
     def test_predecessor_pass_cannot_promote_copied_feedback(self):
         self.checked('replayed-owner', 'correction', value='owner')
         self.checked('fresh-one', 'correction')

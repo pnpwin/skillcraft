@@ -821,7 +821,7 @@ class PeriodicReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'snapshot changed'):
                 periodic._review_evidence(config, db, plan, {'name': 'fixture-skill'}, lambda: config)
 
-    def test_strict_periodic_repair_waits_for_an_independent_checked_use(self):
+    def strict_periodic_repair(self, case):
         from scripts import learning_problems
         from scripts.learning_observations import write_observation
         from tests.test_learning_basic import BasicPublicationTests
@@ -853,10 +853,10 @@ class PeriodicReviewTest(unittest.TestCase):
                              capture_facts={'journal': {'client': 'codex_cli', 'reads': inventory,
                                                         'started_at_ms': start, 'finished_at_ms': start + 1}})
             with learning.connection(config) as db:
-                proof = {'provenance': 'native', 'case_id': 'train', 'skill': 'fixture-skill',
+                proof = {'provenance': 'native', 'case_id': case, 'skill': 'fixture-skill',
                          'version': version, 'input_hash': value, 'artifacts': {'result': 'a' * 64},
                          'tool_event_hashes': ['1' * 64]}
-                write_observation(db, *pair, 'example', kind, 'invoice', session, case_id='train',
+                write_observation(db, *pair, 'example', kind, 'invoice', session, case_id=case,
                                   bindings={'fixture-skill': version}, excerpt='Checked output.',
                                   details={'proof': proof})
                 db.commit()
@@ -868,6 +868,17 @@ class PeriodicReviewTest(unittest.TestCase):
         result = self.review(2)
         item, = result['items']
         self.assertEqual(item['status'], 'applied', item.get('reason'))
+        self.assertEqual(item['optimizer']['training_case_ids'], ['train'])
+        return before, result, item, checked
+
+    def test_independent_periodic_fix_does_not_claim_a_different_defect(self):
+        _, report, entry, checked = self.strict_periodic_repair('invoice-lines')
+        self.assertNotIn('problem', entry)
+        self.assertFalse(report.get('repairs'))
+        self.assertNotIn('repair', checked('invoice-exercise', 'success', 'b' * 64))
+
+    def test_strict_periodic_repair_waits_for_an_independent_checked_use(self):
+        before, result, item, checked = self.strict_periodic_repair('train')
         self.assertEqual(item['problem']['version'], before['candidate_hash'])
         self.assertEqual(len(self.optimizer_calls), 1)
         self.assertIn('repairs', result)
