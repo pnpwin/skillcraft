@@ -583,7 +583,7 @@ def require_before_write(db, config, binding, record):
         require(db, config, binding, candidate=record)
 
 
-def require(db, config, binding, *, rows=None, candidate=None, source='observation'):
+def require(db, config, binding, *, rows=None, candidate=None, source='observation', session_checks=None):
     """A problem is justification to reconsider a lesson, never approval to publish it."""
     from scripts.learning_reflection import _holdout_cases, _without_holdout
 
@@ -595,6 +595,11 @@ def require(db, config, binding, *, rows=None, candidate=None, source='observati
             if ('skill' in row.keys() and row['skill'] in config.get('skills', {})
                     and row['kind'] in ('success', 'failure', 'correction')):
                 by_name.setdefault(row['skill'], set()).add(f"{source}:{row['id']}")
+        if session_checks:
+            skill, checks = session_checks
+            for case_id in checks:
+                if case_id.startswith('session-'):
+                    by_name.setdefault(skill, set()).add('observation:' + case_id.removeprefix('session-'))
         for name, ids in by_name.items():
             if ids.intersection(current_withheld(db, config, name, candidate=candidate)):
                 raise ValueError('The selected observations repeat an earlier repair input')

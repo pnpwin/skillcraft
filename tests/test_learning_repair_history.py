@@ -405,6 +405,55 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         self.assertEqual(len(calls), 1)
         self.assertIn('repair', calls[0])
 
+    def overlapping_checks(self, copied, *, teach=True):
+        fresh = self.checked('separate', 'correction', family='totals-check', teach=teach)
+        for row, literal in ((copied, 'Only the old input'), (fresh, 'Check the totals')):
+            details = json.loads(row['details'])
+            if 'check' in details:
+                details['check'].update(text='Check the result', file='result.txt', value=literal)
+            self.db.execute('UPDATE observations SET details=?, independent=? WHERE id=?',
+                            (json.dumps(details), 'prompt:report', row['id']))
+        self.db.commit()
+        self.fixture.mirror(self.db.execute("SELECT * FROM observations WHERE id IN (?,?) ORDER BY id",
+                                            (copied['id'], fresh['id'])).fetchall())
+        return self.db.execute("SELECT * FROM evidence WHERE version=? ORDER BY id", (self.version,)).fetchall()
+
+    def scheduled_checks(self, rows, *, before_send=None):
+        from scripts import learning_worker, runtime
+
+        requests = []
+
+        def send(prompt, *args, **kwargs):
+            if before_send:
+                before_send()
+            runtime.require_model_consent()
+            requests.append(json.loads(prompt.split('\n', 1)[1])['training_checks'])
+            return {'status': 'preflight_error'}
+
+        with patch.object(learning_worker, 'run_model', side_effect=send) as attempt:
+            result = learning_worker.scheduled_revision(
+                self.config, self.db, 'ledger', self.config['skills']['ledger'], rows, 102)
+        return requests, attempt.call_count, result
+
+    def test_scheduled_checks_select_the_fresh_case_with_an_identical_prompt(self):
+        rows = self.overlapping_checks(self.checked('copy', 'correction', value='owner'))
+        requests, _, result = self.scheduled_checks(rows)
+        self.assertEqual(len(requests), 1, result)
+        self.assertEqual([case['checks'][0]['value'] for case in requests[0]], ['Check the totals'])
+
+    def test_scheduled_training_cannot_borrow_a_check_from_a_reserved_input(self):
+        rows = self.overlapping_checks(self.checked('copy', 'correction', value='owner'), teach=False)
+        requests, attempts, result = self.scheduled_checks(rows)
+        self.assertEqual((attempts, requests, result['status']), (0, [], 'awaiting_checks'))
+
+    def test_late_check_revalidates_the_session_case_separately_from_the_note(self):
+        copied, deliver = self.late_copy()
+        rows = self.overlapping_checks(copied)
+        fresh, = [r for r in rows if r['session'] == 'separate']
+        requests, attempts, result = self.scheduled_checks([fresh], before_send=deliver)
+        self.assertEqual(attempts, 1, result)
+        self.assertFalse(requests)
+
     def test_predecessor_pass_cannot_promote_copied_feedback(self):
         self.checked('replayed-owner', 'correction', value='owner')
         self.checked('fresh-one', 'correction')
