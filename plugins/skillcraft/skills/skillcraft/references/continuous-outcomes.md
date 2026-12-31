@@ -795,7 +795,10 @@ the answer, another valid file alone cannot prove the repair. Look for
 `repair_result_unverified` in the waiting list. The file keeps its own
 result. The repair stays at `awaiting_use` until a check covers the defect.
 An independent check that detected the original failure can establish
-recovery on the same kind of work.
+recovery on the same kind of work. Learning compares the declared checks,
+including required outputs that were missing in the failed attempt. A case
+ID alone is insufficient. A separate user correction still needs its own
+evidence, even if an earlier command or file check failed.
 
 For a reviewed instruction to add a count to a report, Learning can
 also check a single labelled count against the verified JSON operation.
@@ -803,8 +806,11 @@ For example, two matching rows with the same name produce one distinct
 name. The check for “matching rows” expects two, even when the file
 contains one name. Learning accepts the labelled line on its own or after
 the exact checked output. An ambiguous, missing or changed reply cannot
-confirm the repair. Only a check reference can pass through automatic
-Hermes sync. There is no additional model call.
+confirm the repair. To check a reviewed requirement to preserve duplicate
+rows, the approved whole-array comparison must verify multiplicity on an
+input with duplicates. A dataset of unique rows cannot establish that.
+Automatic Hermes sync copies opaque check references. Manual and paused
+sync can revoke them. There is no additional model call.
 
 On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.

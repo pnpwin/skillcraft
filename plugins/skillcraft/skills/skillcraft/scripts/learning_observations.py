@@ -787,6 +787,7 @@ def _verify_case_match(config, match, *, inspection=None):
             'artifacts': artifacts, 'output_snapshot': output_snapshot,
             'passed': all(item['passed'] for item in grades) if evaluate else None,
             'check_results': [{'text': item['text'], 'passed': item['passed']} for item in grades],
+            'repeated_rows': len(grades) == 1 and grades[0].get('repeated_rows') is True,
             'input_rows_sha256': [item['input_rows_sha256'] for item in grades if 'input_rows_sha256' in item],
             'case': proof_case, 'fixture_hashes': fixture_hashes,
             'session_fixture_hashes': session_fixture_hashes, 'dataset_sha256': snapshot['sha256']}
@@ -1080,6 +1081,8 @@ def verify_artifact_turn(db, harness, session, turn, prompt, bindings, tool_even
                'checks': verified['check_results'], 'fixtures': verified['fixture_hashes']}
     if len(verified['case'].get('checks', [])) == 1:
         details['check'] = verified['case']['checks'][0]
+        if verified.get('repeated_rows'):
+            details['repeated_rows'] = True
     identity = {key: value for key, value in proof.items()
                 if key not in {'dataset_sha256', 'config_sha256'}}
     proof_key = sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()

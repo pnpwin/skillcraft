@@ -155,7 +155,7 @@ def _individual(event):
 
 def _input_receipt(hermes, event, read):
     """Match the original checked turn, not an output, message stub or session name."""
-    from scripts.learning_outcomes import _mapping, artifact_criterion, native_proof, task_input, verified_receipt
+    from scripts.learning_outcomes import _mapping, artifact_checks, native_proof, task_input, verified_receipt
     from scripts.learning_task_receipts import report_evidence
 
     if not read:
@@ -174,7 +174,7 @@ def _input_receipt(hermes, event, read):
             return None
         identity = _digest(proof['input_hash'])
         inputs = source, version, _digest('approved_case', row['topic'], row['case_id']), identity, identity
-        return inputs, (artifact_criterion(details), None, None)
+        return inputs, (*artifact_checks(details), None)
 
     row = hermes.execute("""SELECT receipt FROM task_checks WHERE harness='hermes'
                             AND session=? AND turn=? AND status='verified'""", key).fetchone()
@@ -232,7 +232,7 @@ def _sync_checks(db, checks, *, automatic=False):
         db.executemany("""UPDATE outcome_mirror_checks SET report=NULL,receipt=NULL
             WHERE criterion=? AND report IS NOT NULL AND (report,receipt) IS NOT (?,?) AND event_seq IN
                 (SELECT seq FROM outcome_events WHERE attempt=? AND event_id=? AND kind='verdict')""", checks)
-    db.executemany("""DELETE FROM outcome_mirror_checks WHERE criterion!=? AND event_seq IN
+    db.executemany("""DELETE FROM outcome_mirror_checks WHERE criterion IS NOT ? AND event_seq IN
         (SELECT seq FROM outcome_events WHERE attempt=? AND event_id=? AND kind='verdict')""",
                    ((c, attempt, event) for c, _, _, attempt, event in checks))
     if automatic:
@@ -240,7 +240,7 @@ def _sync_checks(db, checks, *, automatic=False):
             SELECT e.seq,?,?,? FROM outcome_events e JOIN outcome_mirror_inputs i ON i.event_seq=e.seq
             WHERE e.attempt=? AND e.event_id=? AND e.kind='verdict' AND i.automatic=1
             ON CONFLICT(event_seq) DO UPDATE SET report=excluded.report, receipt=excluded.receipt
-            WHERE (report,receipt) IS NOT (excluded.report,excluded.receipt)""", checks)
+            WHERE (report,receipt) IS NOT (excluded.report,excluded.receipt)""", (c for c in checks if c[0]))
 
 
 def has_automatic_inputs(db):

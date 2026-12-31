@@ -163,6 +163,7 @@ def _check_contents(check, exists, read_text, inputs, include_input_identity=Fal
         expected = _expected_fixture_rows(check, inputs)
         if include_input_identity:
             input_identity['input_rows_sha256'] = row_multiset_digest(expected)
+            input_identity['repeated_rows'] = any(n > 1 for n in expected.values())
         fields = check.get('row_fields')
         try:
             data = _fixture_json(read_text(), fields)

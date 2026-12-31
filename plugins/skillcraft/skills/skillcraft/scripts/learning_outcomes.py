@@ -128,14 +128,24 @@ def _bound(row):
             and (row['origin'] == 'hermes_mirror' or _mapping(row['bindings']).get(row['skill']) == row['version']))
 
 
-def artifact_criterion(details):
-    """Reapproving a weaker check under the same case ID must not prove a repair."""
+def artifact_checks(details):
+    """Identify the declared checks even if a required output was missing."""
+    from scripts.grade import FIXTURE_MULTISET_CHECK
     from scripts.learning_journal import _digest
 
     proof = details['proof']
     case = details.get('case')
     checks = case.get('checks') if isinstance(case, dict) else None
-    return _digest('artifact', checks or proof.get('dataset_sha256'), sorted(proof['artifacts']))
+    if isinstance(checks, list) and checks and all(isinstance(c, dict) and c.get('type') for c in checks):
+        target = None
+        if (len(checks) == 1 and checks[0]['type'] == FIXTURE_MULTISET_CHECK
+                and not checks[0].get('row_fields') and not checks[0].get('path')
+                and isinstance(checks[0].get('input'), dict) and not checks[0]['input'].get('path')
+                and details.get('repeated_rows') is True):
+            target = _digest('preserve', 'repeated_rows')
+        return _digest('artifact', checks), target
+    dataset = proof.get('dataset_sha256')
+    return (dataset if isinstance(dataset, str) and VERSION.fullmatch(dataset) else None), None
 
 
 def _mirror_facts(db):
@@ -274,10 +284,9 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
             if current['verdicts'] or key == group[0]:
                 current['verdicts'].update(revisions[task])
                 if feedback.get(task):
-                    # A failed command followed by a valid file did not
-                    # detect a separate correction from the user.
-                    if not current['native_failure']:
-                        current['checked_defect'] = False
+                    # A failed check cannot certify a separate user
+                    # instruction without evidence covering that instruction.
+                    current['checked_defect'] = False
                     current.setdefault('event_seqs', set()).update(feedback[task])
     return Counter((name, version) for _, name, version in loads)
 
@@ -328,7 +337,7 @@ def _attempts(db, config, *, sources=None, turns=None):
         attempt.setdefault('observation_ids', []).append(row['id'])
         if proof:
             attempt['family'] = ('approved_case', row['topic'], row['case_id'])
-            attempt['criterion'] = artifact_criterion(details)
+            attempt['criterion'], attempt['report'] = artifact_checks(details)
             attempt['input'] = proof['input_hash']
             attempt['verified'] = True
             attempt['checked_defect'] = row['kind'] in ('failure', 'correction')

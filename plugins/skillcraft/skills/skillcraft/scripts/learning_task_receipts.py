@@ -218,8 +218,9 @@ def report_evidence(db, key, receipt, *, counts=None):
     from scripts.learning_task_files import reported_count
 
     stored = receipt.get('report')
-    if not counts and (not isinstance(stored, dict) or not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_turns'").fetchone()):
+    if not counts and not isinstance(stored, dict):
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_turns'").fetchone():
         return None
     turn = db.execute("""SELECT t.prompt,t.answer FROM observed_turns t
         JOIN messages u USING(harness,session,turn) JOIN messages m USING(harness,session,turn)

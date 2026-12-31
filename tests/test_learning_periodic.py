@@ -866,6 +866,7 @@ class PeriodicReviewTest(unittest.TestCase):
             with learning.connection(config) as db:
                 proof = {'provenance': 'native', 'case_id': case, 'skill': 'fixture-skill',
                          'version': version, 'input_hash': value, 'artifacts': {'result': 'a' * 64},
+                         'dataset_sha256': sha256((self.project / 'train.json').read_bytes()).hexdigest(),
                          'tool_event_hashes': ['1' * 64]}
                 write_observation(db, *pair, 'example', kind, 'invoice', session, case_id=case,
                                   bindings={'fixture-skill': version}, excerpt='Checked output.',
@@ -948,6 +949,37 @@ class PeriodicReviewTest(unittest.TestCase):
         with learning.connection(config) as db:
             db.execute("UPDATE observations SET details=json_set(details,'$.case.checks',json(?)) "
                        "WHERE session='exercise' AND kind='success'", (json.dumps([{'type': 'exists'}]),))
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+
+    def test_missing_result_does_not_change_the_approved_artifact_check(self):
+        from scripts import learning_problems
+
+        _, _, _, checked = self.strict_periodic_repair('train')
+        checked('exercise', 'success', 'b' * 64)
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            db.execute("UPDATE observations SET details=json_set(details,'$.proof.artifacts.second',?) "
+                       "WHERE session='exercise' AND kind='success'", ('b' * 64,))
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'observed')
+            db.execute("UPDATE observations SET details=json_remove(details,'$.proof.dataset_sha256')")
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+
+    def test_an_artifact_failure_cannot_answer_a_separate_user_correction(self):
+        from scripts import learning_problems
+
+        _, _, _, checked = self.strict_periodic_repair('train')
+        checked('exercise', 'success', 'b' * 64)
+        key = ('codex', 'broken', 'later')
+        learning.observe(self.project, *key, 'user', 'Fix the missing explanation in your answer.', [],
+                         target_turn='first', defer_feedback=True)
+        learning.observe(self.project, *key, 'assistant', 'I received the correction.', [],
+                         capture_facts={'journal': {'client': 'codex_cli', 'reads': {}}})
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
             row, = learning_problems.status(db, config)['problems']
             self.assertEqual(row['repair']['status'], 'awaiting_use')
 

@@ -333,7 +333,7 @@ def capture(config, prompt):
 
 
 def report_requirement(instruction):
-    """Match one complete count requirement, never a keyword in a longer rule."""
+    """Match a complete verifiable requirement, never a keyword in a longer rule."""
     from scripts.learning_journal import _digest
 
     match = re.fullmatch(
@@ -343,6 +343,12 @@ def report_requirement(instruction):
         r'([\w -]+?)(?: в (?:отч[её]т|ответ|сводку))?)\.?', instruction.casefold())
     if match:
         return _digest('count', match[1] or match[2])
+    if re.fullmatch(
+            r'(?:(?:always )?(?:also )?(?:preserve|keep|retain) (?:all )?(?:duplicate|repeated) rows'
+            r'(?: in (?:the )?(?:json )?(?:report|output))?|'
+            r'(?:всегда )?(?:также )?сохраняй (?:все )?(?:повторяющиеся строки|дубликаты строк)'
+            r'(?: в (?:json-)?(?:отч[её]те|результате))?)\.?', instruction.casefold()):
+        return _digest('preserve', 'repeated_rows')
 
 
 def reported_count(prompt, answer, counts, output):

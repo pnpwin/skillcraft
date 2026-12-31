@@ -79,6 +79,21 @@ class FileTaskTests(unittest.TestCase):
         self.assertEqual(files.reported_count(DISTINCT, f'Входных строк: {len(FILTER_ROWS)}', counts, proof['output']),
                          files.report_requirement(rule))
 
+    def test_preservation_requires_a_check_with_repeated_inputs_and_no_separate_obligation(self):
+        from scripts.learning_outcomes import artifact_checks
+
+        check = {'type': 'json_multiset_matches_input', 'file': 'out.json', 'input': {'file': 'in.json'}}
+        details = dict(proof={'artifacts': {'out.json': 'a' * 64}}, case={'checks': [check]})
+        rule = 'Always also preserve duplicate rows in the JSON report.'
+        self.assertIsNone(artifact_checks(details)[1])
+        target = files.report_requirement(rule)
+        self.assertIsNotNone(target)
+        self.assertEqual(artifact_checks(dict(details, repeated_rows=True))[1], target)
+        self.assertIsNone(files.report_requirement(rule + ' Explain each omission.'))
+        self.assertIsNone(files.report_requirement('Also explain each output file in the answer.'))
+        check['row_fields'] = ['name']
+        self.assertIsNone(artifact_checks(dict(details, repeated_rows=True))[1])
+
     def test_old_request_forms_with_new_topics_and_data(self):
         labels = ('ember', 'forage', 'lily', 'olive', 'birch', 'aspen')
         for index, label in enumerate(labels):
