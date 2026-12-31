@@ -109,7 +109,7 @@ def observe(repair, active, baseline):
         originals = [a for original, a in item['receipts'] if a is original]
         # The aggregate verdict includes all receipts for the input. It cannot
         # borrow a timestamp from a different delivery of the same example.
-        if not originals or any(not original['verified'] or original['ordinal'] != 1
+        if not originals or any(not original['verified'] or original['ordinal'] != 1 or original.get('earlier_copy')
                                 or original['started_at_ms'] is None or original['finished_at_ms'] is None
                                 or not repair['confirmed_at_ms'] < original['started_at_ms'] <= original['finished_at_ms']
                                 or excluded.intersection(aliases(original))

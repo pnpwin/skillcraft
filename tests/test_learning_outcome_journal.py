@@ -1059,6 +1059,64 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(matched['matched_measured_tasks'], {'active': 1, 'previous': 1})
         self.assertEqual(matched['observed_trend'], 'lower_observed_first_pass')
 
+    def test_first_publication_filters_both_hermes_records_by_the_linked_profile(self):
+        self.check_first_publication_profiles()
+
+    def test_exact_hermes_copy_has_one_witness_and_either_valid_period(self):
+        self.check_first_publication_profiles(same=True)
+
+    def test_withholding_a_second_hermes_copy_excludes_both_forms_without_changing_owner(self):
+        from scripts import learning_outcomes, learning_periodic, learning_repairs
+
+        self.check_first_publication_profiles(same=True)
+        version = self.loaded[0]['snapshot_hash']
+        with learning.connection(self.config) as db:
+            later, = [r for r in learning_outcomes._journal_reads(db, mirrors=True)
+                      if r['skill'] == 'one' and r['started_at_ms'] == 21]
+            facts = [dict(observation_ids=[], client='hermes', profile_id=later['profile_id'],
+                          attempt_id=later['id'], verdicts=['correction'])]
+            self.assertFalse(learning_repairs.observation_ids(db, 'one', version, facts))
+            blocked = learning_repairs.repair_exclusions(db, 'one', version, dict(withheld=facts), recurring=False)
+            self.assertEqual(len(blocked), 1)
+            facts[0].update(role='current', basis='repeated_problem')
+            confirmed = dict(evidence=facts, risk=True)
+            self.assertEqual(learning_repairs.repair_exclusions(db, 'one', version, confirmed, recurring=True), blocked)
+            self.assertFalse(learning_repairs.repair_exclusions(db, 'one', version, confirmed, recurring=False))
+            facts[0]['basis'] = 'linked_signal'
+            self.assertFalse(learning_repairs.repair_exclusions(db, 'one', version, confirmed, recurring=True))
+            self.assertFalse(learning_repairs.observation_ids(db, 'one', version, facts))
+            reserved = learning_repairs.periodic_withheld(db, [dict(withheld_observation_ids=blocked)])
+            self.assertFalse(learning_periodic._evidence(db, self.config, 'one', version, reserved=reserved))
+
+    def check_first_publication_profiles(self, *, same=False):
+        from scripts import learning_outcomes, learning_periodic
+        from scripts.learning_journal import _digest
+
+        version = self.loaded[0]['snapshot_hash']
+        revision = dict(kind='revision', name='one', source_id=_digest(str(Path(self.loaded[0]['path']).parent)),
+                        source_hash='a' * 64, candidate_hash=version, status='applied_manual', publication_ms=(10, 20))
+        with learning.connection(self.config) as db:
+            learning.record(db, 'prior', 'one', version, 'ab', 'codex', 's', 'task', 'family', 'status',
+                            'failure', 'Wrong case.', True)
+            db.execute("UPDATE evidence SET consumed=1")
+        for label, stamp in [('earlier', 20), ('later', 21)]:
+            column = 'same' if same else label
+            note = f'Correction: Always include the {column} columns. [skillcraft-case:status]'
+            profile = self.feedback_profile(label, note)
+            with learning.connection(learning.config_for(self.project, hermes_home=profile)) as source:
+                source.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq IN
+                               (SELECT seq FROM messages WHERE turn='task')""", (stamp, stamp))
+            for _ in range(2):
+                learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+            with learning.connection(self.config) as db:
+                turns = learning_outcomes.publication_turns(db, self.config, candidates=[revision])
+                rows = learning_periodic._evidence(db, self.config, 'one', version, turns=turns.get(('one', version)))
+            if label == 'earlier':
+                self.assertEqual(rows, [])
+        self.assertEqual([r['id'].split(':')[0] for r in rows], ['observation', 'evidence'])
+        self.assertEqual([r['note'] for r in rows], [note, note])
+        self.assertEqual([len(group) for group in self.imported_corrections()], [1, 1] if same else [2, 2])
+
     def test_auto_priority_separates_mirrors_from_project_training_and_earlier_publications(self):
         from scripts.learning_journal import _digest
         from scripts.learning_outcomes import period_rows, publication_turns

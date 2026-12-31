@@ -76,11 +76,12 @@ class OutcomesTests(JournalFixture):
                                 facts={'journal': {'client': client, 'task_id': task}})
         return pair
 
-    def revisited(self):
+    def revisited(self, *, first_only=False):
         state = self.source.parent / 'state'
         self.config['state'] = state
         target = str(self.source)
-        for key, before, after, stamp in [('one', OLD, NEW, 10), ('two', NEW, OLD, 20), ('three', OLD, NEW, 30)]:
+        revisions = [('one', OLD, NEW, 10), ('two', NEW, OLD, 20), ('three', OLD, NEW, 30)]
+        for key, before, after, stamp in (revisions[:1] if first_only else revisions):
             write_json(state / 'candidates' / key / 'candidate.json', {
                 'id': key, 'name': 'fixture', 'kind': 'revision', 'status': 'applied_manual',
                 'candidate_hash': after, 'source_hash': before, 'source_path': target, 'target_path': target,
@@ -97,6 +98,55 @@ class OutcomesTests(JournalFixture):
             SELECT seq FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant')""",
                         (start, start if end is None else end, *pair))
         return pair
+
+    def test_first_publication_excludes_exchange_but_keeps_adjacent_tasks(self):
+        self.revisited(first_only=True)
+        self.feedback(self.dated('earlier', OLD, 9000, 10000), OLD, 'success')
+        self.feedback(self.dated('prior', OLD, 9000, 9999), OLD, 'success')
+        self.feedback(self.dated('at-confirmation', NEW, 11000, 11500), NEW, 'failure')
+        self.feedback(self.dated('across', NEW, 9999, 11001), NEW, 'correction')
+        self.feedback(self.dated('after', NEW, 11001), NEW, 'failure')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 1})
+        self.assertEqual(result['active']['failures'], 1)
+        self.assertFalse(result['risk'])
+        self.assertEqual(sum(v['loaded_turns'] for v in status(self.db, self.config)['versions']), 5)
+        self.feedback(self.dated('another', NEW, 12000), NEW, 'failure')
+        self.assertTrue(publication_outcomes(self.db, self.config)('fixture', NEW, OLD)['risk'])
+
+    def test_first_publication_keeps_unknown_times_and_checks_available_ones(self):
+        self.revisited(first_only=True)
+        self.feedback(self.dated('prior', OLD, None), OLD, 'success')
+        self.feedback(self.dated('inside', NEW, None, 11000), NEW, 'failure')
+        self.feedback(self.dated('later', NEW, None, 11001), NEW, 'failure')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 1})
+        self.assertFalse(result['risk'])
+
+    def test_first_publication_without_confirmation_keeps_legacy_evidence(self):
+        self.revisited(first_only=True)
+        path = self.config['state'] / 'candidates' / 'one' / 'candidate.json'
+        record = json.loads(path.read_text())
+        del record['publication']['confirmed_at']
+        write_json(path, record)
+        self.feedback(self.dated('prior', OLD, 9000), OLD, 'success')
+        self.feedback(self.dated('later', NEW, 12000), NEW, 'failure')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 1})
+
+    def test_first_publication_keeps_standalone_evidence_but_not_overlapping_sessions(self):
+        from scripts.learning_outcomes import publication_turns
+
+        self.revisited(first_only=True)
+        crossed = self.dated('cross', NEW, 9900, 11500)
+        for origin, pair in [('ab', ('codex', 'independent', 'case')),
+                             ('session', ('codex', 'legacy', 'example')), ('session', crossed)]:
+            learning.record(self.db, pair[1], 'fixture', NEW, origin, *pair, pair[1], pair[1],
+                            'failure', 'Comparison found a missing row.', True)
+        turns = publication_turns(self.db, self.config)
+        evidence = learning_periodic._evidence(self.db, self.config, 'fixture', NEW,
+                                               active_review=True, turns=turns.get(('fixture', NEW)))
+        self.assertCountEqual([row['case_id'] for row in evidence], ['independent', 'legacy'])
 
     def test_returning_version_separates_both_periods_before_counting(self):
         self.revisited()

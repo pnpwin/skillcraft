@@ -128,10 +128,10 @@ def _current(db, config, scope, known, *, pending=None):
         else:
             result = compare(name, version, before)
         if repair:
-            from scripts.learning_repairs import observation_ids
+            from scripts.learning_repairs import repair_exclusions
 
-            withheld = result.get('withheld', [])
-            repair['withheld_observation_ids'] = sorted(observation_ids(db, name, version, withheld))
+            repair['withheld_observation_ids'] = repair_exclusions(
+                db, name, version, result, recurring=repair['status'] == 'recurring')
             problems[old['problem_id']] = learning_repair_history.retired(old, repair)
         facts = result.get('evidence')
         if not facts:

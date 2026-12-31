@@ -743,7 +743,7 @@ flowchart TD
     CHECK -->|Yes| INPUTS{"New selection or matching approval digest?"}
     INPUTS -->|Changed or missing digest| RECOVER["Record completed rollback or restore an unconfirmed swap if still authorized and unchanged"]
     RECOVER --> STALE["Keep finished work, flag conflicts for review, close as stale_inputs and select again next review"]
-    INPUTS -->|Yes| P["Select targets or resume unfinished items"]
+    INPUTS -->|Yes| P["Check publication periods from the first revision when selecting or resuming targets"]
     INPUTS -->|Eligible selection signal| INSTALLED{"Same review already exchanged the description?"}
     INSTALLED -->|No| VISIBLE{"Codex descriptions visible if required?"}
     INSTALLED -->|Yes| MATCH{"Current approval, recorded evidence and installed tree still match?"}

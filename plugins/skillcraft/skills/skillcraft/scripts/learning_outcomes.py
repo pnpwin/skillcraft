@@ -150,6 +150,7 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
     retried = set()
     checked = _mirror_facts(db) if mirrors else {}
     automatic = set()
+    earlier = defaultdict(set)
     for row in _journal_reads(db, mirrors=mirrors):
         task, key = row['task'], _publication_key(row)
         if row['ordinal'] > 1:
@@ -159,12 +160,21 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
         if row['source_id']:
             versions[task].add((row['skill'], row['source_id'], row['version']))
         if sources is not None and row['source_id']:
-            eligible = turns.get((row['skill'], row['version'])) if turns else None
-            if eligible is not None and not eligible.get(key):
-                ambiguous.add(task)
-                if key not in eligible:
-                    continue
             owner = row['scope_id'], row['profile_id'], row['source_id'], row['client']
+            window = turns.get((row['skill'], row['version'])) if turns else None
+            eligible = window.reads.get(key) if window is not None else True
+            if not eligible:
+                ambiguous.add(task)
+                if eligible is None:
+                    # A copy from either side of the first exchange cannot
+                    # certify a new use of the repair. Keep only its identity.
+                    if (window.single and key in window.reads and _bound(row)
+                            and (row['started_at_ms'] is None or row['started_at_ms'] <= window.confirmed_at)):
+                        fact = attempts.get(key) or checked.get((row['id'], row['source_id'], row['version']))
+                        if fact and fact['verified'] and fact['family']:
+                            earlier[owner, row['skill'], fact['family']].update(
+                                (fact['input'], fact.get('literal', fact['input'])))
+                    continue
             clients[task].add(row['client'])
             if _bound(row) and (row['scope_id'], row['skill'], row['source_id']) in sources:
                 loads.add((key, row['skill'], row['version']))
@@ -206,6 +216,8 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 client = owner[-1] if owner else None
                 known = client in CLIENTS.get(key[0], ()) and client != 'codex'
                 family = current['family']
+                if prior := earlier.get((owner, current['name'], family)):
+                    current['earlier_copy'] = current['input'] in prior or current.get('literal') in prior
                 current['matchable'] = known and not mixed and len(clients[task]) == 1
                 # Keep the independent-only pool separate even when its
                 # literal input or a normalized alias also has a clean reading.
@@ -465,6 +477,28 @@ def _matched_rate(rows):
     return _ratio(fsum(passed[k] / n for k, n in counts.items()), len(counts))
 
 
+class _Period:
+    def __init__(self, confirmed_at):
+        self.confirmed_at = confirmed_at
+        self.single = confirmed_at is not None
+        # True for a whole task, False for a single valid read in a split task,
+        # None for an out-of-period read. Older evidence may have no read at all.
+        self.reads = {}
+        self.mirrors = {}
+
+    def allows(self, row):
+        if self.single and row['harness'] == 'hermes' and 'details' in row.keys():
+            # The automatic import binds this ID to the profile. Two profiles
+            # can use identical session and turn names for different evidence.
+            from scripts.learning_observations import hermes_attempts
+
+            links = hermes_attempts(_mapping(row['details']))
+            known = [self.mirrors[key] for key in links if key in self.mirrors]
+            if known:
+                return any(known)
+        return self.reads.get(_key(row), self.single)
+
+
 def publication_turns(db, config, *, recheck=None, candidates=None):
     """Map dated reads to whether their entire task belongs to the same period."""
     from itertools import groupby
@@ -488,11 +522,12 @@ def publication_turns(db, config, *, recheck=None, candidates=None):
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             continue
         path = _periods(rows)
-        if len(rows) == 1 and path:
-            continue  # A single publication has no competing occurrence.
+        if any(after is None for _, _, after in path.values()):
+            continue  # Only a single legacy revision has no dated period.
+        confirmed_at = rows[0]['publication_ms'][1] if len(rows) == 1 and path else None
         for row in rows:
             for field in ('source_hash', 'candidate_hash'):
-                allowed[name, row.get(field)] = {}
+                allowed[name, row.get(field)] = _Period(confirmed_at)
         # A broken chain must not fall back to the full snapshot history.
         for row, before, after in path.values():
             if after and after[1] == float('inf'):
@@ -513,17 +548,24 @@ def publication_turns(db, config, *, recheck=None, candidates=None):
         for row in rows:
             name, version = row['skill'], row['version']
             period = windows.get((row['source_id'], name, version))
-            if period and _bound(row) and in_period((row,), period):
+            if not period:
+                continue
+            window = allowed[name, version]
+            eligible = None
+            if _bound(row) and in_period((row,), period):
                 # Across an exchange only an independent failure on this read
                 # can stand alone. Never borrow the verdict of another attempt.
                 if period not in complete:
                     complete[period] = in_period(rows, period)
-                allowed[name, version][_publication_key(row)] = complete[period]
+                eligible = complete[period]
+            window.reads[_publication_key(row)] = eligible
+            if window.single and row['origin'] == 'hermes_mirror':
+                window.mirrors[row['id']] = eligible
     return allowed
 
 
 def period_rows(rows, turns):
-    return rows if turns is None else [row for row in rows if turns.get(_key(row))]
+    return rows if turns is None else [row for row in rows if turns.allows(row)]
 
 
 def _publication_summary(db, config, *, turns=None, include_evidence=False):

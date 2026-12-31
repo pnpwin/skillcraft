@@ -510,6 +510,36 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         sample, = self.repair('observed')['evidence']
         self.assertEqual(sample['outcome'], 'success')
 
+    def test_first_repair_does_not_count_a_control_that_ended_during_the_exchange(self):
+        self.only_one_publication()
+        intent, _ = self.published['publication_ms']
+        self.db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq=(
+            SELECT seq FROM messages WHERE session='control-before' AND role='assistant')""", (intent - 5, intent))
+        self.db.commit()
+        self.checked('replayed', value='control-before')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+        self.checked('genuinely-fresh')
+        self.assertEqual(len(self.repair('observed')['evidence']), 1)
+
+    def test_stale_read_after_confirmation_cannot_retract_a_fresh_repair_result(self):
+        self.only_one_publication()
+        _, end = self.published['publication_ms']
+        self.db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq=(
+            SELECT seq FROM messages WHERE session='control-before' AND role='assistant')""", (end + 40, end + 50))
+        self.db.commit()
+        self.checked('fresh', value='control-before', offset=30)
+        self.assertEqual(len(self.repair('observed')['evidence']), 1)
+
+    def test_first_publication_checks_earlier_aliases_only_within_the_same_client(self):
+        self.only_one_publication()
+        self.checked('before', 'correction', alias='copy', offset=-30)
+        self.checked('renamed', alias='copy')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+        self.checked('other', 'correction', client='codex_desktop', alias='different', offset=-30)
+        self.checked('fresh', alias='different')
+        sample, = self.repair('observed')['evidence']
+        self.assertEqual((sample['outcome'], sample['client']), ('success', 'codex_cli'))
+
     def test_undated_copy_cannot_be_used_to_confirm_a_follow_up(self):
         self.only_one_publication()
         self.checked('undated', 'correction', value='same', offset=None)

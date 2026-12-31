@@ -1215,6 +1215,45 @@ def with_hermes_note(db, row):
     return row
 
 
+def hermes_attempts(details):
+    """Only the primary attempt owns a correction. All exact copies can exclude it."""
+    if not isinstance(details, dict) or not isinstance(details.get('hermes_attempt'), str):
+        return
+    yield details['hermes_attempt']
+    copies = details.get('hermes_period_copies')
+    if isinstance(copies, list):
+        yield from (key for key in copies if isinstance(key, str))
+
+
+def _link_imported_attempt(db, values, detail, columns):
+    """Keep one exact correction and its automatic period links across profile moves."""
+    prior = db.execute("SELECT * FROM observations WHERE witness=? AND json_valid(details)",
+                       (values['witness'],)).fetchone()
+    if not prior or any(prior[k] != values[k] for k in columns if k != 'details'):
+        return
+    old = json.loads(prior['details'])
+    if not isinstance(old, dict):
+        return
+    primary = old.pop('hermes_attempt', None)
+    copies = old.pop('hermes_period_copies', [])
+    if old != {k: v for k, v in detail.items() if k != 'hermes_attempt'}:
+        return
+    attempt = detail['hermes_attempt']
+    if primary is None:
+        # A manual import may predate automatic consent.
+        updated = values['details']
+    elif (values['kind'] == 'correction' and primary != attempt
+          and isinstance(copies, list) and attempt not in copies):
+        # Keep the original owner for repair attribution. Extra links only
+        # establish when this same retained feedback was also observed.
+        old.update(hermes_attempt=primary, hermes_period_copies=[*copies, attempt])
+        updated = json.dumps(old, sort_keys=True)
+    else:
+        return
+    db.execute("UPDATE observations SET details=? WHERE id=? AND details=?",
+               (updated, prior['id'], prior['details']))
+
+
 def import_observations(db, source, session, config=None, *, source_profile=None, imported_sessions=None,
                         corrections=None, automatic=False):
     """Copy completed observations from an enrolled Hermes profile to its shared scope."""
@@ -1272,8 +1311,9 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             elif 'skill' in proof or 'version' in proof:
                 continue
         values = dict(row)
-        if isinstance(detail, dict) and 'hermes_attempt' in detail:
-            detail.pop('hermes_attempt')
+        if isinstance(detail, dict) and ('hermes_attempt' in detail or 'hermes_period_copies' in detail):
+            detail.pop('hermes_attempt', None)
+            detail.pop('hermes_period_copies', None)
             values['details'] = json.dumps(detail, sort_keys=True)
         if (row['kind'] == 'correction' and isinstance(detail, dict) and detail.get('review_turn')
                 and not proof and not detail.get('history_import') and not detail.get('historical_context')):
@@ -1305,14 +1345,7 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             tuple(values[key] for key in columns),
         ).rowcount
         if not inserted and isinstance(detail, dict) and 'hermes_attempt' in detail:
-            # A manual import may predate automatic consent. Add only the
-            # link, and only on an exact replay of the retained observation.
-            prior = db.execute("""SELECT * FROM observations WHERE witness=? AND json_valid(details)
-                                AND json_type(details,'$.hermes_attempt') IS NULL""", (values['witness'],)).fetchone()
-            if (prior and all(prior[k] == values[k] for k in columns if k != 'details')
-                    and json.loads(prior['details']) == {k: v for k, v in detail.items() if k != 'hermes_attempt'}):
-                db.execute("UPDATE observations SET details=? WHERE id=? AND details=?",
-                           (values['details'], prior['id'], prior['details']))
+            _link_imported_attempt(db, values, detail, columns)
         imported += inserted
         if imported_sessions is not None:
             # A replay can restore a missing exclusion without adding a second observation.
