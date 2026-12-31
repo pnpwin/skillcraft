@@ -673,6 +673,11 @@ profile, task family, counted unit and references to original checks or
 observations. The rows contain no request or reply text. Count distinct
 `unit_id` values for each role, since repeated deliveries may add references.
 The journal keeps state changes and evidence hashes separately.
+When a checked copy is renamed, the journal retains the existing unit if
+the current checks still link it to the same input. A repeat with the same
+verdict keeps the pending job or completed attempt. A later check that joins
+two previously independent inputs can remove the basis for a repair.
+New independent inputs and changed verdicts still trigger reassessment.
 
 - `monitoring` records a signal without enough independent support.
   An unpaired correction cannot establish a regression.

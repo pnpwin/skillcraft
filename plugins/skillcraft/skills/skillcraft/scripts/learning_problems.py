@@ -103,6 +103,21 @@ def _snapshot(config, recheck, pending=None):
     return live, candidates
 
 
+def _saved_input(known):
+    """Keep an existing label only among aliases verified in the current journal view."""
+    units = {(p['version'] if f['role'] == 'current' else p['previous_version'], f['unit_id'])
+             for p in known.values() for f in p['evidence']}
+    # A successful follow-up has no negative evidence unit of its own.
+    witnesses = {(f['attempt_id'], f['input_id']) for p in known.values()
+                 for f in p.get('repair', {}).get('evidence', ())}
+
+    def saved(attempt, value):
+        return ((attempt['version'], _digest((attempt['family'], value))) in units
+                or (attempt['attempt_id'], _digest(value)) in witnesses)
+
+    return saved if units or witnesses else None
+
+
 def _current(db, config, scope, known, *, pending=None):
     """Only an enrolled current tree can support a new or changed problem."""
     from scripts.learning_scheduler_registry import Inspection
@@ -115,7 +130,8 @@ def _current(db, config, scope, known, *, pending=None):
     if not live:
         return {}, {}
     turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
-    compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True)
+    compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True,
+                                                     saved_input=_saved_input(known))
     problems = {}
     for source, (name, version, before, (_, event)) in live.items():
         old = known.get(event['binding']['problem_id']) if event else None
