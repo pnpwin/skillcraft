@@ -741,7 +741,7 @@ def _plans(config, db, policy):
         resume = problem and problem.get('improve', {}).get('reason') == 'problem_changed'
         if seen.get(target) == evidence_hash and not resume:
             continue
-        ranked.append(((False, True, True, not outcomes.get('risk'), not (evidence or experience), '', target),
+        ranked.append(((False, True, True, not outcomes.get('risk'), not (evidence or experience)),
                        {'name': name, 'target': target, 'active_hash': version, 'latest': latest,
                         'events': [latest['event_id']] if latest else [], 'evidence': evidence,
                         'outcomes': outcomes, 'experience_sources': experience,
@@ -753,14 +753,22 @@ def _plans(config, db, policy):
         # Selection evidence has its own lifecycle and is not a publication.
         target = signal['target']
         event = {**signal, 'before_hash': None, 'origin': 'description'}
-        ranked.append(((False, not signal['approved_cases'], True, True, True, '', target),
+        ranked.append(((False, not signal['approved_cases'], True, True, True),
                        {'name': name, 'target': target, 'description': signal,
                         'events': [signal['event_id']], 'evidence_hash': signal['event_id'],
                         'latest': event, 'start': event, 'evidence': []}))
 
+    def order(row):
+        priority, plan = row
+        target = plan['target']
+        # Only publication audits have a start date. Age breaks ties after rotation and risk.
+        created = (plan.get('start') or {}).get('created_at')
+        if type(created) not in (int, float):
+            created = None
+        return rank.get(target, -1), priority, created is None, created, target
+
     selected = {}
-    candidates = sorted(ranked, key=lambda row: (rank.get(row[1]['target'], -1), row[0]))
-    for _, plan in candidates:
+    for _, plan in sorted(ranked, key=order):
         version = plan.get('active_hash') or plan['latest']['after_hash']
         if not plan.get('description') and (problem := problems.get((plan['name'], version))):
             plan['problem'] = learning_repairs.reference(problem)
@@ -839,7 +847,7 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
                 and latest['after_hash'] == descriptions[name]['after_hash'] and not evidence):
             continue
         priority = (blocked_reason is not None, not selectable, not bool(unaddressed_regression),
-                    not outcomes.get('risk'), not evidence, start['created_at'], group['target'])
+                    not outcomes.get('risk'), not evidence)
         ranked.append((priority, {'target': group['target'], 'name': name, 'latest': latest, 'start': start,
                                   'events': [event['event_id'] for event in pending] or [latest['event_id']],
                                   'blocked_reason': blocked_reason,
