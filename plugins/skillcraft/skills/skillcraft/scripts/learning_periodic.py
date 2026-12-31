@@ -1351,6 +1351,11 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     # cohorts cannot prove the original inputs. Preserve completed items and
     # let the next review select pending work under its own ID.
     stale_inputs = frozen.get('approval_hash') != approval_hash(config)
+    if not stale_inputs:
+        from scripts import learning_problems
+
+        with input_reader(config, db) as inputs:
+            learning_problems.reconcile(db, config, reader=inputs)
     waiting_for_node = False
     resumed_publications = None
     for index, plan in enumerate(plans):

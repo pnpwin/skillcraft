@@ -507,6 +507,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   in the owner preferences pauses new outcome records. Turning off background
   work leaves permitted local capture active. No comparison permission is
   implied by a recorded result.
+  With `detect_regressions` enabled, [problem history](continuous-outcomes.md#problem-history)
+  uses the same local evidence. Approved workers record changes in the Learning
+  journal. Reading status only projects the current evidence.
   The same controls govern [selection diagnostics](continuous-outcomes.md#selection-diagnostics).
   They run locally when you request status, even with A/B disabled. No model or
   additional configuration is needed.
