@@ -70,7 +70,8 @@ class DescriptionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.exchange.call_count, 1)
         self.assertEqual(tree_hash(self.live), record['candidate_hash'])
         self.assertNotEqual(tree_hash(self.live), self.selection.before)
-        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        clients = len(self.selection.auto['harnesses'])
+        self.assertEqual(self.calls(), (1, 4 * clients, 18 * clients, 1))
         self.protected = self.holdout()
         self.assertEqual(len(self.protected), 1)
         return record
@@ -113,6 +114,80 @@ class DescriptionRecoveryTests(unittest.TestCase):
 
     def test_completed_publication_only_needs_bookkeeping(self):
         self.finish('published')
+
+    def enable_opencode(self):
+        self.selection.auto['harnesses']['opencode'] = {'model': 'fixture/executor'}
+        self.fx.enroll()
+        self.config = learning.config_for(self.fx.project)
+
+    def without_opencode(self, *, first_available=False):
+        from scripts import learning_dispatch
+
+        unavailable = [None, RuntimeError] if first_available else RuntimeError
+        with (learning.connection(self.config) as db, learning_dispatch.automatic(self.config, db, background=True),
+              patch('scripts.scheduler_opencode.snapshot_command', side_effect=unavailable) as runner):
+            report = self.fx.review(1)
+            return report['items'][0], runner.call_count
+
+    def test_missing_opencode_still_defers_a_new_selection(self):
+        self.enable_opencode()
+        item, checks = self.without_opencode()
+        self.assertEqual(item['status'], 'opencode_unavailable')
+        self.assertFalse(item.get('finished'))
+        self.assertGreater(checks, 0)
+        self.assertEqual(self.calls(), (0, 0, 0, 0))
+        self.assertEqual(self.exchange.call_count, 0)
+
+    def test_confirm_both_saved_catalog_results_without_opencode(self):
+        self.enable_opencode()
+        record = self.interrupt('receipt')
+        self.assertEqual(len(record['catalog']['native_probes']), 2)
+        for _ in range(2):
+            item, checks = self.without_opencode()
+            self.assertEqual(item['status'], 'description_applied', item.get('reason'))
+            self.assertEqual(checks, 0)
+            self.assertTrue(item['finished'])
+        final = read_json(self.path)
+        self.assertEqual(final['status'], 'applied_verified')
+        self.assertEqual(final['catalog'], record['catalog'])
+        self.assertEqual((self.probe.call_count, self.exchange.call_count), (1, 1))
+        self.assertEqual(self.calls(), (1, 8, 36, 1))
+
+    def test_saved_confirmation_is_not_partial_ab_when_opencode_disappears(self):
+        self.enable_opencode()
+        self.interrupt('receipt')
+        item, checks = self.without_opencode(first_available=True)
+        self.assertEqual(item['status'], 'description_applied', item.get('reason'))
+        self.assertEqual(checks, 0)
+        self.assertEqual(read_json(self.path)['status'], 'applied_verified')
+        self.assertEqual((self.probe.call_count, self.exchange.call_count), (1, 1))
+        self.assertEqual(self.calls(), (1, 8, 36, 1))
+
+    def test_missing_opencode_still_defers_an_unfinished_catalog_check(self):
+        self.enable_opencode()
+        record = self.interrupt('before_probe')
+        for _ in range(2):
+            item, checks = self.without_opencode()
+            self.assertEqual(item['status'], 'opencode_unavailable', item.get('reason'))
+            self.assertFalse(item.get('finished'))
+            self.assertGreater(checks, 0)
+            self.assertEqual(read_json(self.path), record)
+            self.assertEqual(self.probe.call_count, 0)
+        self.assertEqual(self.fx.review(1)['items'][0]['status'], 'description_applied')
+        self.assertEqual((self.probe.call_count, self.exchange.call_count), (1, 1))
+        self.assertEqual(self.calls(), (1, 8, 36, 1))
+
+    def test_restore_rejected_description_without_opencode(self):
+        self.enable_opencode()
+        self.interrupt('rejected')
+        for _ in range(2):
+            item, checks = self.without_opencode()
+            self.assertEqual(item['status'], 'blocked')
+            self.assertEqual(checks, 0)
+            self.assertEqual(tree_hash(self.live), self.selection.before)
+            self.assertEqual(read_json(self.path)['status'], 'rolled_back')
+        self.assertEqual((self.probe.call_count, self.exchange.call_count), (0, 2))
+        self.assertEqual(self.calls(), (1, 8, 36, 1))
 
     def test_check_failure_restores_original_once(self):
         self.interrupt()

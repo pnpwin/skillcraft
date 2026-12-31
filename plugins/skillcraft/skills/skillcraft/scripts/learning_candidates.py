@@ -1164,7 +1164,12 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         raise ValueError("review_required: inferred repair needs a verified behavior result")
     if not (verified or manual or static_script_review) and basic_review is None:
         raise ValueError("candidate_verification_required: use verify-now or explicit manual apply")
-    if not manual and (catalog_probe is None or not harness):
+    # A description may have its exact catalog receipt but no final
+    # publication yet. Never overwrite that proof with a pending probe.
+    saved_catalog = record.get("catalog") if confirm_revision is not None else None
+    if not (saved_catalog and saved_catalog.get("verified") is True):
+        saved_catalog = None
+    if not manual and (not harness or (catalog_probe is None and not saved_catalog)):
         raise ValueError("catalog_verification_required: automatic apply needs a native catalog probe")
     target = Path(record["target_path"])
     if target.name != record["name"] or target.parent.resolve() != Path(record["target_root"]).resolve():
@@ -1179,6 +1184,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         current = _read_json(candidate_file)
         if current.get("record_revision", 0) != record_revision:
             raise ValueError("candidate_state_conflict: state changed before apply")
+        if saved_catalog and current.get("catalog") != saved_catalog:
+            raise ValueError("candidate_state_conflict: catalog confirmation changed")
         record = current
         pending = record.get("promotion") if record.get("status") == "applying" else None
         if manual and isinstance(pending, dict) and not pending.get("manual_adoption"):
@@ -1451,11 +1458,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             promotion.pop("directory_identity", None)
             if pending:
                 promotion["manual_adoption"] = True
-        # A description may have its exact catalog receipt but no final
-        # publication yet. Never overwrite that proof with a pending probe.
-        saved_catalog = record.get("catalog") if confirm_revision is not None else None
-        if not (saved_catalog and saved_catalog.get("verified") is True):
-            saved_catalog = None
+        if not saved_catalog:
             record["promotion"] = promotion
             record["catalog"] = {"verified": False, "reason": "pending_native_probe",
                                  "harness": harness}
@@ -1468,7 +1471,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                             require_directory_identity=not manual)
 
     with ExitStack() as confirmation:
-        if catalog_probe is not None and harness:
+        if (catalog_probe is not None or saved_catalog) and harness:
             try:
                 if write_consent is not None:
                     write_consent(record)

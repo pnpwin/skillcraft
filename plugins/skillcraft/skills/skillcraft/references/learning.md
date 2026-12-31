@@ -1126,7 +1126,9 @@ checks the candidate, approved inputs, saved results and installed revision.
 It finishes the catalog check without repeating selection, optimization,
 quality evaluation or installation. A saved catalog confirmation is reused.
 If the check ended before its result was saved, the worker checks the
-catalog again. A failed check restores the original revision when the usual
+catalog again. A saved confirmation needs no OpenCode runner. If that
+runner is unavailable, an outstanding OpenCode catalog check waits.
+A failed check restores the original revision when the usual
 ownership checks allow it. Owner edits, pins and manual adoption prevent
 automatic recovery. A finished publication can still need its report entry.
 With `include_existing: false`, only a published skill can start selection.

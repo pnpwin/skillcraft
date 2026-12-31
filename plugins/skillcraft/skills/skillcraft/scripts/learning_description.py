@@ -376,13 +376,13 @@ def _check_probes(config, db, name, skill, probes, *, recheck=None):
 
 
 @model_inputs()
-def review(config, db, plan, entry, directory, policy, reload_config):
+def review(config, db, plan, entry, directory, policy, reload_config, interrupted=None):
     from scripts.improve_description import improve_description
     from scripts.learning_curator import _manifest
     from scripts.learning_merge_evaluation import guard_independent_inputs
     from scripts.learning_worker import families
     from scripts.learning_periodic import (
-        _interrupted_revision, _optimizer, _require_current, check_changed_source, input_reader,
+        _optimizer, _require_current, check_changed_source, input_reader,
     )
     from scripts.learning_periodic_evaluation import review_inputs
     from scripts.learning_profile import reload_policy
@@ -420,16 +420,12 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                 if manifest['pins'].get(name) == live.relative_to(config['root']).as_posix():
                     raise ValueError('A pinned skill cannot be optimized automatically')
 
-    # A previous wake may have exchanged the two trees before saving its
-    # report. Look for its exact receipt before requiring the old live hash.
-    if any(directory.glob('selection-*/selection.json')):
+    # Finish a recorded exchange before requiring the old live hash.
+    if interrupted:
+        record, candidate = interrupted
         with input_reader(config, db) as reader:
-            match = _interrupted_revision(config, plan, directory, reader, include_finished=True)
-            if match:
-                record, candidate = match
-                _recover_selection(config, plan, entry, directory, reader, reload_config, options, guard, record)
-        if match:
-            return _publish_selection(config, db, entry, options, guard, record, candidate)
+            _recover_selection(config, plan, entry, directory, reader, reload_config, options, guard, record)
+        return _publish_selection(config, db, entry, options, guard, record, candidate)
     # This gate admits new work. After an exchange the old version can no
     # longer be the active publication. Confirmation above cannot install it.
     if not policy.get('include_existing', True):

@@ -395,9 +395,10 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
 
                 require_before_write(experience_db, config, repair, record)
 
+    confirmed = confirm_revision is not None and (candidate.get('catalog') or {}).get('verified') is True
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
-                           catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
+                           catalog_probe=None if confirmed else approved_catalog_probe(config, harnesses, skill_name),
                            harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
                            promotion_guard=promotion_guard, revision_review=review_revision,
                            new_script_review=new_script_review,

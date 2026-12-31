@@ -1,6 +1,6 @@
 """Audit published skills and qualify a local successor when evidence warrants it."""
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from html import escape
 from pathlib import Path
@@ -1547,7 +1547,12 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
             recheck = reader.check if not static and isinstance(reader, Inspection) else None
             with periodic_plan(reader, plan), checking_inputs(recheck):
                 _check_reader(reader)
-                if not static and prior.get('status') != 'rolled_back':
+                interrupted = None
+                if frozen_exists and plan.get('description') and not static:
+                    with input_reader(config, db) as inputs:
+                        interrupted = _interrupted_revision(config, plan, item_directory, inputs,
+                                                            include_finished=True)
+                if not static and not interrupted and prior.get('status') != 'rolled_back':
                     settings = config.get('skills', {}).get(plan['name'], {})
                     require_runner(policy.get('harnesses') or settings.get('harnesses')
                                    or config['automation']['harnesses'])
@@ -1566,9 +1571,11 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                     retry = _review_evidence(config, db, plan, entry, reload_config, reader=reader)
                 elif plan.get('description'):
                     from scripts.learning_description import review as review_description
-                    # Description probes share one baseline across all arms and clients.
-                    with learning_dispatch.validation_workspace(item_directory):
-                        retry = review_description(config, db, plan, entry, item_directory, policy, reload_config)
+                    # The comparison is already complete after a swap. Waiting for
+                    # a missing catalog probe must not retire it as partial A/B.
+                    with nullcontext() if interrupted else learning_dispatch.validation_workspace(item_directory):
+                        retry = review_description(config, db, plan, entry, item_directory, policy, reload_config,
+                                                   interrupted)
                 else:
                     if frozen_exists:
                         # The same bytes can return with a different predecessor.
