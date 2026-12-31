@@ -697,11 +697,11 @@ def plan(db, config, existing, *, initialize=True):
         if key not in seen and _evidence(row) is not None:
             # One problem can span topics, and a topic can also contain
             # ordinary work. Leave unselected rows eligible for the next pass.
-            owner = repairs.get(row['id'])
+            owner = repairs.get(row['id'], {}).get('problem_id')
             if owner and repair_topics.get(owner, row['topic']) != row['topic']:
                 continue
             group = groups.setdefault(row['topic'], [])
-            if group and repairs.get(group[0]['id']) != owner:
+            if group and repairs.get(group[0]['id'], {}).get('problem_id') != owner:
                 continue
             if len(group) < MAX_TURNS:
                 if owner:
@@ -779,10 +779,12 @@ def plan(db, config, existing, *, initialize=True):
                 row_index[task['id']] = task
         planned.append({'operation': 'reflect-verify', 'name': name, 'topic': lesson['id'], 'source_table': 'observations',
                         'rows': [row_index[row_id] for row_id in ids if row_id in row_index]})
-    planned.extend({'operation': 'reflect', 'name': sha256(f'{POLICY}:{topic}'.encode()).hexdigest()[:20],
-                    'topic': topic,
-                    'source_table': 'observations', 'rows': group}
-                   for topic, group in groups.items())
+    for topic, group in groups.items():
+        item = {'operation': 'reflect', 'name': sha256(f'{POLICY}:{topic}'.encode()).hexdigest()[:20],
+                'topic': topic, 'source_table': 'observations', 'rows': group}
+        if ref := repairs.get(group[0]['id']):
+            item['repair'] = ref
+        planned.append(item)
     return planned
 
 

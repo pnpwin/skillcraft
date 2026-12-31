@@ -1642,7 +1642,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             from scripts import learning_repairs
 
             previous = learning_repairs.for_witness(reader, queued['witness']) if after_turn_id is not None else None
-            learning_repairs.pending(db, config, reader=claim_reader)
+            learning_repairs.pending(db, config, reader=claim_reader, scheduled=reflect_topic is None)
             if after_turn_id is not None:
                 status = reader.execute("SELECT status FROM after_turn_queue WHERE id=?", (after_turn_id,)).fetchone()
                 if status[0] == 'done' or previous and previous != learning_repairs.for_witness(reader, queued['witness']):
@@ -1810,9 +1810,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                      if item.get("skip_reason") else None, stamp),
                 )
                 if not item.get("skip_reason"):
+                    if (scheduled and not profile_tasks and item.get('repair')
+                            and not learning_repairs.scheduled(db, config, created.lastrowid, item['rows'],
+                                                               item['repair'], reader=claim_reader)):
+                        result = {'status': 'approval_changed', 'reason': 'Planned repair input or source changed'}
+                        db.execute("UPDATE learning_batch_items SET status='done',result=? WHERE id=?",
+                                   (_json(result), created.lastrowid))
+                        continue
                     timing.queued(db, 'item', created.lastrowid)
-                    if scheduled and not profile_tasks and item['operation'] == 'reflect':
-                        learning_repairs.scheduled(db, config, created.lastrowid, item['rows'], reader=claim_reader)
             if after_turn_id is not None:
                 db.execute("UPDATE after_turn_queue SET status='running',batch_id=?,updated_at=? WHERE id=?",
                            (batch_id, stamp, after_turn_id))

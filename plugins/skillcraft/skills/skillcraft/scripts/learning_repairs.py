@@ -120,9 +120,11 @@ def selection(db, config, rows):
     """Partition scheduled topics before unrelated feedback can occupy the same slot."""
     ids = set()
     owners = {}
+    retired = set()
     if _table(db):
-        ids = {r[0] for r in db.execute("""SELECT s.value FROM learning_repair_jobs j
-            JOIN json_each(j.owned) s WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL""")}
+        for value, bound in db.execute("""SELECT s.value, j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL
+                FROM learning_repair_jobs j JOIN json_each(j.owned) s"""):
+            (ids if bound else retired).add(value)
     sources = {}
     for row in rows:
         if row['id'] not in ids and row['kind'] == 'correction' and row['skill']:
@@ -131,9 +133,15 @@ def selection(db, config, rows):
         for key, problem in confirmed(db, config).items():
             if key in sources:
                 primary = _primary(db, problem)
-                ids.update(primary if blocked(config, problem) else primary & _handled(db, sources[key]))
-                owners.update((i, problem['problem_id']) for i in primary)
-    return ids, owners
+                if _job(db, problem) or blocked(config, problem):
+                    ids.update(primary)
+                else:
+                    ids.update(primary & _handled(db, sources[key]))
+                    ref = dict(reference(problem), selected_ids=sorted(primary))
+                    owners.update((i, ref) for i in primary)
+    # Unclaimed feedback that lost its target can be considered again
+    # only as part of a newly confirmed problem, never as an ordinary topic.
+    return ids | (retired - owners.keys()), owners
 
 
 def unreserved_evidence(db, rows):
@@ -340,18 +348,36 @@ def bind(db, config, problem):
     return {'status': 'enqueued', 'queue_id': job['id']}
 
 
-def pending(db, config, *, reader=None):
+def _reconcile(db, config, reader):
+    from scripts import learning_dispatch, learning_problems
+    from scripts.learning_profile import reload_policy
+    from scripts.learning_scheduler_registry import WorkerInspection
+
+    if reader is None and learning_dispatch.current() is None:
+        # Explicit follow-up uses the enrolled project policy, even when
+        # the automatic worker service is unavailable.
+        def approved():
+            latest = reload_policy(config)
+            return (latest and latest['fingerprint'] == config['fingerprint']
+                    and latest.get('automation_inputs') == config.get('automation_inputs')
+                    and permits(latest, 'background'))
+
+        reader = WorkerInspection(db, approved)
+    return learning_problems.reconcile(db, config, reader=reader)['problems']
+
+
+def pending(db, config, *, reader=None, scheduled=False):
     """Adopt native deliveries before either scheduler can consume the same observations."""
     journal = reader if reader is not None else db
-    if (not _table(journal, 'after_turn_queue')
-            or not journal.execute("""SELECT 1 FROM after_turn_queue WHERE status='pending'
-                               AND attempt_batch_id IS NULL AND row_ids<>'[]' LIMIT 1""").fetchone()):
+    early = (_table(journal, 'after_turn_queue') and journal.execute(
+        """SELECT 1 FROM after_turn_queue WHERE status='pending'
+           AND attempt_batch_id IS NULL AND row_ids<>'[]' LIMIT 1""").fetchone())
+    if not early and not (scheduled and _table(journal)):
         return
-    from scripts import learning_problems
-
-    problems = learning_problems.reconcile(db, config, reader=reader)['problems']
-    for problem in problems:
-        if problem['state'] == 'confirmed':
+    # A repeated input may add a new observation without a new job.
+    # Claim the additional receipt before either ordinary planner runs.
+    for problem in _reconcile(db, config, reader):
+        if problem['state'] == 'confirmed' and (early or _job(journal, problem)):
             bind(journal, config, problem)
 
 
@@ -360,26 +386,23 @@ def bound_queue(db, queue_id):
                                     (queue_id,)).fetchone()
 
 
-def scheduled(db, config, item_id, rows, *, reader=None):
+def scheduled(db, config, item_id, rows, expected, *, reader=None):
     """Bind the ordinary scheduler's own selection without enabling an early trigger."""
-    if not rows or any(r['kind'] not in ('correction', 'success') for r in rows):
-        return
-    sources = {(r['skill'], r['version']) for r in rows}
-    if len(sources) != 1 or not rows[0]['skill']:
-        return
-    from scripts import learning_problems
-
     journal = reader if reader is not None else db
-    problems = learning_problems.reconcile(db, config, reader=reader)['problems']
-    problem = next((p for p in problems if p['state'] == 'confirmed' and (p['name'], p['version']) in sources), None)
+    problems = _reconcile(db, config, reader)
+    ref = reference(expected)
+    problem = next((p for p in problems if p['state'] == 'confirmed' and reference(p) == ref), None)
     if not problem or _job(journal, problem) or blocked(config, problem):
-        return
+        if not problem:
+            _record(journal, ref, reason='problem_changed', owned=expected['selected_ids'])
+        return False
     primary = _primary(journal, problem)
     ids = {r['id'] for r in rows}
-    if not ids & primary or _handled(journal, rows):
-        return
-    binding = dict(reference(problem), batch_item_id=item_id, inputs=_receipt(journal, _observations(journal, ids)))
+    if not ids or not ids <= primary or _handled(journal, rows):
+        return False
+    binding = dict(ref, batch_item_id=item_id, inputs=_receipt(journal, rows))
     _record(journal, problem, job=binding, owned=primary | ids)
+    return True
 
 
 def for_batch(db, batch_id, slot, topic):

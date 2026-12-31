@@ -570,6 +570,54 @@ class RepairTests(FollowupFixture):
         self.assertTrue(jobs[1][0])
         self.assertTrue(set(jobs[1][1]) <= {r['id'] for r in rows})
 
+    def test_owner_edit_after_scheduled_selection_cannot_turn_a_repair_into_ordinary_work(self):
+        rows = self.repeated()
+        self.db.execute("UPDATE observations SET topic='totals' WHERE id=?", (rows[1]['id'],))
+        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        plan = learning_batch._plan
+
+        def edit(*args, **kwargs):
+            result = plan(*args, **kwargs)
+            self.assertTrue(result)
+            self.manifest.write_text(self.manifest.read_text() + 'Owner change.\n')
+            return result
+
+        calls = []
+        with self.respond(calls, draft=False), patch.object(learning_batch, '_plan', side_effect=edit):
+            report = learning_batch.run_batch(self.config, self.db, update=self.fail)
+        self.assertFalse(calls)
+        self.assertIn('changed', json.dumps(report))
+        self.assertIn('Owner change.', self.manifest.read_text())
+        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        with self.respond(calls, draft=False):
+            learning_batch.run_batch(self.config, self.db, update=self.fail)
+        self.assertFalse(calls)
+
+    def test_second_reference_to_the_same_correction_does_not_reopen_either_scheduler(self):
+        rows = self.repeated()
+        row = rows[0]
+
+        def run():
+            self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+            self.db.commit()
+            self.assertNotEqual(learning_batch.run_batch(self.config, self.db, update=self.fail)['status'], 'not_due')
+
+        calls = []
+        with self.respond(calls, draft=False):
+            run()
+            key = self.problem()['evidence_hash']
+            write_observation(self.db, row['harness'], row['session'], row['turn'], 'later-copy', row['kind'],
+                              row['topic'], row['independent'], bindings={row['skill']: row['version']},
+                              excerpt='Always include every requested invoice.', details=json.loads(row['details']))
+            extra = self.db.execute("SELECT * FROM observations ORDER BY id DESC").fetchone()
+            self.mirror([extra])
+            self.assertEqual(self.problem()['evidence_hash'], key)
+            run()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(learning_batch._improve_groups(self.config, self.db, self.config['automation']), [])
+
     def test_pinned_problem_cannot_start_a_repair(self):
         self.repeated()
         learning_curator.pin(root=self.project, skill='ledger', source='.agents/skills/ledger')
