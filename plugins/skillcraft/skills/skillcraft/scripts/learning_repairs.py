@@ -66,12 +66,16 @@ def optimizer_attempt(config, db, entry, attempt, run):
 def _primary(db, problem):
     support = [f for f in problem['evidence'] if f['role'] == 'current'
                and f['basis'] in ('independently_checked_failure', 'repeated_problem')]
+    return observation_ids(db, problem['name'], problem['version'], support)
+
+
+def observation_ids(db, name, version, support):
     ids = {i for fact in support for i in fact['observation_ids']}
     mirrors = {f['attempt_id']: f['verdicts'] for f in support if f['client'] == 'hermes' and f['profile_id']}
     if mirrors:
         for i, kind, attempt in db.execute("""SELECT id,kind,json_extract(details,'$.hermes_attempt')
                 FROM observations WHERE harness='hermes' AND skill=? AND version=? AND json_valid(details)
-                AND kind IN ('failure','correction')""", (problem['name'], problem['version'])):
+                AND kind IN ('failure','correction')""", (name, version)):
             if kind in mirrors.get(attempt, ()):
                 ids.add(i)
     return ids
@@ -157,6 +161,8 @@ def retire(db, problems):
     if not _table(db):
         return
     for problem in problems:
+        if withheld := withheld_ids([problem]):
+            _settle_overlaps(db, 0, withheld)
         db.execute("""UPDATE learning_repair_jobs SET reason='problem_changed'
             WHERE problem_id=? AND (evidence_hash<>? OR ?) AND reason IS NOT 'problem_changed'
             AND queue_id IN (SELECT id FROM after_turn_queue WHERE status='pending'
@@ -181,7 +187,7 @@ def selection(db, config, rows):
         if row['id'] not in ids and row['kind'] == 'correction' and row['skill']:
             sources.setdefault((row['skill'], row['version']), []).append(row)
     if sources:
-        for key, problem in confirmed(db, config).items():
+        for key, problem in confirmed(db, config, withheld=ids).items():
             if key in sources:
                 primary = _primary(db, problem)
                 if _job(db, problem) or blocked(config, problem) or repeat_wait(db, problem):
@@ -206,19 +212,19 @@ def unreserved_evidence(db, rows, *, config=None):
     if not mirrors:
         return rows
     name, version = rows[0]['skill'], rows[0]['version']
-    repeated = []
+    repeated = set()
     if config and name in config.get('skills', {}):
         # A repeat can be waiting for budget even before it owns a queue
         # item. Its mirror may not route around the wait as ordinary work.
         local = dict(config, skills={name: config['skills'][name]})
-        problem = confirmed(db, local).get((name, version))
+        problem = confirmed(db, local, withheld=repeated).get((name, version))
         if problem and problem.get('recurrence'):
-            repeated = sorted(_primary(db, problem))
+            repeated.update(_primary(db, problem))
     owned = set()
     for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=? AND id IN (
             SELECT s.value FROM learning_repair_jobs j JOIN json_each(j.owned) s
             WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL
-            UNION ALL SELECT value FROM json_each(?))""", (name, version, json.dumps(repeated))):
+            UNION ALL SELECT value FROM json_each(?))""", (name, version, json.dumps(sorted(repeated)))):
         for key in evidence_witnesses(row):
             if _same_finding(row, mirrors.get(key)):
                 owned.add(mirrors[key]['id'])
@@ -242,11 +248,17 @@ def _handled(db, rows):
             or any(_same_finding(r, consumed.get(k)) for k in evidence_witnesses(r))}
 
 
-def confirmed(db, config):
+def withheld_ids(problems):
+    return {i for p in problems for i in p.get('repair', {}).get('withheld_observation_ids', ())}
+
+
+def confirmed(db, config, *, withheld=None):
     from scripts import learning_problems
 
-    return {(p['name'], p['version']): p for p in learning_problems.status(db, config)['problems']
-            if p['state'] == 'confirmed'}
+    problems = learning_problems.status(db, config)['problems']
+    if withheld is not None:
+        withheld.update(withheld_ids(problems))
+    return {(p['name'], p['version']): p for p in problems if p['state'] == 'confirmed'}
 
 
 def current(db, config, ref, *, candidate=None):
@@ -443,7 +455,10 @@ def pending(db, config, *, reader=None, scheduled=False):
         return
     # A repeated input may add a new observation without a new job.
     # Claim the additional receipt before either ordinary planner runs.
-    for problem in _reconcile(db, config, reader):
+    problems = _reconcile(db, config, reader)
+    if early and (withheld := withheld_ids(problems)):
+        _settle_overlaps(journal, 0, withheld)
+    for problem in problems:
         if problem['state'] == 'confirmed' and (early or _job(journal, problem)):
             bind(journal, config, problem)
 

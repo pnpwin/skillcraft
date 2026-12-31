@@ -117,7 +117,7 @@ def _current(db, config, scope, known, *, pending=None):
     problems = {}
     for source, (name, version, before, (_, event)) in live.items():
         old = known.get(event['binding']['problem_id']) if event else None
-        repair = (learning_repair_history.link(db, old, event)
+        repair = (learning_repair_history.link(db, old, event, known)
                   if old and old['source_id'] == source and old['name'] == name else None)
         if repair and repair['version'] != version:
             repair['status'] = 'superseded'
@@ -126,6 +126,10 @@ def _current(db, config, scope, known, *, pending=None):
         else:
             result = compare(name, version, before)
         if repair:
+            from scripts.learning_repairs import observation_ids
+
+            withheld = result.get('withheld', [])
+            repair['withheld_observation_ids'] = sorted(observation_ids(db, name, version, withheld))
             problems[old['problem_id']] = learning_repair_history.retired(old, repair)
         facts = result.get('evidence')
         if not facts:

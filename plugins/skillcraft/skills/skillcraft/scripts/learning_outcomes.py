@@ -527,6 +527,12 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
     def compare(name, current, previous, *, repair=None):
         active = measured.get((name, current), {})
         baseline = measured.get((name, previous), {})
+        recurring, withheld = {}, {}
+        if repair is not None and include_evidence:
+            from scripts.learning_repair_history import observe
+
+            recurring, withheld = observe(repair, active, baseline)
+            active = {key: item for key, item in active.items() if key not in withheld}
         comparable = ({item['family'] for item in baseline.values()}
                       & {item['family'] for item in active.values()}) - {None}
         matched = {
@@ -541,19 +547,18 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
         passing_families = {item['family'] for item in matched['previous'] if not item['bad']}
         linked = {key: item['family'] for key, item in active.items()
                   if item['bad'] and item['family'] in passing_families}
-        if repair is not None and include_evidence:
-            from scripts.learning_repair_history import observe
-
-            # A repaired family can have only failures on its predecessor.
-            # Reuse the same confirmation policy for fresh recurrences.
-            linked.update(observe(repair, active))
+        # A repaired family can have only failures on its predecessor.
+        # Reuse the same confirmation policy for fresh recurrences.
+        linked.update(recurring)
         linked_failures = sorted(map(repr, linked))
         repeated = any(count >= 2 for count in Counter(linked.values()).values())
         native_failures = sorted(repr(key) for key, item in active.items() if item['native_failure'])
         signals = []
         if policy.get('detect_regressions', True):
-            if linked_failures:
+            if linked.keys() - recurring.keys():
                 signals.append('correction_or_failure_in_previously_passing_family')
+            if recurring:
+                signals.append('adverse_result_after_repair')
             if native_failures:
                 signals.append('independently_checked_failure')
         result = {
@@ -572,6 +577,13 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
             from scripts.learning_problems import evidence
 
             result['evidence'] = evidence(active, baseline, linked)
+            if withheld:
+                result['withheld'] = evidence(withheld, {}, {})
+            if recurring:
+                recurring_units = {_digest(k) for k in recurring}
+                result.setdefault('withheld', []).extend(
+                    fact for fact in result['evidence']
+                    if fact['basis'] == 'linked_signal' and fact['unit_id'] in recurring_units)
         return result
 
     return compare

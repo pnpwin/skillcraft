@@ -36,7 +36,7 @@ def _family(fact):
     return _digest(fact['client'], fact['profile_id'], fact['family_id'])
 
 
-def link(db, old, event):
+def link(db, old, event, known):
     """A later owner edit or an arbitrary successor is not a recorded repair."""
     from scripts.learning_repairs import _job, _table
 
@@ -59,7 +59,7 @@ def link(db, old, event):
             return None
         if existing['status'] == 'superseded':
             return existing
-        return dict(existing, status='awaiting_use', evidence=[])
+        return dict(existing, status='awaiting_use', evidence=[], withheld_observation_ids=[])
     if old['state'] != 'confirmed' or binding.get('evidence_hash') != old['evidence_hash']:
         return None
     # Retain opaque comparison keys only. Do not retain the old observations,
@@ -67,37 +67,56 @@ def link(db, old, event):
     families = {_family(f) for f in old['evidence'] if f['family_id']
                 and f['basis'] in ('repeated_problem', 'independently_checked_failure')}
     seen = {value for f in old['evidence'] for value in (f.get('input_aliases') or [f['input_id']]) if value}
+    ancestor = old.get('recurrence')
+    if ancestor:
+        parent = known.get(ancestor['problem_id'], {}).get('repair')
+        if (not parent or parent['publication_id'] != ancestor['publication_id']
+                or parent['version'] != old['version'] or parent['source_id'] != old['source_id']):
+            return None
+        seen.update(parent['excluded_inputs'])
     return dict(problem_id=old['problem_id'], source_id=old['source_id'], evidence_hash=old['evidence_hash'],
                 candidate_id=event['candidate_id'], publication_id=event['publication_id'], version=event['version'],
                 confirmed_at_ms=event['confirmed_at_ms'], families=sorted(families), excluded_inputs=sorted(seen),
-                status='awaiting_use', evidence=[], incremental_benefit='not_established')
+                status='awaiting_use', evidence=[], withheld_observation_ids=[], incremental_benefit='not_established')
 
 
-def observe(repair, active):
+def _sample(group):
+    owner, family, _ = group
+    return dict(client=owner[3], profile_id=owner[1], family_id=_digest(family))
+
+
+def observe(repair, active, baseline):
     """Use a fresh checked input once. Later disqualifying feedback wins."""
     families, excluded = set(repair['families']), set(repair['excluded_inputs'])
-    passed, adverse = set(), {}
+    # A previous success can have served as a training control without
+    # appearing in the defect's adverse evidence. It is not a new task.
+    for item in baseline.values():
+        if item['family'] and item['verified'] and _family(_sample(item['family'])) in families:
+            for original, _ in item['receipts']:
+                excluded.update(aliases(original))
+    repair['excluded_inputs'] = sorted(excluded)
+    passed, adverse, withheld = set(), {}, {}
     for key, item in active.items():
         group = item['family']
         if not group or not item['verified']:
             continue
-        owner, family, _ = group
-        sample = dict(client=owner[3], profile_id=owner[1], family_id=_digest(family))
+        sample = _sample(group)
         cohort = _family(sample)
         if cohort not in families:
             continue
         # A follow-up correction marks the whole task as retried,
         # including its own first read. Keep that read as negative evidence.
-        eligible = [a for original, a in item['receipts']
-                    if a is original and a['verified'] and a['ordinal'] == 1
-                    and a['started_at_ms'] is not None and a['finished_at_ms'] is not None
-                    and repair['confirmed_at_ms'] < a['started_at_ms'] <= a['finished_at_ms']]
-        target = next((a for a in eligible if a['verdicts'] & {'failure', 'correction'}),
-                      eligible[0] if eligible else None)
-        if not target:
+        originals = [a for original, a in item['receipts'] if a is original]
+        # The aggregate verdict includes all receipts for the input. It cannot
+        # borrow a timestamp from a different delivery of the same example.
+        if not originals or any(not original['verified'] or original['ordinal'] != 1
+                                or original['started_at_ms'] is None or original['finished_at_ms'] is None
+                                or not repair['confirmed_at_ms'] < original['started_at_ms'] <= original['finished_at_ms']
+                                or excluded.intersection(aliases(original))
+                                for original, _ in item['receipts']):
+            withheld[key] = item
             continue
-        if any(excluded.intersection(aliases(original)) for original, _ in item['receipts']):
-            continue
+        target = next((a for a in originals if a['verdicts'] & {'failure', 'correction'}), originals[0])
         outcome = ('failure' if item['failed'] else 'correction' if item['corrected']
                    else 'retry' if item['bad'] else 'success')
         repair['evidence'].append(dict(sample, input_id=_digest(target['input']),
@@ -111,7 +130,7 @@ def observe(repair, active):
         repair['status'] = 'recurring'
     elif families and families <= passed:
         repair['status'] = 'observed'
-    return adverse
+    return adverse, withheld
 
 
 def aliases(attempt):
@@ -119,6 +138,8 @@ def aliases(attempt):
 
 
 def retired(old, repair):
+    if repair['status'] == 'superseded':
+        repair['withheld_observation_ids'] = []
     reason = {'awaiting_use': ['independent_use'], 'superseded': ['current_version'],
               'recurring': ['new_repair_evidence'], 'observed': []}
     return dict(old, state='superseded', risk=False, signals=[], evidence=[], repair=repair,

@@ -10,7 +10,9 @@ from scripts.utils import tree_hash, write_json
 from tests import test_learning_repairs as fixtures
 
 
-class RepairHistoryTests(unittest.TestCase):
+class RepairHistoryFixture(unittest.TestCase):
+    passing_control = False
+
     def setUp(self):
         c = self.fixture = fixtures.RepairTests()
         self.addCleanup(c.doCleanups)
@@ -19,6 +21,8 @@ class RepairHistoryTests(unittest.TestCase):
         self.original = c.fact
 
         def fact(session, kind='correction', **kwargs):
+            if self.passing_control and session == 'owner':
+                self.checked('control-before', 'success')
             return self.checked(session, kind, **kwargs)
 
         with patch.object(c, 'fact', side_effect=fact):
@@ -70,6 +74,93 @@ class RepairHistoryTests(unittest.TestCase):
         self.assertEqual(result['evidence_hash'], self.known['evidence_hash'])
         return result
 
+    def scheduled(self):
+        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        return learning_batch.run_batch(self.config, self.db, update=self.fail)
+
+
+class MixedRepairHistoryTests(RepairHistoryFixture):
+    passing_control = True
+
+    def test_passing_input_already_checked_on_predecessor_is_not_new(self):
+        self.checked('control-again', value='control-before')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+        self.checked('genuinely-fresh')
+        self.assertEqual(len(self.repair('observed')['evidence']), 1)
+
+    def test_predecessor_pass_cannot_promote_copied_feedback(self):
+        self.checked('replayed-owner', 'correction', value='owner')
+        self.checked('fresh-one', 'correction')
+        self.assertEqual(len(self.repair('recurring', write=True)['evidence']), 1)
+        self.assertEqual(self.rows()[self.version]['state'], 'monitoring')
+        self.fixture.review(2)
+        self.assertFalse(self.fixture.pending())
+        self.checked('fresh-two', 'correction')
+        self.fixture.review(3)
+        queued, = self.fixture.pending()
+        self.assertEqual([r[0] for r in self.db.execute(
+            "SELECT session FROM observations WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+            (queued['row_ids'],))], ['fresh-one', 'fresh-two'])
+
+    def test_scheduled_copies_are_not_an_ordinary_topic(self):
+        self.checked('replayed-owner', 'correction', value='owner')
+        self.checked('replayed-support', 'correction', alias='support')
+        self.repair('awaiting_use', write=True)
+        for i in range(learning_after_turn.MAX_ATTEMPTS_PER_WINDOW):
+            self.db.execute("INSERT OR IGNORE INTO after_turn_attempts VALUES(?,?,?)",
+                            (f'prior-{i}', learning_after_turn._stamp(None), 1))
+        self.db.commit()
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.scheduled()
+        self.assertFalse(calls)
+        self.assertFalse(self.fixture.pending())
+
+    def test_early_and_mirrored_copies_do_not_launch_a_repeat(self):
+        copies = [self.checked('copy-of-' + source, 'correction', value=source)
+                  for source in ('owner', 'support')]
+        self.fixture.mirror(copies)
+        learning_after_turn.enqueue_observations(self.db, copies)
+        self.db.commit()
+        self.repair('awaiting_use', write=True)
+        self.assertEqual(learning_batch._improve_groups(self.config, self.db, self.config['automation']), [])
+        self.fixture.review(2)
+        self.assertFalse(self.fixture.pending())
+
+    def test_one_adverse_result_does_not_spend_as_ordinary_feedback(self):
+        self.checked('one', 'correction')
+        self.repair('recurring', write=True)
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.scheduled()
+        self.assertFalse(calls)
+
+    def test_earlier_copy_cannot_lend_its_verdict_to_a_later_result(self):
+        self.only_one_publication()
+        self.checked('before', 'correction', value='same', offset=-30)
+        self.checked('fresh', 'success', value='same', offset=30)
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+        self.checked('fresh-other')
+        sample, = self.repair('observed')['evidence']
+        self.assertEqual(sample['outcome'], 'success')
+
+    def test_undated_copy_cannot_be_used_to_confirm_a_follow_up(self):
+        self.only_one_publication()
+        self.checked('undated', 'correction', value='same', offset=None)
+        self.checked('fresh', 'correction', value='same')
+        self.checked('second-key', 'correction')
+        self.assertEqual(len(self.repair('recurring')['evidence']), 1)
+        self.assertEqual(self.rows()[self.version]['state'], 'monitoring')
+
+    def only_one_publication(self):
+        # A first repair may be the only staged candidate, e.g. after a manual install.
+        original = learning.staged_candidates
+        self.enterContext(patch.object(learning, 'staged_candidates', side_effect=lambda *a, **k: [
+            row for row in original(*a, **k) if row['id'] == self.published['id']]))
+
+
+class RepairHistoryTests(RepairHistoryFixture):
     def test_receipt_without_use_remains_pending_and_read_only(self):
         before = self.db.total_changes
         repair = self.repair('awaiting_use')
@@ -219,11 +310,6 @@ class RepairHistoryTests(unittest.TestCase):
             self.assertFalse(self.fixture.pending())
             self.assertEqual(self.rows()[self.version]['improve']['reason'], 'pinned')
 
-    def scheduled(self):
-        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
-        self.db.commit()
-        return learning_batch.run_batch(self.config, self.db, update=self.fail)
-
     def test_scheduled_repeat_uses_one_slot_even_on_redelivery(self):
         self.checked('new-one', 'correction')
         self.checked('new-two', 'correction')
@@ -336,6 +422,8 @@ class RepairHistoryTests(unittest.TestCase):
         self.assertEqual(latest[self.version]['repair']['status'], 'awaiting_use')
         self.assertEqual(latest[self.version]['recurrence']['problem_id'], self.known['problem_id'])
         self.assertEqual(latest[self.known['version']]['repair']['status'], 'superseded')
+        self.checked('first-generation-copy', value='owner')
+        self.assertEqual(self.rows()[self.version]['repair']['status'], 'awaiting_use')
         self.checked('second-exercise')
         self.assertEqual(self.rows()[self.version]['repair']['status'], 'observed')
 

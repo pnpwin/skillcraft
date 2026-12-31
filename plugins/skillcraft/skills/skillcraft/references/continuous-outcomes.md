@@ -729,14 +729,19 @@ supply that link. The periodic report includes the same repair states.
 
 Use the same source, client, profile and task family. The task must start
 after publication confirmation. A read alone, an unknown answer, an input
-already used as evidence or its normalized copy cannot demonstrate success.
-Late feedback can change the result. The record keeps opaque references
+already checked on the predecessor or used in the chain of repairs, and
+its normalized copies cannot demonstrate success. An approved automatic
+Hermes import can carry a checked result from its originating profile.
+Importing a copy adds no independent task. Late feedback can change the
+result. The record keeps opaque references
 and re-evaluates the underlying observations. A successful use alone cannot
 measure the incremental benefit of the change. See the separate version
 comparison for that question.
 
 On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.
+Its observation IDs and those of repeated training examples are withheld
+from ordinary improvement while the independent evidence is insufficient.
 A new repair requires fresh eligible evidence and retains the original
 pin, review and publication rules. Repeated improvement shares the existing
 rolling Reflect attempt budget even when the ordinary schedule or periodic

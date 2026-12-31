@@ -1125,6 +1125,10 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
             entry['reason'] = 'Reflect already owns this improvement'
             return False
     signals = _training_signals(entry['audit'], splits['train'], plan['evidence'], repeats)
+    if withheld := plan.get('withheld'):
+        for item in plan['evidence']:
+            if item.get('id') in withheld:
+                signals.pop(item.get('case_id'), None)
     # Do not turn a handled case into another request via the regression fallback.
     for case in plan.get('handled_cases', ()):
         signals.pop(case, None)
@@ -1216,6 +1220,9 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
 
     evidence = plan.get('evidence') or []
     experience = plan.get('experience_sources', [])
+    if withheld := plan.get('withheld'):
+        evidence = [item for item in evidence if item.get('id') not in withheld]
+        experience = [i for i in experience if f'observation:{i}' not in withheld]
     # A frozen plan may outlive two publications, ending at the same hash.
     turns = (publication_turns(reader, config, recheck=recheck).get((name, version))
              if evidence or experience else None)
@@ -1438,9 +1445,12 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
 
     if not stale_inputs:
         report_repairs()
+    withheld = {f'observation:{i}' for r in report.get('repairs', []) for i in r.get('withheld_observation_ids', ())}
     waiting_for_node = False
     resumed_publications = None
     for index, plan in enumerate(plans):
+        if withheld:
+            plan = dict(plan, withheld=withheld)
         prior = report['items'][index] if index < len(report['items']) else {}
         if prior.get('finished') or (stale_inputs and prior.get('status') == 'needs_review'):
             continue
