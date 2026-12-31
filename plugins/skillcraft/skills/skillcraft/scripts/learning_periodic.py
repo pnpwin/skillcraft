@@ -947,8 +947,13 @@ def _write_report(directory, report):
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
     if report.get('status') == 'stale_inputs':
         sections.insert(0, '<p>Approved inputs changed or were not recorded. The next review selects again.</p>')
-    for repair in report.get('repairs', ()):
-        sections.append(f"<p>Repair · {escape(repair['name'])} · {escape(repair['status'])}</p>")
+    if history := report.get('problem_history'):
+        from scripts import learning_problem_report
+
+        sections.append(learning_problem_report.html(history))
+    else:
+        for repair in report.get('repairs', ()):
+            sections.append(f"<p>Repair · {escape(repair['name'])} · {escape(repair['status'])}</p>")
     curator = report.get('curator') or {}
     if curator:
         summary_text = (f"Curator · {len(curator.get('inventory', []))} skills · "
@@ -1476,11 +1481,13 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     # let the next review select pending work under its own ID.
     stale_inputs = frozen.get('approval_hash') != approval_hash(config)
 
-    def report_repairs():
-        from scripts import learning_problems
+    def report_repairs(*, refresh=False):
+        from scripts import learning_problem_report, learning_problems
 
         with input_reader(config, db) as inputs:
-            history = learning_problems.reconcile(db, config, reader=inputs)
+            history = (learning_problems.status(inputs, config) if refresh
+                       else learning_problems.reconcile(db, config, reader=inputs))
+            report['problem_history'] = learning_problem_report.summary(inputs, config, history, items=report['items'])
         report['repairs'] = [dict(p['repair'], name=p['name']) for p in history['problems'] if p.get('repair')]
 
     if not stale_inputs:
@@ -1612,6 +1619,9 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     if any(item.get('status') == 'applied' for item in report['items']):
         # A strict optimizer may have just published in this same window.
         report_repairs()
+    elif plans and report['problem_history']['overview']:
+        # A delivery, late correction or rollback can change the decision during this review.
+        report_repairs(refresh=True)
     continuous = continuous_controls(config)
     if continuous.get('curator') and 'curator' not in report:
         from scripts.learning_library import maintain

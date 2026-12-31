@@ -194,7 +194,8 @@ def _projection(db, config, now):
                     revision=prior.get('revision', 0) + int(change))
         if prior != item:
             changes.append((item, change))
-        items.append(dict(item, age_seconds=max(0, now - item['opened_at']), persisted=prior == item))
+        items.append(dict(item, current_version=live[item['source_id']][1],
+                          age_seconds=max(0, now - item['opened_at']), persisted=prior == item))
     from scripts.learning_repairs import describe
 
     describe(db, items)
