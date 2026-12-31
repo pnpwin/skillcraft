@@ -1363,6 +1363,71 @@ class PeriodicReviewTest(unittest.TestCase):
             write_json(fixture, data)
         self.enroll()
 
+    def add_existing_skill(self, name='another-skill'):
+        other = self.skill(self.live.with_name(name), 'Review each total.') / 'SKILL.md'
+        other.write_text(other.read_text().replace('name: fixture-skill', f'name: {name}'))
+        return other.parent
+
+    def test_publication_and_description_rotate_without_repeating_a_finished_review(self):
+        automation = self.policy['automation']
+        automation['periodic_review']['max_skills_per_batch'] = 1
+        automation['cases']['another-skill'] = dict(automation['cases']['fixture-skill'])
+        self.enable_description(include_existing=True)
+        self.publish('Use the word correct.')
+        other = self.add_existing_skill()
+
+        def no_miss(config, db, plan, entry, *args):
+            self.assertEqual(plan['description']['target'], str(other))
+            entry['status'] = 'selection_no_repeated_miss'
+            return False
+
+        with patch('scripts.learning_description.review', side_effect=no_miss) as probe:
+            first, = self.review(1)['items']
+            self.assertEqual((first['name'], first['status']), (self.live.name, 'audited'))
+            self.review(1)
+            self.assertEqual(len(self.quality_calls), 1)
+            second, = self.review(2)['items']
+            self.assertEqual((second['name'], second['status']), (other.name, 'selection_no_repeated_miss'))
+            self.review(2)
+            probe.assert_called_once()
+
+    def test_publication_without_cases_and_existing_evidence_share_a_review(self):
+        self.policy['automation']['cases'] = {}
+        self.enroll()
+        self.publish('Use the word correct.')
+        other = self.add_existing_skill()
+        config = learning.config_for(self.project)
+        policy = config['automation']['periodic_review']
+        with learning.connection(config) as db:
+            periodic._ensure_review_state(db)
+            published, existing = periodic._plans(config, db, policy)
+            self.assertEqual(published['name'], self.live.name)
+            self.assertTrue(published['events'])
+            self.assertEqual(existing['name'], other.name)
+            self.assertTrue(existing['evidence_review'])
+            periodic._record_target(db, str(self.live), 'visit', 1)
+            next_plan, = periodic._plans(config, db, {**policy, 'max_skills_per_batch': 1})
+            self.assertEqual(next_plan['name'], other.name)
+            periodic._record_target(db, str(other), 'visit', 1)
+            self.assertEqual(periodic._plans(config, db, policy), [published, existing])
+
+    def test_tied_publications_keep_chronological_order_ahead_of_undated_work(self):
+        self.policy['automation']['cases'] = {}
+        self.enroll()
+        self.publish('Use the word correct.')
+        other = self.add_existing_skill()
+        third = self.add_existing_skill('z-skill')
+        config = learning.config_for(self.project)
+        groups = periodic.list_pending_publications(config['state'])
+        event = groups[0]['events'][0]
+        earlier = {**event, 'event_id': 'earlier', 'name': third.name,
+                   'after_hash': tree_hash(third), 'created_at': event['created_at'] - 1}
+        groups.append({'target': str(third), 'events': [earlier]})
+        with learning.connection(config) as db, patch.object(periodic, 'list_pending_publications', return_value=groups):
+            periodic._ensure_review_state(db)
+            plans = periodic._plans(config, db, config['automation']['periodic_review'])
+            self.assertEqual([p['name'] for p in plans], [third.name, self.live.name, other.name])
+
     def test_partial_description_review_does_not_repeat_the_first_probe(self):
         from scripts import learning_dispatch
 

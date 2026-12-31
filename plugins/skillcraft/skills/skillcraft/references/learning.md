@@ -991,11 +991,16 @@ Use `work "$PWD" --periodic-review-now` to request a review immediately without
 moving that deadline. Configure and approve the policy as described in the
 [configuration reference](configuration.md#periodic-review).
 
-The worker records the review ID before selecting skills. During automatic
-planning it rechecks the grant between sources, before journal reads and
-after waiting for SQLite. If approval changes or cannot be read, the review
-stays open with its original deadline. Restoring approval lets the next
-eligible wake resume that ID. It rebuilds an unfinished selection or reuses
+The worker records the review ID before selecting skills. It visits new
+targets first, then the least recently visited ones. When visit history and
+review priorities tie, it audits dated publications oldest first, followed
+by undated work. The target path breaks remaining ties.
+
+During automatic planning it rechecks the grant between sources, before
+journal reads and after waiting for SQLite. If approval changes or cannot
+be read, the review stays open with its original deadline. Restoring
+approval lets the next eligible wake resume that ID. It rebuilds an
+unfinished selection or reuses
 the saved list and skips finished items. A completed rollback is recorded
 before updating the journal so resuming does not repeat the change.
 The preceding Learning result is kept.
