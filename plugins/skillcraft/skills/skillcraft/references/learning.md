@@ -1078,8 +1078,9 @@ When an evidence review also handles a confirmed problem,
 `reflect_queue.eligible` counts eligible feedback observations. The delivery
 counters count distinct active jobs after grouping the evidence.
 Two new corrections combined into one job count as one
-`enqueued` and zero `duplicates`. An already pending job counts once as
-a duplicate. An ordinary delivery can proceed while a repair waits for
+`enqueued` and zero `duplicates`. A suspended job that resumes counts as
+enqueued. A job that was already pending at the start of the review counts
+once as a duplicate. An ordinary delivery can proceed while a repair waits for
 evidence. In that case `repair_status` and `reason` describe the repair
 separately from the overall queue status.
 

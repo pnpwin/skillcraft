@@ -126,6 +126,37 @@ class RepairTests(FollowupFixture):
         queue = item['reflect_queue']
         self.assertEqual((queue['enqueued'], queue['duplicates']), (0, 1))
 
+    def test_resumed_repair_outside_the_latest_feedback_counts_as_new_work(self):
+        rows = self.repeated()
+        self.review()
+        job, = self.pending()
+        self.db.execute("UPDATE observations SET kind='success' WHERE id=?", (rows[1]['id'],))
+        self.db.commit()
+        learning_problems.reconcile(self.db, self.config)
+        self.assertFalse(self.pending())
+        self.db.execute("UPDATE observations SET kind='correction' WHERE id=?", (rows[1]['id'],))
+        for index in range(24):
+            self.other_feedback(f'calendar-{index}')
+        self.db.commit()
+        item, = self.review(2)['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual(len(self.pending()), 25)
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (25, 0))
+
+    def test_refreshed_binding_keeps_a_job_that_was_pending_before_reconciliation(self):
+        self.repeated()
+        self.review()
+        job, = self.pending()
+        self.fact('third', teach=False)
+        self.other_feedback()
+        self.db.commit()
+        item, = self.review(2)['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual(len(self.pending()), 2)
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (1, 1))
+
     def test_one_queue_item_owns_two_distinct_corrections_and_replay(self):
         rows = self.repeated()
         entry, = self.review()['items']

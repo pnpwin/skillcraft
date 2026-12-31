@@ -1300,7 +1300,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     return retry
 
 
-def _report_repair_deliveries(reader, queue, deliveries, result):
+def _report_repair_deliveries(reader, queue, deliveries, result, prior_jobs):
     """Count surviving jobs after a repair has adopted or combined its inputs."""
     queue.update(result, repair_status=result['status'], enqueued=0, duplicates=0)
     if result.get('queue_id'):
@@ -1310,7 +1310,7 @@ def _report_repair_deliveries(reader, queue, deliveries, result):
         return
     for job in reader.execute("""SELECT id,status FROM after_turn_queue
             WHERE id IN (SELECT value FROM json_each(?))""", (json.dumps(list(deliveries)),)):
-        prior = deliveries[job['id']]
+        prior = prior_jobs.get(job['id'], deliveries[job['id']])
         if job['status'] == 'done':
             # Binding can retire a singleton and keep its evidence in another job.
             continue
@@ -1324,7 +1324,7 @@ def _report_repair_deliveries(reader, queue, deliveries, result):
         queue['status'] = 'duplicate'
 
 
-def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
+def _review_evidence(config, db, plan, entry, reload_config, *, reader=None, prior_jobs=None):
     """Inspect the active version and hand appropriate evidence to scheduled Reflect."""
     if reader is None:
         reader = db
@@ -1431,7 +1431,7 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
             queue['status'] = 'duplicate'
     if problem and not queue.get('reason'):
         result = learning_repairs.bind(reader, config, problem)
-        _report_repair_deliveries(reader, queue, deliveries, result)
+        _report_repair_deliveries(reader, queue, deliveries, result, prior_jobs or {})
     entry.update(
         status='reviewed_evidence',
         review_kind='active_evidence' if latest is None else 'published_evidence',
@@ -1592,9 +1592,13 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                 report['problem_history'] = learning_problem_report.summary(inputs, config, history, items=report['items'])
         report['repairs'] = [dict(p['repair'], name=p['name']) for p in history['problems'] if p.get('repair')]
 
+    from scripts.learning_repairs import periodic_withheld, queue_states
+
+    prior_jobs = {}
     if not stale_inputs:
+        # A resumed job's evidence can be older than the current review cohort.
+        prior_jobs = queue_states(reader, [p['problem']['problem_id'] for p in plans if p.get('problem')])
         report_repairs()
-    from scripts.learning_repairs import periodic_withheld
 
     withheld = periodic_withheld(reader, report.get('repairs', [])) if not stale_inputs else set()
     waiting_for_node = False
@@ -1687,7 +1691,8 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                 elif static:
                     if plan.get('description'):
                         raise ValueError('A/B is disabled for this saved selection comparison')
-                    retry = _review_evidence(config, db, plan, entry, reload_config, reader=reader)
+                    retry = _review_evidence(config, db, plan, entry, reload_config, reader=reader,
+                                             prior_jobs=prior_jobs)
                 elif plan.get('description'):
                     # Check eligibility before dispatching new work. An installed
                     # revision can only finish its own prior exchange here.
