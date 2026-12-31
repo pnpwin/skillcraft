@@ -468,7 +468,8 @@ class PeriodicLibraryTests(JournalFixture):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.state = self.root / 'state'
         self.config.update(root=self.root, state=self.state, scope='project', skills={})
-        self.config.update(continuous_v1=True)
+        self.config.update(continuous_v1=True, sources=['sessions'])
+        learning_journal_schema.ensure(self.db, self.config)
         self.config['automation'].update(periodic_review={'mode': 'improve'}, improve=True, auto_apply=True,
                                          ab_before_apply=True,
                                          cases={}, harnesses={'codex': {'model': 'test-model'}})
@@ -484,22 +485,40 @@ class PeriodicLibraryTests(JournalFixture):
                                                              side_effect=self.run_selection_model))
         self.enterContext(patch.object(learning_worker, 'approved_runner', return_value=nullcontext()))
         self.enterContext(patch.object(learning_merge_evaluation, 'approved_runner', return_value=nullcontext()))
+        self.catalog = self.enterContext(patch('scripts.learning_candidates.native_catalog_probe'))
+        self.catalog.return_value.side_effect = lambda path, **_: {'path': str(path), 'hash': tree_hash(path)}
         self.original = self.skill('unused-duplicate')
         self.replacement = self.skill('checked-alternative')
         self.source = self.original.relative_to(self.root).as_posix()
         self.replacement_version = tree_hash(self.replacement)
-        self.checked(self.turn('alternative', self.replacement_version, self.replacement.name),
+        self.checked(self.bound_turn('alternative', self.replacement_version, self.replacement.name),
                      self.replacement_version, self.replacement.name)
         self.record_publication()
 
+    def bound_turn(self, session, version, name='fixture', **kwargs):
+        pair = super().turn(session, version, name, **kwargs)
+        path = self.root / self.config['skills'][name]['source'] / 'SKILL.md'
+        learning_journal.record(self.db, self.config, pair, bindings={name: version},
+                                loaded=[{'path': str(path), 'snapshot_hash': version, 'hash': 'c' * 64}],
+                                facts={'journal': {'client': 'codex_cli', 'started_at_ms': 20000,
+                                                   'finished_at_ms': 21000}})
+        return pair
+
     def record_publication(self):
-        write_json(self.state / 'candidates' / 'automatic' / 'candidate.json', {
+        from scripts import learning_publications
+
+        self.record = self.state / 'candidates' / 'automatic' / 'candidate.json'
+        version = tree_hash(self.original)
+        record = {
             'id': 'automatic', 'name': self.original.name, 'kind': 'new',
-            'status': 'applied_checked', 'candidate_hash': tree_hash(self.original),
+            'status': 'applied_checked', 'candidate_hash': version,
             'candidate_modes': tree_modes(self.original), 'target_path': str(self.original), 'created_at': 10,
-            'catalog': {'verified': True}, 'publication': {'origin': 'scheduled', 'created_at': 10},
-            'promotion': {'created': True, 'source': str(self.original)},
-        })
+            'catalog': {'verified': True, 'target_hash': version, 'target_path': str(self.original)},
+            'promotion': {'created': True, 'source': str(self.original), 'after_hash': version, 'timestamp': 10},
+        }
+        with patch.object(learning_publications.time, 'time', return_value=10):
+            learning_publications.record_publication(self.state, record, origin='scheduled')
+        write_json(self.record, record)
 
     def skill(self, name):
         path = self.root / '.agents' / 'skills' / name
@@ -556,6 +575,363 @@ class PeriodicLibraryTests(JournalFixture):
     def maintain(self):
         return learning_library.maintain(self.config, self.db, guard=lambda: None, now=200000)
 
+    def allow_pair(self):
+        self.approve(self.original, self.replacement)
+        self.policy['archive_unused_after_days'] = 1
+
+    def recommend_only(self):
+        report = self.maintain()
+        self.assertTrue(report['recommendations'])
+        self.assertEqual(report['automatic_archives'], [])
+        self.assertTrue(self.original.is_dir())
+        self.quality_calls.assert_not_called()
+        self.selection_calls.assert_not_called()
+        return report
+
+    def test_curator_disabled_skips_the_pass_even_when_called_directly(self):
+        self.allow_pair()
+        self.policy['curator'] = False
+        report = self.maintain()
+        self.assertEqual(report['status'], 'disabled')
+        self.assertTrue(self.original.is_dir())
+        self.quality_calls.assert_not_called()
+
+    def test_each_withdrawn_grant_prevents_evaluation(self):
+        self.allow_pair()
+        for grant in ('comparison', 'publication', 'capture', 'background'):
+            with self.subTest(grant=grant), patch.dict(self.config, learning_permissions={grant: False}):
+                self.recommend_only()
+        with patch.dict(self.config['automation'], permissions={'comparison': False}):
+            self.recommend_only()
+
+    def test_capture_gaps_do_not_prove_non_use(self):
+        self.allow_pair()
+        with patch.dict(self.config, sources=[]):
+            report = self.recommend_only()
+            self.assertEqual(report['observation']['status'], 'disabled')
+        self.db.execute('DELETE FROM outcome_attempts')
+        report = self.recommend_only()
+        self.assertEqual(report['observation']['status'], 'unobserved')
+
+    def test_only_activity_after_publication_can_support_removing_a_duplicate(self):
+        self.allow_pair()
+        for start, end in [(None, None), (1000, 9000), (10000, 11000), (20000, None), (300000000, 300001000)]:
+            with self.subTest(start=start):
+                self.db.execute("UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=?", (start, end))
+                self.recommend_only()
+
+    def test_timing_of_a_separate_unchecked_turn_cannot_refresh_an_old_pass(self):
+        self.allow_pair()
+        self.db.execute('UPDATE outcome_attempts SET started_at_ms=1000,finished_at_ms=2000')
+        self.bound_turn('other', self.replacement_version, self.replacement.name)
+        self.recommend_only()
+
+    def test_read_without_a_snapshot_still_protects_the_source(self):
+        self.allow_pair()
+        self.bound_turn('unresolved', tree_hash(self.original), self.original.name)
+        self.db.execute("UPDATE messages SET bindings='{}' WHERE session='unresolved'")
+        self.db.execute("UPDATE outcome_reads SET version=NULL,basis='missing' WHERE skill=?", (self.original.name,))
+        self.recommend_only()
+
+    def test_checked_pass_does_not_override_an_open_problem_on_the_replacement(self):
+        self.allow_pair()
+        name, version = self.replacement.name, self.replacement_version
+        self.checked(self.bound_turn('other', version, name), version, name, value='two', corrected=True)
+        report = self.recommend_only()
+        item, = [r for r in report['inventory'] if r['name'] == name]
+        problem, = item['problems']
+        self.assertEqual((problem['state'], problem['version']), ('monitoring', version))
+        self.assertTrue(problem['problem_id'])
+        self.assertNotIn('evidence', problem)
+        self.assertTrue(any(r['action'] == 'review_instructions' for r in report['recommendations']))
+        self.db.execute("DELETE FROM task_checks WHERE session='other'")
+        self.assertEqual(len(self.maintain()['automatic_archives']), 1)
+
+    def test_one_checked_failure_prevents_replacement_despite_a_success(self):
+        self.allow_pair()
+        name, version = self.replacement.name, self.replacement_version
+        pair = self.bound_turn('failed', version, name)
+        proof = {'provenance': 'native', 'case_id': 'invoice', 'input_hash': '8' * 64, 'artifacts': {'a': 'c' * 64},
+                 'tool_event_hashes': ['d' * 64], 'skill': name, 'version': version}
+        write_observation(self.db, *pair, 'check', 'failure', name, 'separate', case_id='invoice',
+                          bindings={name: version}, excerpt='A missing row.', details={'proof': proof})
+        report = self.recommend_only()
+        item, = [r for r in report['inventory'] if r['name'] == name]
+        self.assertEqual(item['problems'][0]['state'], 'confirmed')
+
+    def test_name_conflict_blocks_every_pair_in_the_group(self):
+        import shutil
+
+        self.allow_pair()
+        shutil.copytree(self.replacement, self.root / '.codex' / 'skills' / self.replacement.name)
+        report = self.recommend_only()
+        self.assertTrue(any(r['action'] == 'investigate_catalog_collision' for r in report['recommendations']))
+
+    def test_incomplete_or_unconfirmed_origin_is_not_automatic_lineage(self):
+        self.allow_pair()
+        saved = self.record.read_text()
+        for section, key, value in [('catalog', 'target_hash', '0' * 64), ('publication', 'active', False),
+                                    ('publication', 'origin', 'unknown'), ('publication', 'confirmed_at', None),
+                                    ('promotion', 'pending', True), ('publication', 'event_id', 'other')]:
+            with self.subTest(field=key):
+                record = json.loads(saved)
+                record[section][key] = value
+                write_json(self.record, record)
+                self.recommend_only()
+
+    def test_old_scheduled_receipt_requires_the_real_publication_snapshot(self):
+        self.allow_pair()
+        frozen = Path(json.loads(self.record.read_text())['publication']['after_path'])
+        (frozen / 'SKILL.md').write_text('Snapshot no longer matches.')
+        self.recommend_only()
+
+    def test_recheck_revoked_publication_after_evaluation(self):
+        self.allow_pair()
+
+        def during(_):
+            row = json.loads(self.record.read_text())
+            row['publication']['active'] = False
+            write_json(self.record, row)
+
+        self.on_selection = during
+        report = self.maintain()
+        self.assertTrue(self.selection_calls.called)
+        self.assertFalse(report['automatic_archives'])
+        self.assertTrue(self.original.is_dir())
+
+    def test_late_problem_during_evaluation_leaves_both_packages_in_place(self):
+        self.allow_pair()
+
+        def during(_):
+            self.on_selection = lambda prompt: None
+            name, version = self.replacement.name, self.replacement_version
+            self.checked(self.bound_turn('other', version, name), version, name, value='two', corrected=True)
+
+        self.on_selection = during
+        report = self.maintain()
+        self.assertTrue(self.selection_calls.called)
+        self.assertFalse(report['automatic_archives'])
+        self.assertTrue(self.original.is_dir())
+
+    def test_catalog_failure_reverses_the_move_and_clears_preparation(self):
+        self.allow_pair()
+        original = tree_hash(self.original), tree_modes(self.original)
+        seen = []
+
+        def unavailable(path, **_):
+            seen.append((path, self.original.exists()))
+            raise RuntimeError('Catalog unavailable.')
+
+        self.catalog.return_value.side_effect = unavailable
+        report = self.maintain()
+        self.assertEqual(seen, [(self.replacement, False)])
+        self.assertFalse(report['automatic_archives'])
+        self.assertEqual(report['merge_evaluations'][0]['status'], 'blocked')
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), original)
+        self.assertEqual(learning_curator._manifest(self.root)[1]['archives'], {})
+
+    def test_replacement_is_bound_to_the_actual_post_move_catalog(self):
+        for package in self.original, self.replacement:
+            path = package / 'references' / 'rules.md'
+            path.parent.mkdir()
+            path.write_bytes(b'Exactly this rule.\n')
+            path.chmod(0o640)
+        self.record_publication()
+        version = tree_hash(self.replacement)
+        self.checked(self.bound_turn('updated', version, self.replacement.name), version, self.replacement.name)
+        self.allow_pair()
+        before = tree_hash(self.original), tree_modes(self.original)
+        report = self.maintain()
+        entry, = report['automatic_archives']
+        self.assertIn('catalog', entry['verification'])
+        self.assertTrue(entry['verification']['catalog']['verified'])
+        self.assertEqual(entry['verification']['catalog']['target_hash'], version)
+        learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'], state_dir=self.state)
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), before)
+        self.assertEqual((self.original / 'references' / 'rules.md').stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+
+    def test_owner_restore_interrupted_after_rename_does_not_repeat_the_archive(self):
+        self.allow_pair()
+        entry, = self.maintain()['automatic_archives']
+        with (patch.object(learning_curator, '_atomic_json', side_effect=OSError('Interrupted save')),
+              self.assertRaises(OSError)):
+            learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'], state_dir=self.state)
+        self.assertTrue(self.original.is_dir())
+        calls = self.quality_calls.call_count
+        report = self.maintain()
+        self.assertFalse(report['automatic_archives'])
+        self.assertEqual(self.quality_calls.call_count, calls)
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), (entry['sha256'], entry['modes']))
+
+    def test_owner_can_recover_a_prepared_move_without_another_automatic_archive(self):
+        self.allow_pair()
+        save = learning_curator._atomic_json
+
+        def stop(path, data):
+            if any(e['status'] == 'archived' for e in data['archives'].values()):
+                raise OSError('Interrupted after catalog verification')
+            save(path, data)
+
+        with patch.object(learning_curator, '_atomic_json', side_effect=stop):
+            report = self.maintain()
+        self.assertEqual(report['merge_evaluations'][0]['status'], 'blocked')
+        entry, = learning_curator._manifest(self.root)[1]['archives'].values()
+        self.assertEqual(entry['status'], 'prepared')
+        self.assertFalse(self.original.exists())
+        learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'], state_dir=self.state)
+        self.assertEqual(self.maintain()['automatic_archives'], [])
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), (entry['sha256'], entry['modes']))
+
+    def test_repair_states_are_reported_for_the_exact_version_without_new_trials(self):
+        from tests.test_learning_repair_history import RepairHistoryFixture
+
+        scenario = RepairHistoryFixture()
+        self.addCleanup(scenario.doCleanups)
+        scenario.setUp()
+
+        def states():
+            report = learning_library.maintain(scenario.config, scenario.db, guard=self.fail)
+            self.assertFalse(report['merge_evaluations'])
+            item, = report['inventory']
+            self.assertIn('problems', item)
+            self.assertTrue(all(p['version'] == item['version'] for p in item['problems']))
+            return {p['state'] for p in item['problems']}
+
+        self.assertEqual(states(), {'awaiting_use'})
+        scenario.checked('fresh')
+        self.assertEqual(states(), {'observed'})
+        scenario.checked('other', 'correction')
+        self.assertEqual(states(), {'recurring', 'monitoring'})
+        scenario.checked('next', 'correction')
+        self.assertEqual(states(), {'recurring', 'confirmed'})
+        scenario.fixture.manifest.write_text(scenario.fixture.manifest.read_text() + 'Owner edit.\n')
+        self.assertFalse(states())
+
+    def test_other_version_use_is_protected_but_not_reported_as_a_current_load(self):
+        self.allow_pair()
+        self.bound_turn('prior', OLD, self.original.name)
+        report = self.recommend_only()
+        item, = [r for r in report['inventory'] if r['name'] == self.original.name]
+        self.assertIn('use_on_other_or_unresolved_version', item['usage_reasons'])
+
+    def detach_full_pass(self):
+        changed = self.db.execute("""UPDATE outcome_reads SET source_id='other'
+            WHERE attempt IN (SELECT a.id FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
+                              WHERE m.session='full')""")
+        self.assertEqual(changed.rowcount, 1)
+
+    def test_partial_use_does_not_refresh_a_full_match_from_before_publication(self):
+        self.covered_pair()
+        changed = self.db.execute("""UPDATE outcome_attempts SET started_at_ms=1000,finished_at_ms=2000
+            WHERE answer_seq IN (SELECT seq FROM messages WHERE session='full' AND role='assistant')""")
+        self.assertEqual(changed.rowcount, 1)
+        self.recommend_only()
+
+    def test_partial_use_does_not_supply_the_source_of_an_unbound_full_match(self):
+        self.covered_pair()
+        self.detach_full_pass()
+        self.recommend_only()
+
+    def during_catalog(self, change):
+        expected = tree_hash(self.original), tree_modes(self.original)
+
+        def probe(path, **_):
+            self.assertFalse(self.original.exists())
+            change()
+            return {'path': str(path), 'hash': tree_hash(path)}
+
+        self.catalog.return_value.side_effect = probe
+        report = self.maintain()
+        self.catalog.return_value.assert_called_once()
+        self.assertEqual(report['automatic_archives'], [])
+        self.assertEqual(report['merge_evaluations'][0]['status'], 'blocked')
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), expected)
+        self.assertEqual(learning_curator._manifest(self.root)[1]['archives'], {})
+
+    def test_withdrawing_the_full_match_during_catalog_verification_restores_both_skills(self):
+        self.covered_pair()
+        self.during_catalog(self.detach_full_pass)
+
+    def test_late_problem_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        name, version = self.replacement.name, self.replacement_version
+
+        def correct():
+            self.checked(self.bound_turn('late', version, name), version, name, value='two', corrected=True)
+
+        self.during_catalog(correct)
+
+    def test_late_source_use_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        version = tree_hash(self.original)
+        self.during_catalog(lambda: self.turn('late', version, self.original.name))
+
+    def test_new_owner_protection_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        self.during_catalog(lambda: self.config['skills'][self.original.name].update(protect_from_archive=True))
+
+    def test_new_pause_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        self.during_catalog(lambda: self.config['automation'].update(auto_apply=False))
+
+    def test_an_unrelated_load_during_catalog_verification_does_not_block_archival(self):
+        self.allow_pair()
+
+        def unrelated(path, **_):
+            self.turn('late', 'e' * 64, 'other')
+            return {'path': str(path), 'hash': tree_hash(path)}
+
+        self.catalog.return_value.side_effect = unrelated
+        self.assertEqual(1, len(self.maintain()['automatic_archives']))
+        self.catalog.return_value.assert_called_once()
+
+    def test_withdrawing_publication_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+
+        def revoke():
+            record = json.loads(self.record.read_text())
+            record['publication']['active'] = False
+            write_json(self.record, record)
+
+        self.during_catalog(revoke)
+
+    def test_changed_publication_snapshot_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        snapshot = Path(json.loads(self.record.read_text())['publication']['after_path'])
+        self.during_catalog(lambda: (snapshot / 'SKILL.md').write_text('Snapshot changed.'))
+
+    def test_package_containing_an_approved_dataset_stops_before_comparison(self):
+        self.allow_pair()
+        cases = self.config['automation']['cases'][self.original.name]
+        payload = (self.root / cases['train']).read_bytes()
+        for package in self.original, self.replacement:
+            (package / 'evals').mkdir()
+            (package / 'evals' / 'training.json').write_bytes(payload)
+        self.record_publication()
+        version = tree_hash(self.replacement)
+        self.checked(self.bound_turn('updated', version, self.replacement.name), version, self.replacement.name)
+        cases['train'] = f'{self.source}/evals/training.json'
+        self.config['automation_inputs'] = automation_approval(self.config)
+        report = self.recommend_only()
+        original = next(row for row in report['inventory'] if row['source'] == self.source)
+        self.assertIn('contains_approved_evaluation_input', original['archive_blockers'])
+        self.catalog.assert_not_called()
+
+    def test_approved_inputs_for_other_skills_also_protect_the_path(self):
+        self.allow_pair()
+        self.config['automation']['ab_before_apply'] = False
+        for field, data in (
+            ('approval', {'other': {'datasets': {'train': {'path': f'{self.source}/SKILL.md'}}}}),
+            ('approval', {'other': {'fixtures': [{'path': f'{self.source}/SKILL.md'}]}}),
+            ('automation_inputs', {'cases': {'other': {'holdout': {
+                'path': 'cases/holdout.json', 'fixtures': {f'{self.source}/SKILL.md': 'verified'}}}}}),
+        ):
+            with self.subTest(section=field, approved=data), patch.dict(self.config, {field: data}):
+                report = self.recommend_only()
+                original = next(row for row in report['inventory'] if row['source'] == self.source)
+                self.assertIn('contains_approved_evaluation_input', original['archive_blockers'])
+
     def test_no_background_comparisons_or_archival_when_ab_is_off(self):
         self.approve(self.original, self.replacement)
         self.policy.update(archive_unused_after_days=1, merge_covered_skills=True)
@@ -588,7 +964,7 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual(self.maintain()['automatic_archives'], [])
         self.assertEqual(tree_hash(self.original), entry['sha256'])
 
-    def test_consolidation_keeps_complete_checked_broader_skill_and_is_reversible(self):
+    def covered_pair(self):
         from scripts import learning_reflection, learning_task_review
 
         source = self.original / 'SKILL.md'
@@ -606,7 +982,7 @@ class PeriodicLibraryTests(JournalFixture):
         version = tree_hash(self.replacement)
         name = self.replacement.name
         self.policy.update(archive_unused_after_days=1)
-        self.checked(self.turn('partial', version, name), version, name)
+        self.checked(self.bound_turn('partial', version, name), version, name)
         self.assertEqual([], self.maintain()['consolidations'])
         self.policy['merge_covered_skills'] = True
         self.db.executescript(learning_reflection.SCHEMA)
@@ -634,13 +1010,17 @@ class PeriodicLibraryTests(JournalFixture):
         self.approve(self.original, self.replacement)
         self.assertEqual(1, len(record_use('partial', body[:350])))
         self.assertEqual([], self.maintain()['merge_evaluations'])
-        self.checked(self.turn('mismatch', version, name), version, name)
+        self.checked(self.bound_turn('mismatch', version, name), version, name)
         self.assertEqual([], record_use('mismatch', body.replace('sort each group', 'omit each group')))
         self.assertEqual([], self.maintain()['merge_evaluations'])
-        full = self.turn('full', version, name)
+        full = self.bound_turn('full', version, name)
         self.assertEqual(1, len(record_use('full', body)))
         self.assertEqual([], self.maintain()['merge_evaluations'])
         self.checked(full, version, name)
+        return version
+
+    def test_consolidation_keeps_complete_checked_broader_skill_and_is_reversible(self):
+        version = self.covered_pair()
         self.config['skills'][self.original.name]['protect_from_archive'] = True
         blocked = self.maintain()
         self.assertEqual([], blocked['consolidations'])
@@ -670,7 +1050,7 @@ class PeriodicLibraryTests(JournalFixture):
         target.write_text(target.read_text().replace('verify its output', 'list its output')
                           + '\n## More checks\n\nVerify totals for each group.\n')
         version = tree_hash(self.replacement)
-        self.checked(self.turn('similar', version, self.replacement.name), version, self.replacement.name)
+        self.checked(self.bound_turn('similar', version, self.replacement.name), version, self.replacement.name)
         self.assertEqual([], self.maintain()['consolidations'])
         self.assertTrue(self.original.exists())
 
@@ -696,7 +1076,7 @@ class PeriodicLibraryTests(JournalFixture):
     def test_complete_failed_train_can_select_another_replacement_before_holdout(self):
         alternate = self.skill('second-alternative')
         version = tree_hash(alternate)
-        self.checked(self.turn('second', version, alternate.name), version, alternate.name)
+        self.checked(self.bound_turn('second', version, alternate.name), version, alternate.name)
         self.policy['archive_unused_after_days'] = 1
         self.approve(self.original, self.replacement, alternate)
         self.fail_quality = lambda prompt: 'name: checked-alternative' in prompt and 'on the train' in prompt
@@ -712,7 +1092,7 @@ class PeriodicLibraryTests(JournalFixture):
     def test_failed_holdout_never_retries_with_a_different_replacement(self):
         alternate = self.skill('second-alternative')
         version = tree_hash(alternate)
-        self.checked(self.turn('second', version, alternate.name), version, alternate.name)
+        self.checked(self.bound_turn('second', version, alternate.name), version, alternate.name)
         self.policy['archive_unused_after_days'] = 1
         self.approve(self.original, self.replacement, alternate)
         self.fail_selection = lambda prompt, skill: 'holdout' in prompt and skill == self.replacement.name
@@ -807,7 +1187,7 @@ class PeriodicLibraryTests(JournalFixture):
     def test_incomplete_quality_does_not_switch_to_alternate_or_touch_holdout(self):
         alternate = self.skill('second-alternative')
         version = tree_hash(alternate)
-        self.checked(self.turn('second', version, alternate.name), version, alternate.name)
+        self.checked(self.bound_turn('second', version, alternate.name), version, alternate.name)
         self.policy['archive_unused_after_days'] = 1
         self.approve(self.original, self.replacement, alternate)
         self.quality_calls.side_effect = lambda *args, **kwargs: {'status': 'timeout'}

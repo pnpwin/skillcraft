@@ -775,6 +775,15 @@ capture, skills outside Learning's selection, observed loads without verified re
 and version-bound corrections or failures that warrant an instruction review.
 Missing loads alone leave the reason for non-selection uncertain.
 
+The periodic report includes `curator.observation` and each inventory item's
+`checked_outcome` and `problems`. Bound loads identify the enrolled source.
+Older or unresolved reads can still protect a package. A monitored or
+confirmed defect, a repair awaiting independent use, or a recurring
+problem on either current version keeps the pair under review. An
+`observed` repair reports the result without granting permission to archive.
+With Curator disabled the periodic worker skips this pass. With automatic
+A/B disabled it can still recommend a change without running comparisons.
+
 The automatic Learning preset sets `automation.continuous_learning.archive_unused_after_days`
 to 90 and enables `merge_covered_skills`. An explicit number of days in an
 approved policy takes precedence. Set the days to `null` to disable automatic
@@ -806,12 +815,21 @@ Learning updates and retention as the replacement remain available.
 
 Curator can archive an unused, unpinned SkillCraft-created package after the
 observation window for its catalog-verified, automatically published current
-version. Its replacement needs a checked first-pass result and the same
+version. The age threshold opens the review. The creation and each applied
+revision must have an automatic publication receipt. Curator verifies the
+current publication snapshot, including its file modes. It checks for
+use across versions and competing catalog names before acting. Its
+replacement needs a dated, independently checked first-pass result from
+a task that began after publication confirmation and the same
 activation metadata and supporting files. For a covered procedure, the replacement
 must start with the entire retiring procedure verbatim, followed by a separate
 Markdown section. A checked first pass must coincide with an instruction-use
-receipt covering that procedure on the same turn and version. Partial overlap
-or different activation metadata produces a recommendation.
+receipt covering that procedure on the same live attempt, source and version
+after publication. A different successful task cannot supply the receipt's
+timing or source. Partial overlap
+or different activation metadata produces a recommendation. Curator skips
+comparisons for a package that would take an approved dataset or fixture
+away from its configured path, including inputs for another skill.
 
 Before either automatic action, Curator requires `ab_before_apply: true` and approved independent train and
 holdout cases for both skills. Each split needs deterministic quality checks and
@@ -832,8 +850,14 @@ blocks the move. The periodic report records the evaluations and their resource
 usage. The archive entry binds the two package hashes to the approved inputs and
 the evaluation report hashes. Curator moves the archived package as a whole,
 verifies its bytes and modes, and checks the retained package again around the
-move. Use `learning.py restore PROJECT ARCHIVE_ID` to recover an archived skill.
-Restoring a version protects it from another automatic archive.
+move. After moving the duplicate, Curator verifies the retained path and
+hash in the approved native catalogs. It then rechecks the publication receipt
+and snapshot, grant, protection, usage and outstanding problems before
+completing the archive. If a check fails it moves the package
+back when the original path is free. Use `learning.py restore PROJECT ARCHIVE_ID`
+to recover an archived skill, including a prepared move interrupted after
+the rename. Returning the same version protects it from another automatic
+archive even when the final restore record was interrupted.
 
 The following controls default to `true` in continuous learning. `track_reuse_after_patch`
 enables the version-bound metrics. `detect_regressions` enables the field-evidence

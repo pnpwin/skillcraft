@@ -535,11 +535,16 @@ flowchart TD
     AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]
     REUSE -->|New evidence| QUEUE
     REUSE -->|Protected regression| MAINTAIN["Recheck approval, hashes and pins before rollback"]
-    AUDIT -->|Eligible unused skill and ab_before_apply true| MERGE["Compare both roles on approved training inputs at least three times"]
+    AUDIT -->|Curator enabled| LIBRARY_CHECK{"Unused automatic publication, checked alternative, no open problem, grants and A/B enabled?"}
+    LIBRARY_CHECK -->|No| LIBRARY_REPORT["Report coverage, conflict or recommendation"]
+    LIBRARY_CHECK -->|Yes| MERGE["Compare both roles on approved training inputs at least three times"]
     MERGE -->|Complete training loss| ALT["Consider one independent alternate replacement"]
     MERGE -->|Pass| HELD["Test quality and selection on both holdouts"]
     ALT -->|Training passes| HELD
     HELD -->|All checks pass| ARCHIVE["Recheck evidence, pins, archive protection and approval before reversible archival"]
+    ARCHIVE -->|Moved| KEPT_CATALOG{"Native catalogs confirm the retained skill?"}
+    KEPT_CATALOG -->|Yes| LIBRARY_REPORT
+    KEPT_CATALOG -->|No| RETURN_SKILL["Return the original package if the source path is free"]
     CHOOSE -->|Personal| OWNER_CHECK
     COVERAGE -->|Personal skill| OWNER_CHECK{"Both scopes allow background work, current version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
