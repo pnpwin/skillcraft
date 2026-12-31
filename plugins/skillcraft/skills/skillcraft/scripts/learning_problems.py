@@ -63,22 +63,13 @@ def _known(db, scope):
         'SELECT problem_id,record FROM learning_problems WHERE scope_id=?', (scope,))}
 
 
-def _current(db, config, scope, known):
-    """Only an enrolled current tree can support a new or changed problem."""
-    from scripts.learning_scheduler_registry import Inspection
-
-    recheck = db.check if isinstance(db, Inspection) else None
-    names = {p['name'] for p in known.values()}
-    names.update(r[0] for r in db.execute('SELECT DISTINCT skill FROM outcome_reads'))
-    selected = {k: v for k, v in config.get('skills', {}).items() if k in names}
-    local = dict(config, skills=selected)
-    targets = dict(learning.approved_skill_sources(local, recheck=recheck))
+def _snapshot(config, recheck):
+    """The sources and exposure windows consulted outside the journal."""
+    targets = dict(learning.approved_skill_sources(config, recheck=recheck))
     if not targets:
-        return {}, {}
+        return {}, []
     candidates = (learning.staged_candidates(config['state'], limit=None, publication_times=True, recheck=recheck)
                   if config.get('state') else [])
-    turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
-    compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True)
     revisions = revision_groups(candidates)
     # Older scheduled promotions have no staged candidate. Read an
     # unambiguous, catalog-verified exchange without recovering files.
@@ -89,14 +80,32 @@ def _current(db, config, scope, known):
             events = group['events']
             if len(events) == 1 and events[0]['event_id'].startswith('legacy:'):
                 legacy[group['target'], events[0]['after_hash']] = events[0]['before_hash']
-    problems, live = {}, {}
+    live = {}
     for name, (path, version) in targets.items():
         source = _digest(path)
-        live[source] = version
         history = revisions.get((source, name), [])
         edge = _periods(history).get(version) if history else None
         before = (edge[0]['source_hash'] if edge and (not edge[2] or edge[2][1] == float('inf'))
                   else legacy.get((path, version)))
+        live[source] = name, version, before, edge[1:] if edge else bool(history)
+    return live, candidates
+
+
+def _current(db, config, scope, known):
+    """Only an enrolled current tree can support a new or changed problem."""
+    from scripts.learning_scheduler_registry import Inspection
+
+    recheck = db.check if isinstance(db, Inspection) else None
+    names = {p['name'] for p in known.values()}
+    names.update(r[0] for r in db.execute('SELECT DISTINCT skill FROM outcome_reads'))
+    local = dict(config, skills={k: v for k, v in config.get('skills', {}).items() if k in names})
+    live, candidates = _snapshot(local, recheck)
+    if not live:
+        return {}, {}
+    turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
+    compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True)
+    problems = {}
+    for source, (name, version, before, _) in live.items():
         result = compare(name, version, before)
         facts = result.get('evidence')
         if not facts:
@@ -126,11 +135,16 @@ def _projection(db, config, now):
         source = old['source_id']
         if key in current or source not in live:
             continue
-        if live[source] != old['version'] and old['state'] != 'withdrawn':
-            current[key] = dict(old, state='superseded', risk=False, missing=['verified_repair'])
-        else:
-            current[key] = dict(old, state='withdrawn', risk=False, basis=[], signals=[], evidence=[],
-                                evidence_hash=_digest([]), missing=['current_evidence'])
+        _, version, before, _ = live[source]
+        changed_tree = version != old['version']
+        superseded = changed_tree and old['state'] != 'withdrawn'
+        # Preserve the transition log, not primary references from a period
+        # we can no longer validate. A returning tree has a new predecessor.
+        previous = old['previous_version'] if changed_tree else before
+        current[key] = dict(old, state='superseded' if superseded else 'withdrawn',
+                            previous_version=previous, risk=False, basis=[], signals=[], evidence=[],
+                            evidence_hash=_digest(previous, []),
+                            missing=['verified_repair'] if superseded else ['current_evidence'])
     changes, items = [], []
     for key, item in sorted(current.items()):
         prior = known.get(key, {})
@@ -140,7 +154,7 @@ def _projection(db, config, now):
         if prior != item:
             changes.append((item, change))
         items.append(dict(item, age_seconds=max(0, now - item['opened_at']), persisted=prior == item))
-    return {'status': 'ok', 'problems': items}, changes
+    return {'status': 'ok', 'problems': items}, changes, live
 
 
 def status(db, config, *, now=None):
@@ -180,10 +194,13 @@ def reconcile(db, config, *, reader=None, now=None):
     if reader is None:
         reader = worker_reader(config, db, background=True)
     before = reader.execute('PRAGMA data_version').fetchone()[0]
-    report, changes = _projection(reader, config, int(time.time() if now is None else now))
+    report, changes, live = _projection(reader, config, int(time.time() if now is None else now))
     if not changes:
         return report
-    # Hashing and reading the source trees happen outside the writer slot.
+    # Recheck just the affected trees and publication windows at the write.
+    expected = {p['source_id']: live[p['source_id']] for p, _ in changes}
+    names = {entry[0] for entry in expected.values()}
+    local = dict(config, skills={k: v for k, v in config['skills'].items() if k in names})
     own = not db.in_transaction
     if own:
         reader.begin_immediate()
@@ -193,6 +210,10 @@ def reconcile(db, config, *, reader=None, now=None):
         db.execute('SAVEPOINT problem_sync')
         try:
             _save(reader, changes)
+            if _snapshot(local, reader.check)[0] != expected:
+                db.execute('ROLLBACK TO problem_sync')
+                db.execute('RELEASE problem_sync')
+                return {'status': 'deferred', 'problems': []}
             reader.check()
             db.execute('RELEASE problem_sync')
         except BaseException:

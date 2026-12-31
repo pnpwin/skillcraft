@@ -667,6 +667,11 @@ The journal keeps state changes and evidence hashes separately.
 - `superseded` means the active version changed. A manual edit alone cannot
   establish that a problem was fixed.
 
+When a version changes or the evidence is withdrawn, the journal retains the
+transition history and clears primary references from the inactive record.
+A returning version uses its latest eligible predecessor even before a new
+verdict arrives. An overlapping source or journal change can defer the write.
+
 Check `basis`, `missing`, `revision` and `age_seconds`. Age starts with the
 first saved observation of the problem. A status read may show a more recent
 projection with `persisted: false`. It never saves the projection, starts

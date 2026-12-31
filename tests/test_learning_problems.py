@@ -248,6 +248,64 @@ class ProblemTests(FollowupFixture):
         self.assertEqual(row['previous_version'], old)
         self.assertFalse((self.state / 'publications').exists())
 
+    def test_return_without_fresh_evidence_uses_the_current_predecessor(self):
+        a = self.publish()['source_hash']
+        b = tree_hash(self.skill)
+        self.verdict(self.turn('early-b'), 'failure', proof='d' * 64)
+        first = self.one('confirmed', write=True)
+        self.assertEqual(first['previous_version'], a)
+        c = '3' * 64
+        from scripts.learning_journal import _digest
+        candidates = [dict(kind='revision', name='ledger', source_id=_digest(str(self.skill)),
+                           status='applied_checked', source_hash=before, candidate_hash=after,
+                           publication_ms=[stamp, stamp + 1])
+                      for before, after, stamp in ((a, b, 10), (b, c, 20), (c, b, 30))]
+        with patch.object(learning, 'staged_candidates', return_value=candidates):
+            row = self.one('withdrawn', write=True)
+            self.assertEqual(row['problem_id'], first['problem_id'])
+            self.assertEqual(row['previous_version'], c)
+            self.assertEqual(row['evidence'], [])
+            self.assertEqual(self.one('withdrawn'), row)
+
+    def test_superseded_keeps_transitions_without_retaining_erased_facts(self):
+        self.verdict(self.turn('direct'), 'failure', proof='b' * 64)
+        first = self.one('confirmed', write=True)
+        self.manifest.write_text(self.manifest.read_text() + 'Owner change.\n')
+        self.one('superseded', write=True)
+        with learning.connection(self.config) as db:
+            db.execute('DELETE FROM observations')
+            db.execute('DELETE FROM messages')
+            db.commit()
+        self.assertEqual(self.one('superseded')['evidence'], [])
+        self.one('superseded', write=True)
+        with learning.connection(self.config) as db:
+            stored = json.loads(db.execute('SELECT record FROM learning_problems').fetchone()[0])
+            self.assertEqual(stored['evidence'], [])
+            self.assertNotIn(first['evidence'][0]['attempt_id'], json.dumps(stored))
+            self.assertEqual([r[0] for r in db.execute(
+                'SELECT state FROM learning_problem_events ORDER BY revision')], ['confirmed', 'superseded'])
+
+    def test_owner_edit_during_sync_defers_the_former_version(self):
+        self.verdict(self.turn('direct'), 'failure', proof='c' * 64)
+        self.assertFalse(self.one('confirmed')['persisted'])
+        from scripts import learning_problems
+
+        project = learning_problems._projection
+
+        def edit(*args):
+            result = project(*args)
+            self.manifest.write_text(self.manifest.read_text() + 'Changed during sync.\n')
+            return result
+
+        with learning.connection(self.config) as db, patch.object(learning_problems, '_projection', edit):
+            report = learning_problems.reconcile(db, self.config)
+            self.assertEqual(report, {'status': 'deferred', 'problems': []})
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM sqlite_master "
+                                        "WHERE name='learning_problems'").fetchone()[0], 0)
+        self.assertEqual(self.history(write=True)['problems'], [])
+
+
     def test_manual_edit_supersedes_a_reason_without_claiming_repair(self):
         self.verdict(self.turn('current'), 'failure', proof='a' * 64)
         initial = self.one('confirmed', write=True)
