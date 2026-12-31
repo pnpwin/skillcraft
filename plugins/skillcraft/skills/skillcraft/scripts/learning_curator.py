@@ -293,7 +293,7 @@ def _automatic_publication(item, state, path, live_hash):
     return window[1], matches
 
 
-def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
+def _candidate_provenance(root: Path, state_dir: Path | None, *, moved=None) -> list[dict]:
     if state_dir is None:
         try:
             from scripts import learning
@@ -332,12 +332,17 @@ def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
             continue
         if target_path != source_path or package.name != item.get("name"):
             continue
+        # A prepared archive keeps its original publication identity. Only
+        # the location to verify its current bytes changes during the move.
+        if moved is not None and package != moved[0]:
+            continue
+        current = moved[1] if moved is not None else package
         expected_hash = item.get("candidate_hash")
         publication = item.get("publication") if isinstance(item.get("publication"), dict) else {}
         catalog = item.get("catalog") if isinstance(item.get("catalog"), dict) else {}
         try:
             from scripts.utils import tree_hash
-            current_hash = tree_hash(package) if package.is_dir() and not package.is_symlink() else None
+            current_hash = tree_hash(current) if current.is_dir() and not current.is_symlink() else None
         except (OSError, ValueError, RuntimeError):
             current_hash = None
         confirmed_ms, snapshot_ok = _automatic_publication(item, Path(state_dir), str(package), current_hash)
@@ -651,6 +656,8 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
                 check_destination()
                 if verify_replacement is not None:
                     entry["verification"]["catalog"] = verify_replacement()
+                    if _candidate_provenance(root, state_dir, moved=(package, target)) != owned:
+                        raise ValueError("curator_archive_publication_changed")
                     if _protected_from_archive(_archive_protection_policy(root), skill):
                         raise ValueError("curator_protected_from_archive")
                     check_destination()

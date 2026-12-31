@@ -827,7 +827,9 @@ Markdown section. A checked first pass must coincide with an instruction-use
 receipt covering that procedure on the same live attempt, source and version
 after publication. A different successful task cannot supply the receipt's
 timing or source. Partial overlap
-or different activation metadata produces a recommendation.
+or different activation metadata produces a recommendation. Curator skips
+comparisons for a package that would take an approved dataset or fixture
+away from its configured path, including inputs for another skill.
 
 Before either automatic action, Curator requires `ab_before_apply: true` and approved independent train and
 holdout cases for both skills. Each split needs deterministic quality checks and
@@ -849,8 +851,9 @@ usage. The archive entry binds the two package hashes to the approved inputs and
 the evaluation report hashes. Curator moves the archived package as a whole,
 verifies its bytes and modes, and checks the retained package again around the
 move. After moving the duplicate, Curator verifies the retained path and
-hash in the approved native catalogs. It then rechecks the grant, protection,
-usage and outstanding problems before completing the archive. If a check fails it moves the package
+hash in the approved native catalogs. It then rechecks the publication receipt
+and snapshot, grant, protection, usage and outstanding problems before
+completing the archive. If a check fails it moves the package
 back when the original path is free. Use `learning.py restore PROJECT ARCHIVE_ID`
 to recover an archived skill, including a prepared move interrupted after
 the rename. Returning the same version protects it from another automatic

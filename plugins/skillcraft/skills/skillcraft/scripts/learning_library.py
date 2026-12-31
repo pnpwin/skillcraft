@@ -185,6 +185,19 @@ def _archive_blockers(item, replacement, days, now, restored, db, passes, instru
     return blockers
 
 
+def _approved_input_directories(config):
+    """Keep approved datasets and fixtures at their original project paths."""
+    paths = set()
+    for splits in (config.get('automation_inputs') or {}).get('cases', {}).values():
+        for case in splits.values():
+            paths.add(case['path'])
+            paths.update(case.get('fixtures', {}))
+    for entry in (config.get('approval') or {}).values():
+        paths.update(d['path'] for d in entry.get('datasets', {}).values())
+        paths.update(f['path'] for f in entry.get('fixtures', []))
+    return {parent for path in paths for parent in Path(path).parents}
+
+
 def _inventory(config, db, now, *, moved=None):
     root, state = config['root'], config['state']
     report = curator.report(root=root, state_dir=state)
@@ -210,6 +223,7 @@ def _inventory(config, db, now, *, moved=None):
     report['policy']['automatic_archival'] = _policy_allows_archive(config) and observation['status'] == 'observed'
     report['observed_turns'] = stats.get('observed_turns', 0)
     report['recommendations'] = recommendations
+    inputs = _approved_input_directories(config)
     for item in report['inventory']:
         settings = config.get('skills', {}).get(item['name'], {})
         item['selected_for_learning'] = (item['selected_for_learning']
@@ -252,6 +266,9 @@ def _inventory(config, db, now, *, moved=None):
         if settings.get('protect_from_archive') is True and 'protected_from_archive' not in item['archive_blockers']:
             item['archive_eligible'] = False
             item['archive_blockers'].append('protected_from_archive')
+        if Path(item['source']) in inputs and 'contains_approved_evaluation_input' not in item['archive_blockers']:
+            item['archive_eligible'] = False
+            item['archive_blockers'].append('contains_approved_evaluation_input')
         item['usage_reasons'] = reasons
     return report, passes
 

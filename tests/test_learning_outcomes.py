@@ -886,6 +886,52 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual(1, len(self.maintain()['automatic_archives']))
         self.catalog.return_value.assert_called_once()
 
+    def test_withdrawing_publication_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+
+        def revoke():
+            record = json.loads(self.record.read_text())
+            record['publication']['active'] = False
+            write_json(self.record, record)
+
+        self.during_catalog(revoke)
+
+    def test_changed_publication_snapshot_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        snapshot = Path(json.loads(self.record.read_text())['publication']['after_path'])
+        self.during_catalog(lambda: (snapshot / 'SKILL.md').write_text('Snapshot changed.'))
+
+    def test_package_containing_an_approved_dataset_stops_before_comparison(self):
+        self.allow_pair()
+        cases = self.config['automation']['cases'][self.original.name]
+        payload = (self.root / cases['train']).read_bytes()
+        for package in self.original, self.replacement:
+            (package / 'evals').mkdir()
+            (package / 'evals' / 'training.json').write_bytes(payload)
+        self.record_publication()
+        version = tree_hash(self.replacement)
+        self.checked(self.bound_turn('updated', version, self.replacement.name), version, self.replacement.name)
+        cases['train'] = f'{self.source}/evals/training.json'
+        self.config['automation_inputs'] = automation_approval(self.config)
+        report = self.recommend_only()
+        original = next(row for row in report['inventory'] if row['source'] == self.source)
+        self.assertIn('contains_approved_evaluation_input', original['archive_blockers'])
+        self.catalog.assert_not_called()
+
+    def test_approved_inputs_for_other_skills_also_protect_the_path(self):
+        self.allow_pair()
+        self.config['automation']['ab_before_apply'] = False
+        for field, data in (
+            ('approval', {'other': {'datasets': {'train': {'path': f'{self.source}/SKILL.md'}}}}),
+            ('approval', {'other': {'fixtures': [{'path': f'{self.source}/SKILL.md'}]}}),
+            ('automation_inputs', {'cases': {'other': {'holdout': {
+                'path': 'cases/holdout.json', 'fixtures': {f'{self.source}/SKILL.md': 'verified'}}}}}),
+        ):
+            with self.subTest(section=field, approved=data), patch.dict(self.config, {field: data}):
+                report = self.recommend_only()
+                original = next(row for row in report['inventory'] if row['source'] == self.source)
+                self.assertIn('contains_approved_evaluation_input', original['archive_blockers'])
+
     def test_no_background_comparisons_or_archival_when_ab_is_off(self):
         self.approve(self.original, self.replacement)
         self.policy.update(archive_unused_after_days=1, merge_covered_skills=True)
