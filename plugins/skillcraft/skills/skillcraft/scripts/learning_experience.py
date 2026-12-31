@@ -68,7 +68,7 @@ def _witness(family, cohort):
     return family + sha256(json.dumps(groups).encode()).hexdigest()
 
 
-def enqueue(db, config, *, after_id, source_ids=(), reader=None):
+def enqueue(db, config, *, after_id, source_ids=(), reader=None, deliveries=None):
     """Schedule new verified cohorts without calling a model in a native hook."""
     automation = config.get('automation') or {}
     if (config.get('automation_needs_approval') or automation.get('reflect') is not True
@@ -84,7 +84,7 @@ def enqueue(db, config, *, after_id, source_ids=(), reader=None):
     ).fetchone():
         return False
 
-    from scripts.learning_after_turn import ensure_schema
+    from scripts.learning_after_turn import ensure_schema, record_delivery
 
     ensure_schema(reader)
     stamp = _stamp()
@@ -108,6 +108,8 @@ def enqueue(db, config, *, after_id, source_ids=(), reader=None):
         row_ids = _ids(cohort)
         first = reader.execute('SELECT harness,session,turn FROM observations WHERE id=?', (row_ids[0],)).fetchone()
         if pending:
+            if deliveries is not None:
+                deliveries.setdefault(pending['id'], 'pending')
             if source_ids and max(row_ids) <= max(json.loads(pending['row_ids'])):
                 continue
             updated = reader.execute(
@@ -123,6 +125,7 @@ def enqueue(db, config, *, after_id, source_ids=(), reader=None):
             "VALUES(?,?,?,?,?,?,'pending',?,?)",
             (witness, topic, json.dumps(row_ids), first['harness'], first['session'], first['turn'], stamp, stamp),
         )
+        record_delivery(reader, deliveries, witness, inserted)
         if inserted.rowcount:
             from scripts import learning_timing_store as timing
             timing.queued(db, 'after', inserted.lastrowid)

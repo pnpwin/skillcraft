@@ -84,7 +84,17 @@ def witness_key(row):
     value = [row['kind'], str(row['topic'] or '').casefold().strip(), row['skill'], authority,
              prompt_identity, feedback_identity, proof_identity]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
-def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None, reader=None):
+def record_delivery(db, deliveries, witness, inserted):
+    """Keep the original state of each attempted job for a periodic report."""
+    if deliveries is None:
+        return
+    if inserted.rowcount:
+        deliveries[inserted.lastrowid] = None
+    elif row := db.execute('SELECT id,status FROM after_turn_queue WHERE witness=?', (witness,)).fetchone():
+        deliveries.setdefault(row['id'], row['status'])
+
+
+def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None, reader=None, deliveries=None):
     """Queue newly created eligible observations; callers own the journal transaction."""
     from scripts.learning_reflection import early_evidence
 
@@ -112,8 +122,9 @@ def enqueue_observations(db, rows, *, allowed_hermes_turns=None, now=None, reade
                 "VALUES(?,?,?,?,?,?,'pending',?,?)",
                 (witness, row['topic'], json.dumps([int(row['id'])]), row['harness'], row['session'],
                  trigger_turn, stamp, stamp),
-            ).rowcount
-            if inserted:
+            )
+            record_delivery(reader, deliveries, witness, inserted)
+            if inserted.rowcount:
                 from scripts import learning_timing_store as timing
                 queued.append(reader.execute('SELECT * FROM after_turn_queue WHERE witness=?', (witness,)).fetchone())
                 timing.queued(db, 'after', queued[-1]['id'])

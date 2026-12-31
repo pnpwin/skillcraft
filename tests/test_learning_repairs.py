@@ -65,6 +65,116 @@ class RepairTests(FollowupFixture):
     def run_item(self, job):
         return learning_batch.run_batch(self.config, self.db, after_turn_id=job['id'], update=self.fail)
 
+    def other_feedback(self, session='calendar'):
+        write_observation(self.db, 'codex', session, 'first', 'label', 'correction', session, session,
+                          excerpt='Sort the reports by date.', bindings={'ledger': tree_hash(self.skill)},
+                          details={'prompt': 'Order the reports.', 'answer': 'By name.', 'review_turn': 'fix',
+                                   'check': {'type': 'contains', 'value': 'date'}})
+        return self.db.execute('SELECT * FROM observations WHERE session=?', (session,)).fetchone()
+
+    def test_deferred_repair_does_not_hide_an_ordinary_delivery(self):
+        from pathlib import Path
+        from scripts import learning_periodic_schedule as schedule
+
+        self.fact('checked', 'failure')
+        ordinary = self.other_feedback()
+        review_id = schedule.prepare(self.db, self.config, force=True)['id']
+        schedule.mark_running(self.db, review_id)
+        report = self.review(review_id)
+        schedule.mark_handled(self.db, review_id, self.config, report)
+        job, = self.pending()
+        self.assertEqual(json.loads(job['row_ids']), [ordinary['id']])
+        item, = report['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['reason'], 'needs_instruction_or_verified_repair')
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (1, 0))
+        self.assertEqual((queue['status'], queue['repair_status']), ('enqueued', 'deferred'))
+        html = Path(report['report_html']).read_text()
+        self.assertIn('(1 enqueued, 0 duplicates)', html)
+        self.assertIn('Repair deferred · needs_instruction_or_verified_repair', html)
+        public = schedule.status(self.db, self.config)['last_review']['reflect_queue']
+        self.assertEqual((public['enqueued'], public['duplicates']), (1, 0))
+        self.assertFalse(self.review(review_id + 1)['items'])
+
+    def test_grouped_feedback_is_one_delivery_without_a_false_duplicate(self):
+        self.repeated()
+        item, = self.review()['items']
+        queue = item['reflect_queue']
+        job, = self.pending()
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual((queue['eligible'], queue['enqueued'], queue['duplicates']), (2, 1, 0))
+
+    def test_ordinary_and_grouped_feedback_count_distinct_jobs(self):
+        self.repeated()
+        self.other_feedback()
+        item, = self.review()['items']
+        self.assertEqual(len(self.pending()), 2)
+        queue = item['reflect_queue']
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (2, 0))
+        self.other_feedback('second-calendar')
+        item, = self.review(2)['items']
+        self.assertEqual(len(self.pending()), 3)
+        later = item['reflect_queue']
+        self.assertEqual((later['enqueued'], later['duplicates']), (1, 2))
+
+    def test_adopting_two_prequeued_corrections_counts_one_existing_job(self):
+        rows = self.repeated()
+        jobs = learning_after_turn.enqueue_observations(self.db, rows)
+        item, = self.review()['items']
+        job, = self.pending()
+        self.assertEqual(job['id'], jobs[0]['id'])
+        queue = item['reflect_queue']
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (0, 1))
+
+    def test_resumed_repair_outside_the_latest_feedback_counts_as_new_work(self):
+        rows = self.repeated()
+        self.review()
+        job, = self.pending()
+        self.db.execute("UPDATE observations SET kind='success' WHERE id=?", (rows[1]['id'],))
+        self.db.commit()
+        learning_problems.reconcile(self.db, self.config)
+        self.assertFalse(self.pending())
+        self.db.execute("UPDATE observations SET kind='correction' WHERE id=?", (rows[1]['id'],))
+        for index in range(24):
+            self.other_feedback(f'calendar-{index}')
+        self.db.commit()
+        item, = self.review(2)['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual(len(self.pending()), 25)
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (25, 0))
+
+    def test_refreshed_binding_keeps_a_job_that_was_pending_before_reconciliation(self):
+        self.repeated()
+        self.review()
+        job, = self.pending()
+        self.fact('third', teach=False)
+        self.other_feedback()
+        self.db.commit()
+        item, = self.review(2)['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual(len(self.pending()), 2)
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (1, 1))
+
+    def test_resuming_the_same_review_keeps_the_original_queue_counts(self):
+        self.repeated()
+        self.review()
+        job, = self.pending()
+        self.fact('third', teach=False)
+        self.other_feedback()
+        self.db.commit()
+        with patch.object(learning_periodic, '_review_evidence', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.review(2)
+        self.db.rollback()
+        self.assertFalse(self.pending())
+        item, = self.review(2)['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual(len(self.pending()), 2)
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (1, 1))
+
     def test_one_queue_item_owns_two_distinct_corrections_and_replay(self):
         rows = self.repeated()
         entry, = self.review()['items']

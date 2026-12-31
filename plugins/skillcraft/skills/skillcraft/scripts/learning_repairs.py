@@ -91,6 +91,15 @@ def _job(db, problem):
             AND (queue_id IS NOT NULL OR batch_item_id IS NOT NULL)""", _key(problem)).fetchone()
 
 
+def queue_states(db, problem_ids):
+    """Snapshot only the selected problems' jobs before review can retire or resume them."""
+    if not problem_ids or not _table(db):
+        return []
+    return [list(row) for row in db.execute("""SELECT q.id,q.status FROM learning_repair_jobs j
+        JOIN after_turn_queue q ON q.id=j.queue_id
+        WHERE j.problem_id IN (SELECT value FROM json_each(?)) ORDER BY q.id""", (json.dumps(problem_ids),))]
+
+
 def blocked(config, problem):
     from scripts.learning import skill_source
     from scripts.learning_curator import pinned_source

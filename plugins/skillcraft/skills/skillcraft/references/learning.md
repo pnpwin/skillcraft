@@ -1074,6 +1074,18 @@ The [problem overview](continuous-outcomes.md#following-a-repair) in that
 report links the original version to its job, decision, published repair
 and subsequent checks. Inspect the waiting list for unmet requirements.
 
+When an evidence review also handles a confirmed problem,
+`reflect_queue.eligible` counts eligible feedback observations. The delivery
+counters count distinct active jobs after grouping the evidence.
+Two new corrections combined into one job count as one
+`enqueued` and zero `duplicates`. A suspended job that resumes counts as
+enqueued. A job that was already pending at the start of the review counts
+once as a duplicate. The review keeps the selected repairs' initial queue IDs
+and states in its local cohort so a restart uses the same starting point.
+An ordinary delivery can proceed while a repair waits for
+evidence. In that case `repair_status` and `reason` describe the repair
+separately from the overall queue status.
+
 ### Learning when to select a skill
 
 New automatic enrollments enable `automation.continuous_learning.optimize_description`
