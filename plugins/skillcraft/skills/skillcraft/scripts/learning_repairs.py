@@ -63,14 +63,34 @@ def optimizer_attempt(config, db, entry, attempt, run):
         return result
 
 
+def _support(facts):
+    return [f for f in facts if f['role'] == 'current'
+            and f['basis'] in ('independently_checked_failure', 'repeated_problem')]
+
+
 def _primary(db, problem):
-    support = [f for f in problem['evidence'] if f['role'] == 'current'
-               and f['basis'] in ('independently_checked_failure', 'repeated_problem')]
-    return observation_ids(db, problem['name'], problem['version'], support)
+    return observation_ids(db, problem['name'], problem['version'], _support(problem['evidence']))
 
 
-def observation_ids(db, name, version, support, *, withheld=False):
+def repair_exclusions(db, name, version, result, *, recurring):
+    """Reserve shared feedback once for all consumers, including a resumed ordinary plan."""
+    held, copies = _observation_links(db, name, version, result.get('withheld', ()))
+    if recurring and result['risk']:
+        # A confirmed recurrence owns its primary feedback. A duplicate
+        # on another profile is neither fresh ordinary work nor a new owner.
+        _, claimed = _observation_links(db, name, version, _support(result.get('evidence', ())))
+        copies.update(claimed)
+    return sorted(held | copies)
+
+
+def observation_ids(db, name, version, support):
+    primary, _ = _observation_links(db, name, version, support)
+    return primary
+
+
+def _observation_links(db, name, version, support):
     ids = {i for fact in support for i in fact['observation_ids']}
+    copies = set()
     mirrors = {f['attempt_id']: f['verdicts'] for f in support if f['client'] == 'hermes' and f['profile_id']}
     if mirrors:
         from scripts.learning_observations import hermes_attempts
@@ -78,10 +98,12 @@ def observation_ids(db, name, version, support, *, withheld=False):
         for i, kind, details in db.execute("""SELECT id,kind,details
                 FROM observations WHERE harness='hermes' AND skill=? AND version=? AND json_valid(details)
                 AND kind IN ('failure','correction','success')""", (name, version)):
-            links = hermes_attempts(json.loads(details), include_copies=withheld)
-            if any(kind in mirrors.get(attempt, ()) for attempt in links):
+            links = hermes_attempts(json.loads(details))
+            if kind in mirrors.get(next(links, None), ()):
                 ids.add(i)
-    return ids
+            elif any(kind in mirrors.get(attempt, ()) for attempt in links):
+                copies.add(i)
+    return ids, copies - ids
 
 
 def _key(problem):

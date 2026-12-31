@@ -492,7 +492,7 @@ class _Period:
             # can use identical session and turn names for different evidence.
             from scripts.learning_observations import hermes_attempts
 
-            links = hermes_attempts(_mapping(row['details']), include_copies=True)
+            links = hermes_attempts(_mapping(row['details']))
             known = [self.mirrors[key] for key in links if key in self.mirrors]
             if known:
                 return any(known)

@@ -1215,13 +1215,13 @@ def with_hermes_note(db, row):
     return row
 
 
-def hermes_attempts(details, *, include_copies=False):
+def hermes_attempts(details):
     """Only the primary attempt owns a correction. All exact copies can exclude it."""
     if not isinstance(details, dict) or not isinstance(details.get('hermes_attempt'), str):
         return
     yield details['hermes_attempt']
     copies = details.get('hermes_period_copies')
-    if include_copies and isinstance(copies, list):
+    if isinstance(copies, list):
         yield from (key for key in copies if isinstance(key, str))
 
 

@@ -1076,8 +1076,15 @@ class JournalTest(unittest.TestCase):
             facts = [dict(observation_ids=[], client='hermes', profile_id=later['profile_id'],
                           attempt_id=later['id'], verdicts=['correction'])]
             self.assertFalse(learning_repairs.observation_ids(db, 'one', version, facts))
-            blocked = learning_repairs.observation_ids(db, 'one', version, facts, withheld=True)
+            blocked = learning_repairs.repair_exclusions(db, 'one', version, dict(withheld=facts), recurring=False)
             self.assertEqual(len(blocked), 1)
+            facts[0].update(role='current', basis='repeated_problem')
+            confirmed = dict(evidence=facts, risk=True)
+            self.assertEqual(learning_repairs.repair_exclusions(db, 'one', version, confirmed, recurring=True), blocked)
+            self.assertFalse(learning_repairs.repair_exclusions(db, 'one', version, confirmed, recurring=False))
+            facts[0]['basis'] = 'linked_signal'
+            self.assertFalse(learning_repairs.repair_exclusions(db, 'one', version, confirmed, recurring=True))
+            self.assertFalse(learning_repairs.observation_ids(db, 'one', version, facts))
             reserved = learning_repairs.periodic_withheld(db, [dict(withheld_observation_ids=blocked)])
             self.assertFalse(learning_periodic._evidence(db, self.config, 'one', version, reserved=reserved))
 
