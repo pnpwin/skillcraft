@@ -319,28 +319,22 @@ def _attempts(db, config, *, sources=None, turns=None):
     return attempts, loaded, coverage
 
 
-def checked_instruction(db, config, name, version, instruction):
-    """Require a grounded match and a checked first pass on the very same task."""
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_lessons'").fetchone():
+def checked_instruction(db, name, version, instruction, passes, after_ms):
+    """Match the exact live attempt already verified for this source and period."""
+    if not passes or not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_lessons'").fetchone():
         return False
     matches = db.execute('''
-        SELECT DISTINCT o.harness,o.session,o.turn
+        SELECT DISTINCT a.id
         FROM learning_lessons l, json_each(l.lesson, '$.inferred_instruction_use') i
         JOIN observations o ON o.id=json_extract(i.value,'$.source_id')
+        JOIN messages m ON m.harness=o.harness AND m.session=o.session AND m.turn=o.turn AND m.role='assistant'
+        JOIN outcome_attempts a ON a.answer_seq=m.seq AND a.origin='live'
         WHERE json_extract(i.value,'$.basis')='model_inference' AND o.kind='task'
           AND json_extract(i.value,'$.skill')=? AND json_extract(i.value,'$.version')=?
           AND json_extract(i.value,'$.instruction_sha256')=?
           AND o.id IN (SELECT value FROM json_each(l.source_rows))
-    ''', (name, version, sha256(instruction.encode()).hexdigest())).fetchall()
-    if not matches:
-        return False
-    attempts, _, _ = _attempts(db, config)
-    for row in matches:
-        task = attempts.get(_key(row))
-        if (task and task['verified'] and (task['name'], task['version']) == (name, version)
-                and task['verdicts'] == {'success'} and 'first_attempt' not in task):
-            return True
-    return False
+    ''', (name, version, sha256(instruction.encode()).hexdigest()))
+    return any(passes.get(row[0], after_ms) > after_ms for row in matches)
 
 
 def _stats():

@@ -824,7 +824,9 @@ a task that began after publication confirmation and the same
 activation metadata and supporting files. For a covered procedure, the replacement
 must start with the entire retiring procedure verbatim, followed by a separate
 Markdown section. A checked first pass must coincide with an instruction-use
-receipt covering that procedure on the same turn and version. Partial overlap
+receipt covering that procedure on the same live attempt, source and version
+after publication. A different successful task cannot supply the receipt's
+timing or source. Partial overlap
 or different activation metadata produces a recommendation.
 
 Before either automatic action, Curator requires `ab_before_apply: true` and approved independent train and
@@ -847,7 +849,8 @@ usage. The archive entry binds the two package hashes to the approved inputs and
 the evaluation report hashes. Curator moves the archived package as a whole,
 verifies its bytes and modes, and checks the retained package again around the
 move. After moving the duplicate, Curator verifies the retained path and
-hash in the approved native catalogs. If this fails it moves the package
+hash in the approved native catalogs. It then rechecks the grant, protection,
+usage and outstanding problems before completing the archive. If a check fails it moves the package
 back when the original path is free. Use `learning.py restore PROJECT ARCHIVE_ID`
 to recover an archived skill, including a prepared move interrupted after
 the rename. Returning the same version protects it from another automatic

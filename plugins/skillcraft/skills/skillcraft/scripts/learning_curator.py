@@ -651,6 +651,8 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
                 check_destination()
                 if verify_replacement is not None:
                     entry["verification"]["catalog"] = verify_replacement()
+                    if _protected_from_archive(_archive_protection_policy(root), skill):
+                        raise ValueError("curator_protected_from_archive")
                     check_destination()
             if (_package_hash(target), tree_modes(target)) != expected:
                 raise ValueError("curator_archive_version_changed")

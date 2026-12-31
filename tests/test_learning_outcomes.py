@@ -815,6 +815,77 @@ class PeriodicLibraryTests(JournalFixture):
         item, = [r for r in report['inventory'] if r['name'] == self.original.name]
         self.assertIn('use_on_other_or_unresolved_version', item['usage_reasons'])
 
+    def detach_full_pass(self):
+        changed = self.db.execute("""UPDATE outcome_reads SET source_id='other'
+            WHERE attempt IN (SELECT a.id FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
+                              WHERE m.session='full')""")
+        self.assertEqual(changed.rowcount, 1)
+
+    def test_partial_use_does_not_refresh_a_full_match_from_before_publication(self):
+        self.covered_pair()
+        changed = self.db.execute("""UPDATE outcome_attempts SET started_at_ms=1000,finished_at_ms=2000
+            WHERE answer_seq IN (SELECT seq FROM messages WHERE session='full' AND role='assistant')""")
+        self.assertEqual(changed.rowcount, 1)
+        self.recommend_only()
+
+    def test_partial_use_does_not_supply_the_source_of_an_unbound_full_match(self):
+        self.covered_pair()
+        self.detach_full_pass()
+        self.recommend_only()
+
+    def during_catalog(self, change):
+        expected = tree_hash(self.original), tree_modes(self.original)
+
+        def probe(path, **_):
+            self.assertFalse(self.original.exists())
+            change()
+            return {'path': str(path), 'hash': tree_hash(path)}
+
+        self.catalog.return_value.side_effect = probe
+        report = self.maintain()
+        self.catalog.return_value.assert_called_once()
+        self.assertEqual(report['automatic_archives'], [])
+        self.assertEqual(report['merge_evaluations'][0]['status'], 'blocked')
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), expected)
+        self.assertEqual(learning_curator._manifest(self.root)[1]['archives'], {})
+
+    def test_withdrawing_the_full_match_during_catalog_verification_restores_both_skills(self):
+        self.covered_pair()
+        self.during_catalog(self.detach_full_pass)
+
+    def test_late_problem_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        name, version = self.replacement.name, self.replacement_version
+
+        def correct():
+            self.checked(self.bound_turn('late', version, name), version, name, value='two', corrected=True)
+
+        self.during_catalog(correct)
+
+    def test_late_source_use_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        version = tree_hash(self.original)
+        self.during_catalog(lambda: self.turn('late', version, self.original.name))
+
+    def test_new_owner_protection_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        self.during_catalog(lambda: self.config['skills'][self.original.name].update(protect_from_archive=True))
+
+    def test_new_pause_during_catalog_verification_restores_both_skills(self):
+        self.allow_pair()
+        self.during_catalog(lambda: self.config['automation'].update(auto_apply=False))
+
+    def test_an_unrelated_load_during_catalog_verification_does_not_block_archival(self):
+        self.allow_pair()
+
+        def unrelated(path, **_):
+            self.turn('late', 'e' * 64, 'other')
+            return {'path': str(path), 'hash': tree_hash(path)}
+
+        self.catalog.return_value.side_effect = unrelated
+        self.assertEqual(1, len(self.maintain()['automatic_archives']))
+        self.catalog.return_value.assert_called_once()
+
     def test_no_background_comparisons_or_archival_when_ab_is_off(self):
         self.approve(self.original, self.replacement)
         self.policy.update(archive_unused_after_days=1, merge_covered_skills=True)
@@ -847,7 +918,7 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual(self.maintain()['automatic_archives'], [])
         self.assertEqual(tree_hash(self.original), entry['sha256'])
 
-    def test_consolidation_keeps_complete_checked_broader_skill_and_is_reversible(self):
+    def covered_pair(self):
         from scripts import learning_reflection, learning_task_review
 
         source = self.original / 'SKILL.md'
@@ -900,6 +971,10 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual(1, len(record_use('full', body)))
         self.assertEqual([], self.maintain()['merge_evaluations'])
         self.checked(full, version, name)
+        return version
+
+    def test_consolidation_keeps_complete_checked_broader_skill_and_is_reversible(self):
+        version = self.covered_pair()
         self.config['skills'][self.original.name]['protect_from_archive'] = True
         blocked = self.maintain()
         self.assertEqual([], blocked['consolidations'])

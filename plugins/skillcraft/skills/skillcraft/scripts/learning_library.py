@@ -130,23 +130,27 @@ def _observations(db, config, now):
 
     status, problems = _problem_history(db, config)
     if status != 'ok':
-        return {'status': status}, problems, {}, set()
+        return {'status': status}, problems, {}, set(), {}
     versions, measured, _ = _publication_summary(db, config, include_evidence=True)
+    passes = {}
     for key, tasks in measured.items():
-        dates = [a['started_at_ms'] for task in tasks.values() if not task['bad'] and task['family']
+        dates = {a['attempt_id']: a['started_at_ms']
+                 for task in tasks.values() if not task['bad'] and task['family']
                  for a, b in task['receipts'] if a is b and a['verified'] and a['ordinal'] == 1
                  and a['started_at_ms'] is not None and a['finished_at_ms'] is not None
-                 and a['started_at_ms'] <= a['finished_at_ms'] <= now * 1000]
+                 and a['started_at_ms'] <= a['finished_at_ms'] <= now * 1000}
         if dates:
-            versions[key]['last_checked_first_pass_ms'] = max(dates)
+            passes[key] = dates
+            versions[key]['last_checked_first_pass_ms'] = max(dates.values())
     # Include partial reads and older versions, even when the message binding
     # alone cannot attribute a result or the evidence has already been consumed.
     used = {r[0] for r in db.execute('SELECT skill FROM outcome_reads UNION SELECT skill FROM evidence')}
     count = sum(row['loaded_turns'] for row in versions.values())
-    return {'status': 'observed' if count else 'unobserved', 'bound_loads': count}, problems, versions, used
+    observation = {'status': 'observed' if count else 'unobserved', 'bound_loads': count}
+    return observation, problems, versions, used, passes
 
 
-def _archive_blockers(item, replacement, days, now, restored):
+def _archive_blockers(item, replacement, days, now, restored, db, passes, instruction):
     blockers = list(item['archive_blockers'])
     current = next((record for record in item['provenance']
                     if record['candidate_id'] in record['lineage_candidate_ids'][-1:]), {})
@@ -165,6 +169,10 @@ def _archive_blockers(item, replacement, days, now, restored):
         blockers.append('replacement_has_no_independent_first_pass_result')
     elif stamp is None or replacement['checked_outcome'].get('last_checked_first_pass_ms', 0) <= stamp:
         blockers.append('no_checked_replacement_use_after_publication')
+    elif instruction is not None:
+        key = replacement['name'], replacement['version']
+        if not checked_instruction(db, *key, instruction, passes.get(key), stamp):
+            blockers.append('no_checked_use_of_the_covered_procedure')
     for role in (item, replacement):
         if 'competing_catalog_name' in role['usage_reasons']:
             blockers.append('competing_catalog_name')
@@ -177,10 +185,17 @@ def _archive_blockers(item, replacement, days, now, restored):
     return blockers
 
 
-def _inventory(config, db, now):
+def _inventory(config, db, now, *, moved=None):
     root, state = config['root'], config['state']
     report = curator.report(root=root, state_dir=state)
-    observation, problems, checked, used = _observations(db, config, now)
+    if moved is not None:
+        # The approved package is temporarily absent from the live catalog.
+        # Its bytes and modes are checked in archive() before finalization.
+        if any(row['source'] == moved['source'] for row in report['inventory']):
+            raise ValueError('Curator source reappeared during catalog verification')
+        moved = dict(moved, archive_blockers=list(moved['archive_blockers']))
+        report['inventory'].append(moved)
+    observation, problems, checked, used, passes = _observations(db, config, now)
     report['observation'] = observation
     names = Counter(r['name'] for r in report['inventory'])
     stats = outcome_status(db, config)
@@ -201,12 +216,13 @@ def _inventory(config, db, now):
                                          and settings.get('source') == item['source']
                                          and 'linked_target' not in settings
                                          and item['name'] not in config.get('excluded_skills', ()))
-        try:
-            live = curator._inside_no_links(root, Path(item['source']))
-            item['version'] = curator._package_hash(live)
-            item['modes'] = tree_modes(live)
-        except (OSError, ValueError):
-            item['archive_blockers'].append('package_identity_unavailable')
+        if item is not moved:
+            try:
+                live = curator._inside_no_links(root, Path(item['source']))
+                item['version'] = curator._package_hash(live)
+                item['modes'] = tree_modes(live)
+            except (OSError, ValueError):
+                item['archive_blockers'].append('package_identity_unavailable')
         key = item['name'], item['version']
         source = _digest(str(root / item['source']))
         outcome = versions.get(key, {})
@@ -237,7 +253,7 @@ def _inventory(config, db, now):
             item['archive_eligible'] = False
             item['archive_blockers'].append('protected_from_archive')
         item['usage_reasons'] = reasons
-    return report
+    return report, passes
 
 
 def maintain(config, db, *, guard, now=None, directory=None):
@@ -249,7 +265,7 @@ def maintain(config, db, *, guard, now=None, directory=None):
                 'merge_evaluations': [], 'consolidations': [], 'policy': {'automatic_archival': False}}
     days = policy.get('archive_unused_after_days')
     now = time.time() if now is None else now
-    report = _inventory(config, db, now)
+    report, passes = _inventory(config, db, now)
     recommendations, eligible = report['recommendations'], defaultdict(list)
     # A restore can move the package back just before the manifest write is
     # interrupted. Its exact source and hash are already protected on return.
@@ -274,11 +290,8 @@ def maintain(config, db, *, guard, now=None, directory=None):
         else:
             directions = [(left, right), (right, left)]
         for item, replacement in directions:
-            blockers = _archive_blockers(item, replacement, days, now, restored)
-            if reason == 'covered_procedure':
-                instruction = _content(root, item)[2]
-                if not checked_instruction(db, config, replacement['name'], replacement['version'], instruction):
-                    blockers.append('no_checked_use_of_the_covered_procedure')
+            instruction = _content(root, item)[2] if reason == 'covered_procedure' else None
+            blockers = _archive_blockers(item, replacement, days, now, restored, db, passes, instruction)
             if blockers:
                 item.setdefault('automatic_archive_blockers', {})[replacement['source']] = blockers
             else:
@@ -324,7 +337,7 @@ def maintain(config, db, *, guard, now=None, directory=None):
                 if not evaluation.evaluate('holdout'):
                     attempt['status'] = 'holdout_failed'
                     break
-                entry = _commit(config, db, item, replacement, reason, evaluation, now)
+                entry = _commit(config, db, item, replacement, reason, evaluation, now, guard)
             except _EVALUATION_ERRORS as error:
                 _blocked(attempt, error)
                 break
@@ -373,26 +386,34 @@ def _retained_catalog(config, replacement, roles):
             'harnesses': sorted({name for options in checked for name in options})}
 
 
-def _commit(config, db, item, replacement, reason, evaluation, now):
+def _commit(config, db, item, replacement, reason, evaluation, now, guard):
     from scripts.learning_candidates import _candidate_lock
 
     root, state = config['root'], config['state']
     covered = reason == 'covered_procedure'
 
-    def check_now():
-        evaluation.guard()
-        latest = _inventory(config, db, now)
+    def check_now(*, moved=None):
+        # The original package is required for the evaluation input check.
+        # Once moved, reload policy and recheck current evidence for both roles.
+        if moved is None:
+            evaluation.guard()
+        else:
+            guard()
+        latest, passes = _inventory(config, db, now, moved=moved)
         selected = {i['source']: i for i in latest['inventory'] if i['selected_for_learning']}
         restored = {(e['source'], e['sha256']) for e in latest['archives'] if e.get('status') == 'restored'}
         policy = continuous_controls(config)
         if (not latest['policy']['automatic_archival']
+                or (covered and not policy.get('merge_covered_skills'))
                 or any(r['source'] not in selected for r in (item, replacement))
                 or _archive_blockers(selected[item['source']], selected[replacement['source']],
-                                     policy['archive_unused_after_days'], now, restored)):
+                                     policy['archive_unused_after_days'], now, restored, db, passes, instruction)):
             raise ValueError('Curator outcome evidence changed during evaluation')
-        if covered and not checked_instruction(db, config, replacement['name'], replacement['version'],
-                                               _content(root, item)[2]):
-            raise ValueError('Curator checked use of the covered procedure changed during evaluation')
+
+    def verify_after_move():
+        proof = _retained_catalog(config, replacement, evaluation.roles)
+        check_now(moved=item)
+        return proof
 
     with curator._mutation_lock(root), _candidate_lock(state.absolute()):
         verification = evaluation.verify_current()
@@ -406,10 +427,10 @@ def _commit(config, db, item, replacement, reason, evaluation, now):
             raise ValueError('Curator source was restored during evaluation')
         if (curator._package_hash(left), tree_modes(left)) != expected:
             raise ValueError('Curator source changed during evaluation')
+        instruction = _content(root, item)[2] if covered else None
         return curator.archive(root=root, skill=item['name'], source=item['source'], state_dir=state,
                                expected=expected, replacement=(replacement['source'], replacement['version']),
                                replacement_modes=replacement['modes'], verification=verification,
-                               guard=check_now,
-                               verify_replacement=lambda: _retained_catalog(config, replacement, evaluation.roles),
+                               guard=check_now, verify_replacement=verify_after_move,
                                reason=('procedure_in_checked_broader_skill' if covered
                                        else 'unused_exact_duplicate_with_checked_replacement'))
