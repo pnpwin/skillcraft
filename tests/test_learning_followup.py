@@ -20,6 +20,10 @@ class FollowupFixture(unittest.TestCase):
         self.home = self.enterContext(isolated_home())
         self.enterContext(patch.object(learning, 'wake'))
         self.enterContext(patch.object(learning, 'register_enrollment'))
+        # Comparisons bind their runner on first import. Patch it before
+        # a scheduled batch can import it under the temporary runtime mock.
+        self.enterContext(patch('scripts.learning_history_repeated.run_model',
+                                side_effect=AssertionError('unexpected repeated-task comparison')))
         self.enterContext(patch('scripts.runtime.run_model', side_effect=self.fail))
         self.project = self.home / 'work'
         self.skill = self.project / '.agents' / 'skills' / 'ledger'
