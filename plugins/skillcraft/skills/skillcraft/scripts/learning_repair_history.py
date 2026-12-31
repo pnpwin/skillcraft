@@ -118,7 +118,8 @@ def observe(repair, active, baseline):
             continue
         # A duplicate cannot replace the original witness merely because
         # SQLite or a mirrored journal enumerated its task first.
-        target = min(originals, key=lambda a: (not (a['verdicts'] & {'failure', 'correction'}), a['answer_seq']))
+        target = min(originals, key=lambda a: (not (a['verdicts'] & {'failure', 'correction'}),
+                                               not a.get('prior_witness'), a['answer_seq']))
         outcome = ('failure' if item['failed'] else 'correction' if item['corrected']
                    else 'retry' if item['bad'] else 'success')
         repair['evidence'].append(dict(sample, input_id=_digest(target['input']),

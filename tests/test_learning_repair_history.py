@@ -559,7 +559,7 @@ class RepairInputTests(RepairHistoryFixture):
     def queue(self, value='pear', alias='sorted'):
         self.checked('a', 'correction', value=value, alias=alias)
         self.checked('b', 'correction', value='filtered')
-        self.fixture.review(2)
+        self.outcomes = self.fixture.review(2)['items'][0]['outcomes']
         job, = self.fixture.pending()
         self.before = self.rows()
         return job
@@ -604,12 +604,33 @@ class RepairInputTests(RepairHistoryFixture):
         self.queue(alias=None)
         self.checked('copy', 'correction', value='pear', alias='sorted')
         self.assert_replay()
+        after = self.fixture.review(3)['items'][0]['outcomes']
+        self.assertEqual(after['signal_hash'], self.outcomes['signal_hash'])
+        self.assertEqual(after['active']['loaded_turns'], 3)
+        self.assertEqual(after['active']['measured_tasks'], 2)
 
     def test_previously_observed_literal_keeps_its_witness_after_normalization(self):
         self.checked('first', value='pear')
         before = self.repair('observed', write=True)
         self.checked('renamed', value='pear', alias='sorted')
         self.checked('copy', value='kiwi', alias='sorted')
+        self.assertEqual(self.repair('observed'), before)
+
+    def test_follow_up_label_can_belong_to_another_checked_copy(self):
+        self.checked('first', value='a', alias='b')
+        self.checked('second', value='b', alias='c')
+        before = self.repair('observed', write=True)
+        self.checked('third', value='c', alias='d')
+        self.assertEqual(self.repair('observed'), before)
+
+    def test_late_check_on_earlier_copy_keeps_the_verified_witness(self):
+        self.checked('earlier', value='kiwi', alias='sorted')
+        self.db.execute("UPDATE task_checks SET status='pending' WHERE session='earlier'")
+        self.db.commit()
+        self.checked('verified', value='pear', alias='sorted')
+        before = self.repair('observed', write=True)
+        self.db.execute("UPDATE task_checks SET status='verified' WHERE session='earlier'")
+        self.db.commit()
         self.assertEqual(self.repair('observed'), before)
 
     def test_input_labels_are_stable_across_order_and_scoped_to_the_family(self):

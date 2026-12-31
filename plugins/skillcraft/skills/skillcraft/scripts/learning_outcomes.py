@@ -58,7 +58,7 @@ def task_input(facts):
     return _digest('task_check', facts['family']), _digest(facts['input']), _digest(value)
 
 
-def input_representatives(checks, *, retained=()):
+def input_representatives(checks):
     """Resolve all aliases before counting. A later receipt can connect two earlier copies."""
     aliases = {}
     renamed, targets = set(), set()
@@ -79,16 +79,20 @@ def input_representatives(checks, *, retained=()):
         if left != right:
             aliases[left] = right
 
-    # A union root depends on read order. Prefer a still-verified journal
-    # identity, then a terminal normalization, with a stable tie break.
-    choices = {}
+    # A union root depends on read order. Prefer a terminal normalization
+    # with a stable tie break for branching or circular aliases.
+    labels = {}
     for key in renamed | targets:
         group = root(key)
-        rank = (key not in retained, key in renamed, key[1])
-        if group not in choices or rank < choices[group][0]:
-            choices[group] = rank, key
-    labels = {group: key for group, (_, key) in choices.items()}
-    return lambda key: labels.get(root(key), key)
+        rank = (key in renamed, key[1])
+        if group not in labels or rank < labels[group]:
+            labels[group] = rank
+
+    def representative(key):
+        group = root(key)
+        return (group[0], labels[group][1]) if group in labels else group
+
+    return representative
 
 
 def _publication_key(row):
@@ -259,7 +263,7 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
     return Counter((name, version) for _, name, version in loads)
 
 
-def _attempts(db, config, *, sources=None, turns=None, saved_input=None):
+def _attempts(db, config, *, sources=None, turns=None):
     """Use normalized capture and point-in-time receipts, never assistant self-reports."""
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {'messages', 'observations'} <= tables:
@@ -340,12 +344,8 @@ def _attempts(db, config, *, sources=None, turns=None, saved_input=None):
         attempts = {key: a for key, a in attempts.items()
                     if a.get('owner') and attempts[a.get('first_attempt', key)].get('owner')}
         checked = [a for a in attempts.values() if 'literal' in a and a['verdicts']]
-        retained = set()
-        if saved_input and any(a['literal'] != a['input'] for a in checked):
-            retained = {((a['version'], a['family']), value) for a in checked
-                        for value in {a['literal'], a['input']} if saved_input(a, value)}
         representative = input_representatives(
-            (((a['version'], a['family']), a['literal'], a['input']) for a in checked), retained=retained)
+            ((a['version'], a['family']), a['literal'], a['input']) for a in checked)
         for a in checked:
             a['normalized'] = a['input']
             a['input'] = representative(((a['version'], a['family']), a['literal']))[1]
@@ -397,8 +397,12 @@ def _family_evidence(row):
     return row['corrected'] or row['failed'], row['bad'], row['repeated']
 
 
-def _summarize(db, config, *, sources=None, turns=None, include_evidence=False, saved_input=None):
-    attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns, saved_input=saved_input)
+def _summarize(db, config, *, sources=None, turns=None, include_evidence=False, history=None):
+    attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns)
+    if history:
+        from scripts.learning_problems import retain_input_labels
+
+        retain_input_labels(history, attempts.values())
     retries = _retry_inputs(attempts) if sources is not None else {}
     versions = defaultdict(_stats)
     families = defaultdict(set)
@@ -589,7 +593,7 @@ def period_rows(rows, turns):
     return rows if turns is None else [row for row in rows if turns.allows(row)]
 
 
-def _publication_summary(db, config, *, turns=None, include_evidence=False, saved_input=None):
+def _publication_summary(db, config, *, turns=None, include_evidence=False, history=None):
     """Measure only the enrolled source in the right publication period."""
     from scripts.learning import skill_source
     from scripts.learning_journal import _digest
@@ -606,17 +610,17 @@ def _publication_summary(db, config, *, turns=None, include_evidence=False, save
     if turns is None:
         turns = publication_turns(db, config)
     return _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence,
-                      saved_input=saved_input)
+                      history=history)
 
 
-def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None, saved_input=None):
+def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None, history=None):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)
     if not policy or not policy.get('track_reuse_after_patch', True):
         return lambda *_: {}
     from scripts.learning_journal import _digest
 
-    versions, measured, _ = _publication_summary(db, config, turns=turns, saved_input=saved_input,
+    versions, measured, _ = _publication_summary(db, config, turns=turns, history=history,
                                                  include_evidence=include_evidence or bool(repairs))
 
     def compare(name, current, previous, *, repair=None):

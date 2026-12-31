@@ -1,5 +1,5 @@
 """First-pass defects in the existing journal. No queue or publication authority."""
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import time
 
@@ -103,19 +103,29 @@ def _snapshot(config, recheck, pending=None):
     return live, candidates
 
 
-def _saved_input(known):
-    """Keep an existing label only among aliases verified in the current journal view."""
+def retain_input_labels(known, attempts):
+    """Keep a saved label only within its currently verified alias group."""
     units = {(p['version'] if f['role'] == 'current' else p['previous_version'], f['unit_id'])
-             for p in known.values() for f in p['evidence']}
-    # A successful follow-up has no negative evidence unit of its own.
-    witnesses = {(f['attempt_id'], f['input_id']) for p in known.values()
+             for p in known for f in p.get('evidence', ())}
+    witnesses = {f['attempt_id']: f['input_id'] for p in known
                  for f in p.get('repair', {}).get('evidence', ())}
-
-    def saved(attempt, value):
-        return ((attempt['version'], _digest((attempt['family'], value))) in units
-                or (attempt['attempt_id'], _digest(value)) in witnesses)
-
-    return saved if units or witnesses else None
+    if not units and not witnesses:
+        return
+    copies = defaultdict(list)
+    for a in attempts:
+        if 'normalized' in a:
+            copies[a['version'], a['family'], a['input']].append(a)
+    for (version, family, _), group in copies.items():
+        # A published repair can have only successful observations. Its
+        # original witness and its label can come from different copies.
+        aliases = {a[k] for a in group for k in ('literal', 'normalized')}
+        prior = {witnesses[a['attempt_id']] for a in group if a['attempt_id'] in witnesses}
+        saved = {v for v in aliases if (version, _digest((family, v))) in units or _digest(v) in prior}
+        label = next(iter(saved)) if len(saved) == 1 else None
+        for a in group:
+            a['prior_witness'] = a['attempt_id'] in witnesses
+            if label is not None:
+                a['input'] = label
 
 
 def _current(db, config, scope, known, *, pending=None):
@@ -131,7 +141,7 @@ def _current(db, config, scope, known, *, pending=None):
         return {}, {}
     turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
     compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True,
-                                                     saved_input=_saved_input(known))
+                                                     history=known.values())
     problems = {}
     for source, (name, version, before, (_, event)) in live.items():
         old = known.get(event['binding']['problem_id']) if event else None
