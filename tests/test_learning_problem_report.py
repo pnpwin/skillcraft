@@ -308,11 +308,12 @@ class ProblemReportTests(unittest.TestCase):
         self.assertEqual(result['waiting'][0]['reason'], 'pinned')
 
     def test_incomplete_periodic_comparison_is_reported_as_such(self):
-        from scripts import learning_problem_report, learning_problems, learning_repairs
-
         c = self.fixture()
         c.fact('first', 'failure')
         c.review()
+        self.status()
+        from scripts import learning_problem_report, learning_problems, learning_repairs
+
         problem = c.problem()
         item = {'problem': learning_repairs.reference(problem), 'status': 'awaiting_checks', 'ab': 'incomplete',
                 'candidate_id': 'periodic-example', 'finished': True}
@@ -323,3 +324,22 @@ class ProblemReportTests(unittest.TestCase):
             self.assertEqual(result['waiting'][0]['kind'], 'ab')
             self.assertEqual(result['waiting'][0]['reason'], 'incomplete_comparison')
             item.pop('ab', None)
+
+    def test_periodic_decisions_do_not_inherit_the_reflect_queue_wait(self):
+        c = self.fixture()
+        c.fact('first', 'failure')
+        c.review()
+        self.status()
+        from scripts import learning_problem_report, learning_problems, learning_repairs
+
+        c.config['automation'].update(reflect=False, auto_apply=False)
+        item = {'problem': learning_repairs.reference(c.problem()), 'finished': True}
+        history = learning_problems.status(c.db, c.config)
+        for status, expected in [('deferred_budget', ['attempt_budget']), ('no_change', []),
+                                 ('qualified', ['publication_disabled']), ('no_independent_gain', [])]:
+            with self.subTest(status=status):
+                if status in ('qualified', 'no_independent_gain'):
+                    item['candidate_id'] = 'periodic-example'
+                result = learning_problem_report.summary(c.db, c.config, history, items=[dict(item, status=status)])
+                self.assertEqual(result['overview'][0]['decision'], status)
+                self.assertEqual([wait['reason'] for wait in result['waiting']], expected)

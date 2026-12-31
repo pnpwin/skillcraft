@@ -1637,8 +1637,10 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         except ERRORS as error:
             report['curator'] = {'status': 'blocked', 'reason': sanitize(str(error))[:350]}
     _check_reader(reader)
-    # Even the first problem may arrive during a review. Summarize without claiming new work.
-    report_repairs(refresh=True)
+    # Even the first problem may arrive during a review. A manual review
+    # blocked by revocation must still return its item without another read.
+    if reader is not db or review_policy(config, background=False) is not None:
+        report_repairs(refresh=True)
     report['status'] = 'opencode_unavailable' if waiting_for_node else 'done' if plans else 'empty'
     _write_report(directory, report)
     return report

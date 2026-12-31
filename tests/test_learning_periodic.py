@@ -821,14 +821,14 @@ class PeriodicReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'snapshot changed'):
                 periodic._review_evidence(config, db, plan, {'name': 'fixture-skill'}, lambda: config)
 
-    def strict_periodic_repair(self, case):
+    def strict_periodic_repair(self, case, *, reflect=True, expected='applied'):
         from scripts import learning_problems
         from scripts.learning_observations import write_observation
         from tests.test_learning_basic import BasicPublicationTests
 
         self.enterContext(patch.object(learning, 'wake'))
         self.enterContext(patch.object(learning, 'register_enrollment'))
-        self.policy['automation'].update(reflect=True, continuous_learning={'rollback_on_regression': False})
+        self.policy['automation'].update(reflect=reflect, continuous_learning={'rollback_on_regression': False})
         self.enroll()
         apply = candidates.apply_candidate
 
@@ -867,9 +867,29 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertEqual(current['state'], 'confirmed')
         result = self.review(2)
         item, = result['items']
-        self.assertEqual(item['status'], 'applied', item.get('reason'))
+        self.assertEqual(item['status'], expected, item.get('reason'))
         self.assertEqual(item['optimizer']['training_case_ids'], ['train'])
         return before, result, item, checked
+
+    def test_strict_comparison_wait_is_independent_of_reflect(self):
+        evaluate = periodic._cached_evaluation
+
+        def partial(config, name, current, previous, cases, evals, workspace, *args, **kwargs):
+            result = evaluate(config, name, current, previous, cases, evals, workspace, *args, **kwargs)
+            if workspace.name.startswith('verify-'):
+                result['complete'] = False
+            return result
+
+        with patch.object(periodic, '_cached_evaluation', side_effect=partial):
+            before, report, item, _ = self.strict_periodic_repair('train', reflect=False,
+                                                                   expected='incomplete_candidate')
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertEqual(tree_hash(self.live), before['candidate_hash'])
+        row, = report['problem_history']['overview']
+        self.assertEqual(row['candidate_id'], item['candidate_id'])
+        self.assertEqual(row['decision_source'], 'periodic')
+        wait, = report['problem_history']['waiting']
+        self.assertEqual((wait['kind'], wait['reason']), ('ab', 'incomplete_comparison'))
 
     def test_independent_periodic_fix_does_not_claim_a_different_defect(self):
         _, report, entry, checked = self.strict_periodic_repair('invoice-lines')

@@ -68,9 +68,12 @@ def _wait(config, row, latest):
         return 'data', 'independent_confirmation'
     if row['state'] != 'confirmed':
         return None
-    reason = row['job'].get('reason')
+    # A strict periodic comparison can run with Reflect disabled. Its result
+    # takes precedence over a deferred Reflect delivery for the same problem.
+    periodic = row.get('decision_source') == 'periodic'
+    reason = None if periodic else row['job'].get('reason')
     draft = row['decision'] in ('awaiting_checks', 'awaiting_review', 'needs_review', 'qualified', 'incomplete_candidate')
-    if draft or row['job'].get('status') in ('pending', 'pending_review', 'deferred'):
+    if not periodic and (draft or row['job'].get('status') in ('pending', 'pending_review', 'deferred')):
         try:
             blocked = learning_repairs.blocked(config, row)
         except (OSError, ValueError):
@@ -86,7 +89,8 @@ def _wait(config, row, latest):
         if (row.get('candidate_id') and (latest.get('inferred') or policy.get('ab_before_apply'))
                 and not permits(config, 'comparison')):
             return 'ab', 'independent_comparison_required'
-        if row.get('candidate_id') and not policy.get('auto_apply'):
+        settings = config.get('skills', {}).get(row['name'], {})
+        if row.get('candidate_id') and (not policy.get('auto_apply') or settings.get('auto_apply') is False):
             return 'permission', 'publication_disabled'
         return 'review', row['decision']
     if reason in ('needs_instruction_or_verified_repair', 'holdout_unavailable'):
@@ -122,9 +126,11 @@ def summary(db, config, history, *, items=()):
             latest = lessons.get((problem['problem_id'], problem['evidence_hash']), {})
             item = periodic.get(problem['problem_id'], {})
             if (not latest and item.get('finished') and item.get('problem') == learning_repairs.reference(problem)
-                    and (item.get('candidate_id') or item.get('status') in ('no_change', 'deferred_budget'))):
+                    and (item.get('candidate_id') or item.get('ab') == 'incomplete'
+                         or item.get('status') in ('no_change', 'deferred_budget'))):
                 latest = item
             if latest:
+                row['decision_source'] = 'periodic' if latest is item else 'reflect'
                 row['decision'] = latest.get('decision') or latest.get('status') or 'unknown'
                 if latest.get('candidate_id'):
                     row['candidate_id'] = latest['candidate_id']
