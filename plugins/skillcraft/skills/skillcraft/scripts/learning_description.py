@@ -376,13 +376,14 @@ def _check_probes(config, db, name, skill, probes, *, recheck=None):
 
 
 @model_inputs()
-def review(config, db, plan, entry, directory, policy, reload_config):
+def review(config, db, plan, entry, directory, policy, reload_config, interrupted=None):
     from scripts.improve_description import improve_description
-    from scripts.learning_batch import publish_creation
     from scripts.learning_curator import _manifest
     from scripts.learning_merge_evaluation import guard_independent_inputs
     from scripts.learning_worker import families
-    from scripts.learning_periodic import _optimizer, _require_current, check_changed_source, input_reader
+    from scripts.learning_periodic import (
+        _optimizer, _require_current, check_changed_source, input_reader,
+    )
     from scripts.learning_periodic_evaluation import review_inputs
     from scripts.learning_profile import reload_policy
 
@@ -419,6 +420,12 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                 if manifest['pins'].get(name) == live.relative_to(config['root']).as_posix():
                     raise ValueError('A pinned skill cannot be optimized automatically')
 
+    # Finish a recorded exchange before requiring the old live hash.
+    if interrupted:
+        record, candidate = interrupted
+        with input_reader(config, db) as reader:
+            _recover_selection(config, plan, entry, directory, reader, reload_config, options, guard, record)
+        return _publish_selection(config, db, entry, options, guard, record, candidate)
     guard()
     guard_model_input(lambda _: guard())
     if 'codex' in options and not _codex_descriptions_visible(config, options['codex'], name):
@@ -549,16 +556,96 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                               'source_hash': version, 'candidate_hash': record['candidate_hash'],
                               'reason': 'native_selection_gain', 'quality_measured': True}
     record['status'] = 'verified'
+    return _publish_selection(config, db, entry, options, guard, record, candidate, splits=splits)
+
+
+def _recover_selection(config, plan, entry, directory, reader, reload_config, options, guard, record):
+    from scripts import learning_publications
+    from scripts.learning_periodic import _exchange_source, _retire_exchange
+    from scripts.learning_periodic_evaluation import saved_static
+
+    live = _exchange_source(config, plan, record)
+    if record['status'] == 'rolled_back':
+        raise ValueError('This description was already restored. The interrupted review cannot publish it again.')
+    version = record['candidate_hash']
+    guard(publish=True, expected=version)
+    receipt = record['verification']
+    path = Path(receipt['report'])
+    if (path.parent.parent != directory or not path.parent.name.startswith('selection-')
+            or path.resolve(strict=True) != path or digest(path) != receipt['report_hash']
+            or not receipt.get('trusted_pass') or not receipt.get('quality_measured')
+            or receipt['source_hash'] != record['source_hash'] or receipt['candidate_hash'] != version):
+        raise ValueError('Interrupted description has no matching verification')
+    selection = read_json(path)
+    if (selection.get('cases') != 'approved' or selection.get('trigger_validation') != 'passed'
+            or selection['source_hash'] != record['source_hash'] or selection['candidate_hash'] != version):
+        raise ValueError('Interrupted description does not match the approved selection')
+    catalog = record.get('catalog') or {}
+    if catalog.get('verified') is True:
+        expected = ['hermes'] if config.get('task_profile') is not None else list(options)
+        probes = catalog.get('native_probes') or []
+        if (record['promotion'].get('pending') is not False or catalog.get('harness') != expected[0]
+                or catalog.get('target_path') != str(live) or catalog.get('loaded_path') != str(live)
+                or catalog.get('target_hash') != version or catalog.get('loaded_hash') != version
+                or not isinstance(probes, list) or len(probes) != len(expected) or any(
+                    not isinstance(p, dict) or p.get('harness') != client or p.get('path') != str(live)
+                    or p.get('hash') != version or p.get('enabled') is False
+                    for client, p in zip(expected, probes))):
+            raise ValueError('Saved catalog confirmation does not match the installed description')
+    if record['status'] == 'applied_verified':
+        event = record.get('publication') or {}
+        if event.get('origin') != 'periodic' or not learning_publications._confirmed(
+                record, event, record['id'], {str(live): plan['name']}):
+            raise ValueError('Description was not published by this periodic review')
+    elif catalog.get('verified') is False and catalog.get('reason') != 'pending_native_probe':
+        _retire_exchange(config, plan, directory, reader, reload_config)
+        raise ValueError('Previous catalog check failed. The original description was restored.')
+    reader.check()
+    results = {}
+    for runtime, settings in options.items():
+        workspace = path.parent / f'verify-{runtime}-description'
+        result = saved_static(config, workspace, runtime, settings)
+        reader.check()
+        report = workspace / 'report.json'
+        if (not result['complete'] or result['report'] != str(report)
+                or result['report_hash'] != selection['reports_sha256'].get(str(report.relative_to(path.parent)))):
+            raise ValueError('Interrupted description has no matching quality result')
+        results[runtime] = result
+    entry.update(candidate_id=record['id'], selection=selection, verification=results)
+
+
+def _publish_selection(config, db, entry, options, guard, record, candidate, *, splits=None):
+    from scripts.learning_batch import publish_creation
+    from scripts.learning_curator import pinned_source
+    from scripts.learning_promotion import checking_rollback, directory_identity, tree_modes
+
+    resume = splits is None
+    state, name = config['state'], record['name']
+    settings = config['skills'][name]
+    live = Path(record['target_path'])
+    version = record['source_hash']
+    selection = entry['selection']
+    path = Path(record['verification']['report'])
+    current = path.parent / 'source' / name
+    files = {path.parent / key: value for key, value in selection['reports_sha256'].items()}
     auto_apply = config['automation']['auto_apply'] and settings.get('auto_apply') is not False
 
     def check_receipts(active, *, publish=True):
         # The catalog probe runs after the swap. Recheck policy and evidence
         # on both sides of the swap, even when the independent review is slow.
-        swapped = active.get('status') == 'applying' and (active.get('promotion') or {}).get('pending') is False
+        swapped = resume or (active.get('status') == 'applying'
+                             and (active.get('promotion') or {}).get('pending') is False)
         guard(publish=publish, expected=record['candidate_hash'] if swapped else version)
+        if swapped:
+            promotion = active['promotion']
+            if (pinned_source(config['root'], live) or promotion.get('manual_adoption')
+                    or tree_modes(live) != active['candidate_modes']
+                    or (not promotion.get('pending') and directory_identity(live) != promotion.get('directory_identity'))):
+                raise ValueError('Interrupted description requires owner review')
         if (digest(path) != record['verification']['report_hash'] or tree_hash(current) != version
                 or tree_hash(candidate) != record['candidate_hash']
-                or any(digest(f) != h for f, h in files.items())):
+                or any((resume and not f.resolve(strict=True).is_relative_to(path.parent)) or digest(f) != h
+                       for f, h in files.items())):
             raise ValueError('Selection evidence or skill snapshot changed before publication')
         if not swapped and 'codex' in options and not _codex_descriptions_visible(config, options['codex'], name):
             raise ValueError('Codex stopped advertising descriptions before publication')
@@ -569,18 +656,26 @@ def review(config, db, plan, entry, directory, policy, reload_config):
         yield
 
     # Qualification is durable even when publication needs a separate owner action.
-    check_receipts(record, publish=auto_apply)
-    _checkpoint_holdout(db, name, record['candidate_hash'], splits, selection['protected_inputs'])
-    record = _save_candidate(state, record['id'], record, record['record_revision'])
-    if not auto_apply:
-        entry.update(status='selection_qualified')
-        return False
+    check_receipts(record, publish=resume or auto_apply)
+    if not resume:
+        _checkpoint_holdout(db, name, record['candidate_hash'], splits, selection['protected_inputs'])
+        record = _save_candidate(state, record['id'], record, record['record_revision'])
+        if not auto_apply:
+            entry.update(status='selection_qualified')
+            return False
 
-    published = publish_creation(config, record, options, roots, origin='periodic', promotion_guard=publication_guard,
-                                 publication_check=check_receipts,
-                                 review_evidence=['The prior description repeatedly missed relevant requests. '
-                                                  'Preserve the exact procedure and its existing scope. '
-                                                  'Only the selection wording is being revised.'])
+    def allow_restore():
+        # A pin can arrive while a slow catalog check runs, after the swap.
+        if pinned_source(config['root'], live):
+            raise ValueError('A pinned description cannot be restored automatically')
+
+    with checking_rollback(allow_restore):
+        published = publish_creation(
+            config, record, options, collision_roots(config), origin='periodic', promotion_guard=publication_guard,
+            confirm_revision=record['record_revision'] if resume else None, publication_check=check_receipts,
+            review_evidence=['The prior description repeatedly missed relevant requests. '
+                             'Preserve the exact procedure and its existing scope. '
+                             'Only the selection wording is being revised.'])
     if (published.get('status') != 'applied_verified' or not published.get('catalog', {}).get('verified')
             or tree_hash(live) != record['candidate_hash']):
         raise ValueError('Native catalog did not confirm the revised description')

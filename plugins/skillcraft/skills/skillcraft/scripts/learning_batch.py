@@ -273,7 +273,8 @@ def approved_catalog_probe(config, harnesses, skill_name):
 
 def publish_creation(config, candidate, harnesses, collision_roots, *, basic_review=None,
                      promotion_guard=None, origin=None, review_evidence=(), new_script_review=False,
-                     experience_db=None, route_consent=None, route_confirmation=None, publication_check=None):
+                     experience_db=None, route_consent=None, route_confirmation=None, publication_check=None,
+                     confirm_revision=None):
     from scripts.learning import learning_state
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
@@ -302,6 +303,8 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
                                  or (policy.get('periodic_review') or {}).get('mode') != 'improve'):
         raise ValueError('Periodic publication is outside the approved policy')
     approval = {'basic_review': basic_review} if basic_review is not None else {}
+    if confirm_revision is not None:
+        approval['confirm_revision'] = confirm_revision
     approval['origin'] = origin or (
         'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
     experience = (candidate.get('lesson') or {}).get('experience_hypothesis') is True
@@ -392,9 +395,10 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
 
                 require_before_write(experience_db, config, repair, record)
 
+    confirmed = confirm_revision is not None and (candidate.get('catalog') or {}).get('verified') is True
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
-                           catalog_probe=approved_catalog_probe(config, harnesses, skill_name),
+                           catalog_probe=None if confirmed else approved_catalog_probe(config, harnesses, skill_name),
                            harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
                            promotion_guard=promotion_guard, revision_review=review_revision,
                            new_script_review=new_script_review,
