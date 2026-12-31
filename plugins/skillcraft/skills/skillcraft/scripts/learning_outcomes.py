@@ -503,7 +503,7 @@ def period_rows(rows, turns):
     return rows if turns is None else [row for row in rows if turns.get(_key(row))]
 
 
-def publication_outcomes(db, config, *, turns=None, include_evidence=False):
+def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)
     if not policy or not policy.get('track_reuse_after_patch', True):
@@ -522,13 +522,16 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
             continue
     if turns is None:
         turns = publication_turns(db, config)
-    versions, measured, _ = _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence)
+    versions, measured, _ = _summarize(db, config, sources=sources, turns=turns,
+                                      include_evidence=include_evidence or bool(repairs))
 
     def compare(name, current, previous, *, repair=None):
         active = measured.get((name, current), {})
         baseline = measured.get((name, previous), {})
         recurring, withheld = {}, {}
-        if repair is not None and include_evidence:
+        if repairs and (prior := repairs.get((name, current))):
+            repair = dict(prior, status='awaiting_use', evidence=[])
+        if repair is not None:
             from scripts.learning_repair_history import observe
 
             recurring, withheld = observe(repair, active, baseline)
@@ -578,7 +581,7 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
 
             result['evidence'] = evidence(active, baseline, linked)
             if withheld:
-                result['withheld'] = evidence(withheld, {}, {})
+                result['withheld'] = evidence(withheld, {}, {}, withheld=True)
             if recurring:
                 recurring_units = {_digest(k) for k in recurring}
                 result.setdefault('withheld', []).extend(

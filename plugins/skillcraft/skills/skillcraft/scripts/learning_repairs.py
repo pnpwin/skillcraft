@@ -75,7 +75,7 @@ def observation_ids(db, name, version, support):
     if mirrors:
         for i, kind, attempt in db.execute("""SELECT id,kind,json_extract(details,'$.hermes_attempt')
                 FROM observations WHERE harness='hermes' AND skill=? AND version=? AND json_valid(details)
-                AND kind IN ('failure','correction')""", (name, version)):
+                AND kind IN ('failure','correction','success')""", (name, version)):
             if kind in mirrors.get(attempt, ()):
                 ids.add(i)
     return ids
@@ -183,8 +183,9 @@ def selection(db, config, rows):
                 FROM learning_repair_jobs j JOIN json_each(j.owned) s"""):
             (ids if bound else retired).add(value)
     sources = {}
+    feedback = ('correction', 'success') if _table(db, 'learning_problems') else ('correction',)
     for row in rows:
-        if row['id'] not in ids and row['kind'] == 'correction' and row['skill']:
+        if row['id'] not in ids and row['kind'] in feedback and row['skill']:
             sources.setdefault((row['skill'], row['version']), []).append(row)
     if sources:
         for key, problem in confirmed(db, config, withheld=ids).items():
@@ -206,7 +207,7 @@ def unreserved_evidence(db, rows, *, config=None):
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_periodic import _same_finding
 
-    if not rows or not _table(db):
+    if not rows or not (_table(db) or _table(db, 'learning_problems')):
         return rows
     mirrors = {(r['origin'], r['witness']): r for r in rows if r['origin'] in ('session', 'tool_check')}
     if not mirrors:
@@ -220,11 +221,12 @@ def unreserved_evidence(db, rows, *, config=None):
         problem = confirmed(db, local, withheld=repeated).get((name, version))
         if problem and problem.get('recurrence'):
             repeated.update(_primary(db, problem))
+    if _table(db):
+        repeated.update(r[0] for r in db.execute("""SELECT s.value FROM learning_repair_jobs j
+            JOIN json_each(j.owned) s WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL"""))
     owned = set()
-    for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=? AND id IN (
-            SELECT s.value FROM learning_repair_jobs j JOIN json_each(j.owned) s
-            WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL
-            UNION ALL SELECT value FROM json_each(?))""", (name, version, json.dumps(sorted(repeated)))):
+    for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=?
+            AND id IN (SELECT value FROM json_each(?))""", (name, version, json.dumps(sorted(repeated)))):
         for key in evidence_witnesses(row):
             if _same_finding(row, mirrors.get(key)):
                 owned.add(mirrors[key]['id'])
@@ -250,6 +252,24 @@ def _handled(db, rows):
 
 def withheld_ids(problems):
     return {i for p in problems for i in p.get('repair', {}).get('withheld_observation_ids', ())}
+
+
+def periodic_withheld(db, repairs):
+    """Translate both forms of the same receipt before limiting or ranking a cohort."""
+    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_periodic import _same_finding
+
+    ids = {i for repair in repairs for i in repair.get('withheld_observation_ids', ())}
+    if not ids:
+        return set()
+    excluded = {f'observation:{i}' for i in ids}
+    for row in _observations(db, ids):
+        for origin, witness in evidence_witnesses(row):
+            receipt = db.execute("SELECT * FROM evidence WHERE witness=? AND origin=? AND skill=? AND version=?",
+                                 (witness, origin, row['skill'], row['version'])).fetchone()
+            if _same_finding(row, receipt):
+                excluded.add(f"evidence:{receipt['id']}")
+    return excluded
 
 
 def confirmed(db, config, *, withheld=None):

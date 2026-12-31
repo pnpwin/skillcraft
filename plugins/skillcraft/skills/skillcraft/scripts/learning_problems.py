@@ -10,7 +10,7 @@ from scripts.learning_journal_schema import enabled, installed
 from scripts.learning_publications import list_pending_publications
 
 
-def evidence(active, previous, linked):
+def evidence(active, previous, linked, *, withheld=False):
     """Attach primary references after the existing exposure and input grouping."""
     counts = Counter(family for key, family in linked.items()
                      if active[key]['failed'] or active[key]['corrected'])
@@ -19,7 +19,9 @@ def evidence(active, previous, linked):
     for role, records in (('current', active), ('previous', previous)):
         for key, row in records.items():
             family = row['family']
-            if role == 'previous':
+            if withheld:
+                basis = 'withheld'
+            elif role == 'previous':
                 if row['bad'] or family not in families:
                     continue
                 basis = 'previous_pass'

@@ -89,6 +89,68 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         self.checked('genuinely-fresh')
         self.assertEqual(len(self.repair('observed')['evidence']), 1)
 
+    def positive_receipt(self, session, value):
+        row = self.checked(session, 'success', value=value)
+        details = dict(review_turn='later', prompt='List each invoice in the selected report.',
+                       answer='Every invoice.', check={'type': 'contains', 'value': 'invoice'})
+        self.db.execute("UPDATE observations SET excerpt=?, details=? WHERE id=?",
+                        ('I verified it works. Every invoice was included in the report.',
+                         json.dumps(details), row['id']))
+        self.db.commit()
+        return row
+
+    def test_confirming_a_training_copy_does_not_repeat_scheduled_reflect(self):
+        row = self.positive_receipt('copied', 'owner')
+        self.repair('awaiting_use', write=True)
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.scheduled()
+        self.assertFalse(calls)
+        self.assertIn(row['id'], self.repair('awaiting_use')['withheld_observation_ids'])
+
+    def test_only_the_new_confirmation_remains_eligible_after_a_copy(self):
+        self.positive_receipt('copied', 'owner')
+        fresh = self.positive_receipt('separate', 'new')
+        self.repair('observed', write=True)
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.scheduled()
+        self.assertEqual([[t['id'] for t in c['turns']] for c in calls], [[fresh['id']]])
+
+    def test_periodic_feedback_does_not_queue_an_approved_training_copy(self):
+        self.positive_receipt('copied', 'owner')
+        self.fixture.review(2)
+        self.assertFalse(self.fixture.pending())
+
+    def test_duplicates_cannot_raise_periodic_risk_but_fresh_recurrence_can(self):
+        for source in ('owner', 'support'):
+            self.checked('copy-of-' + source, 'correction', value=source)
+        first, = self.fixture.review(2)['items']
+        self.assertFalse(first['outcomes']['risk'])
+        self.assertFalse(first['reflect_queue']['eligible'])
+        self.checked('new-a', 'correction')
+        self.checked('new-b', 'correction')
+        second, = self.fixture.review(3)['items']
+        self.assertTrue(second['outcomes']['risk'])
+        self.assertEqual(second['reflect_queue']['eligible'], 2)
+
+    def test_bounded_periodic_cohort_holds_back_legacy_evidence_copies(self):
+        from scripts import learning_periodic
+
+        for i in range(24):
+            row = self.checked(f'copy-{i}', 'correction', value='owner')
+            self.db.execute("UPDATE observations SET case_id='train' WHERE id=?", (row['id'],))
+            self.fixture.mirror([self.db.execute('SELECT * FROM observations WHERE id=?', (row['id'],)).fetchone()])
+        evidence = learning_periodic._evidence(self.db, self.config, 'ledger', self.version)
+        self.assertEqual(len(evidence), 24)
+        self.assertTrue(all(item['id'].startswith('evidence:') for item in evidence))
+        self.repair('awaiting_use', write=True)
+        with patch.object(learning_periodic, 'permits', return_value=True):
+            plans = learning_periodic._plans(self.config, self.db, self.config['automation']['periodic_review'])
+        entry, = [p for p in plans if p['name'] == 'ledger']
+        self.assertFalse(entry['evidence'])
+        self.assertIn('train', entry['handled_cases'])
+
     def test_predecessor_pass_cannot_promote_copied_feedback(self):
         self.checked('replayed-owner', 'correction', value='owner')
         self.checked('fresh-one', 'correction')

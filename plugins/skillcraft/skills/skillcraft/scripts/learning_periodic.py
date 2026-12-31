@@ -172,7 +172,7 @@ def _training_note(row):
     return note[:500]
 
 
-def _evidence(db, config, name, version, *, active_review=False, handled=None, turns=None):
+def _evidence(db, config, name, version, *, active_review=False, handled=None, turns=None, reserved=()):
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
 
@@ -221,6 +221,10 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None, t
                 handled.add(row['case_id'])
             continue
         result.append({'id': f"evidence:{row['id']}", 'case_id': row['case_id'], 'note': _training_note(row)})
+    if reserved:
+        if handled is not None:
+            handled.update(r['case_id'] for r in result if r['case_id'] and r['id'] in reserved)
+        result = [r for r in result if r['id'] not in reserved]
     return result[-24:]
 
 
@@ -691,13 +695,18 @@ def _plans(config, db, policy):
         elif row['kind'] == policy['mode']:
             seen[row['target']] = row['evidence_hash']
     periods = publication_turns(db, config, recheck=recheck)
-    outcomes_for = publication_outcomes(db, config, turns=periods)
-    from scripts import learning_repairs
+    from scripts import learning_problems, learning_repairs
 
-    problems = learning_repairs.confirmed(db, config) if improve else {}
+    history = learning_problems.status(db, config)['problems'] if improve else []
+    problems = {(p['name'], p['version']): p for p in history if p['state'] == 'confirmed'}
+    repairs = {(p['name'], r['version']): r for p in history
+               if (r := p.get('repair')) and r['status'] != 'superseded'}
+    withheld = learning_repairs.periodic_withheld(db, repairs.values())
+    outcomes_for = publication_outcomes(db, config, turns=periods, repairs=repairs)
     publication_seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
     descriptions = opportunities(config, db, publication_seen) if pair else {}
-    ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods)
+    ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods,
+                                withheld=withheld)
               if pair else [])
     # Even on the A/B path, Reflect can take well-founded corrections on selected
     # packages with no publication history. Its own policy governs promotion.
@@ -710,10 +719,11 @@ def _plans(config, db, policy):
         events = group['events'] if group else []
         latest = events[-1] if events else None
         turns = periods.get((name, version))
-        evidence = _evidence(db, config, name, version, active_review=True, turns=turns)
+        evidence = _evidence(db, config, name, version, active_review=True, turns=turns, reserved=withheld)
         outcomes = outcomes_for(name, version, latest['before_hash'] if latest else None)
         experience = (_experience_sources(config, db, name, version, turns=turns)
                       if improve and config['automation'].get('reflect') else [])
+        experience = [i for i in experience if f'observation:{i}' not in withheld]
         evidence_hash = fingerprint([name, version, evidence, outcomes, experience, config['fingerprint'],
                                      config.get('activity_v1'), config.get('continuous_disabled')])
         if problem := problems.get((name, version)):
@@ -752,7 +762,7 @@ def _plans(config, db, policy):
     return list(selected.values())
 
 
-def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions, periods):
+def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions, periods, *, withheld=()):
     legacy_starts = None
     ranked = []
     continuous = continuous_controls(config)
@@ -762,7 +772,7 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
         name = latest['name']
         handled = set()
         turns = periods.get((name, latest['after_hash']))
-        evidence = _evidence(db, config, name, latest['after_hash'], handled=handled, turns=turns)
+        evidence = _evidence(db, config, name, latest['after_hash'], handled=handled, turns=turns, reserved=withheld)
         previous_hash = latest['before_hash']
         outcomes = outcomes_for(name, latest['after_hash'], previous_hash)
         evidence_hash = fingerprint([evidence, outcomes]) if outcomes else fingerprint(evidence)
@@ -1445,7 +1455,9 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
 
     if not stale_inputs:
         report_repairs()
-    withheld = {f'observation:{i}' for r in report.get('repairs', []) for i in r.get('withheld_observation_ids', ())}
+    from scripts.learning_repairs import periodic_withheld
+
+    withheld = periodic_withheld(reader, report.get('repairs', [])) if not stale_inputs else set()
     waiting_for_node = False
     resumed_publications = None
     for index, plan in enumerate(plans):
