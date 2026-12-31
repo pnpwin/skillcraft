@@ -1764,11 +1764,12 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
 
     problem = (learning_repairs.for_witness(db, early_witness) if early_witness
                else learning_repairs.for_batch(db, batch_id, slot, topic))
-    if problem:
-        try:
-            learning_repairs.guard_inputs(db, config, problem, rows=rows)
-        except (OSError, KeyError, TypeError, ValueError):
-            return {'status': 'needs_review', 'reason': 'Repair inputs, permission or source changed'}
+    try:
+        learning_repairs.guard_inputs(db, config, problem, rows=rows)
+    except (OSError, KeyError, TypeError, ValueError):
+        if not problem:
+            return {'status': 'approval_changed', 'reason': 'Planned feedback now belongs to a repair'}
+        return {'status': 'needs_review', 'reason': 'Repair inputs, permission or source changed'}
     if early_witness and early_witness.startswith(REPEATED_WITNESS_PREFIX):
         seed_id = early_witness.removeprefix(REPEATED_WITNESS_PREFIX)
         db.execute(SCHEMA)
@@ -3370,12 +3371,13 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             return {**result, 'status': 'awaiting_review', 'reason': reason}
         already_written = _candidate_already_written(config, candidate)
         problem = lesson.get('problem') or candidate_lesson.get('problem')
-        if problem and not already_written:
+        if not already_written:
             from scripts import learning_repairs
 
             if problem != lesson.get('problem') or problem != candidate_lesson.get('problem'):
                 raise ValueError('The candidate and lesson do not identify the same repair')
-            learning_repairs.guard_inputs(db, config, problem, candidate=candidate)
+            repair_inputs = dict(candidate=candidate, rows=None if problem else rows)
+            learning_repairs.guard_inputs(db, config, problem, **repair_inputs)
         if not already_written:
             try:
                 require_known_prior_lineage(db, row)
@@ -3490,8 +3492,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
                 try:
-                    if problem and not already_written:
-                        learning_repairs.require(db, config, problem, candidate=candidate)
+                    if not already_written:
+                        learning_repairs.require(db, config, problem, **repair_inputs)
                     if task_review:
                         learning_task_review.validate(db, config, rows, lesson, candidate)
                     validate_routes(config, rows, check_version=not pending_write)
@@ -3593,8 +3595,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     db.commit()
                     db.execute('BEGIN IMMEDIATE')
                     try:
-                        if problem and not already_written:
-                            learning_repairs.require(db, config, problem, candidate=candidate)
+                        if not already_written:
+                            learning_repairs.require(db, config, problem, **repair_inputs)
                         validate_routes(config, rows, check_version=not pending_write)
                         if inferred_route:
                             from scripts.learning_home import verify_task_review

@@ -733,8 +733,8 @@ already checked on the predecessor or used in the chain of repairs, and
 its normalized copies cannot demonstrate success. An approved automatic
 Hermes import can carry a checked result from its originating profile.
 Importing a copy adds no independent task. Late feedback can change the
-result. The record keeps opaque references
-and re-evaluates the underlying observations. A successful use alone cannot
+result. The record keeps opaque references and re-evaluates the underlying
+observations. A successful use alone cannot
 measure the incremental benefit of the change. See the separate version
 comparison for that question.
 
@@ -742,6 +742,11 @@ On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.
 Its observation IDs and those of repeated training examples are withheld
 from ordinary improvement while the independent evidence is insufficient.
+Learning rechecks feedback before sending it to the model. If a late check
+identifies an input in a prepared request as a copy, the request stops.
+The next pass can still select other eligible inputs from that request.
+An independent periodic fix can count toward the problem only if its
+approved training cases include a case tied to that problem.
 A new repair requires fresh eligible evidence and retains the original
 pin, review and publication rules. Repeated improvement shares the existing
 rolling Reflect attempt budget even when the ordinary schedule or periodic

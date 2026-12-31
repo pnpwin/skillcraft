@@ -299,6 +299,13 @@ def _optimizer(options, settings, policy):
 
 def _draft(config, entry, options, settings, policy, current, live, train, signals, key, item_dir, guard, *, db):
     from scripts.learning_repairs import optimizer_attempt
+    from scripts.runtime import guard_model_input, model_inputs, ModelLaunchDenied
+
+    def check_inputs(_):
+        try:
+            guard()
+        except ERRORS as error:
+            raise ModelLaunchDenied(str(error)) from error
 
     harness, route, model = _optimizer(options, settings, policy)
     patterns = settings.get('editable', EDITABLE)
@@ -333,7 +340,8 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
                 raise ValueError('Prior optimizer call was interrupted; retry in the next window')
             require_model_consent()
             guard()
-            with approved_runner(config, harness, route, skill_name=entry['name']):
+            with approved_runner(config, harness, route, skill_name=entry['name']), model_inputs():
+                guard_model_input(check_inputs)
                 editable = settings.get('editable') or []
                 text_only = any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable)
 
@@ -1002,9 +1010,14 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     name = plan['name']
     repair = candidate = None
     selected = {}
+    signals = {}
+
+    def stale_inputs(reserved):
+        return (any(row['id'] in reserved for row in selected.values())
+                or any(f'case:{case}' in reserved for case in signals.keys() - selected.keys()))
 
     def check_repair(reader):
-        if not repair and not selected:
+        if not repair and not signals:
             return
         if candidate:
             from scripts.learning_reflection import _candidate_already_written
@@ -1012,7 +1025,7 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
             if _candidate_already_written(config, candidate):
                 return
         reserved = learning_repairs.current_withheld(reader, config, name, repair=repair, candidate=candidate)
-        if any(row['id'] in reserved for row in selected.values()):
+        if stale_inputs(reserved):
             raise ValueError('Selected training evidence is no longer eligible')
 
     def guard():
@@ -1153,15 +1166,15 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         repair = None
         entry.pop('problem')
     selected = {row['case_id']: row for row in plan['evidence'] if row['case_id'] in signals}
-    if selected and live_hash == latest['after_hash']:
+    if live_hash == latest['after_hash']:
         # A pause can span another queue's completion or a newly protected turn.
         # Revalidate the frozen inputs without adding fresh evidence to this job.
         reader = review_reader(config, db)
         turns = publication_turns(reader, config, recheck=getattr(reader, 'check', None))
-        reserved = learning_repairs.current_withheld(reader, config, name)
+        reserved = learning_repairs.current_withheld(reader, config, name, repair=repair)
         eligible = _evidence(reader, config, name, latest['after_hash'],
-                             turns=turns.get((name, latest['after_hash'])), reserved=reserved)
-        if any(row not in eligible for row in selected.values()):
+                             turns=turns.get((name, latest['after_hash'])), reserved=reserved) if selected else []
+        if stale_inputs(reserved) or any(row not in eligible for row in selected.values()):
             entry['reason'] = 'Selected training evidence is no longer eligible'
             return False
     from scripts.learning_curator import pinned_source

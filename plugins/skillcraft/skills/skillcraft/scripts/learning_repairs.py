@@ -254,16 +254,19 @@ def withheld_ids(problems):
     return {i for p in problems for i in p.get('repair', {}).get('withheld_observation_ids', ())}
 
 
-def periodic_withheld(db, repairs):
+def periodic_withheld(db, repairs, *, claimed=()):
     """Translate both forms of the same receipt before limiting or ranking a cohort."""
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_periodic import _same_finding
 
     ids = {i for repair in repairs for i in repair.get('withheld_observation_ids', ())}
+    ids.update(claimed)
     if not ids:
         return set()
     excluded = {f'observation:{i}' for i in ids}
     for row in _observations(db, ids):
+        if row['case_id']:
+            excluded.add(f"case:{row['case_id']}")
         for origin, witness in evidence_witnesses(row):
             receipt = db.execute("SELECT * FROM evidence WHERE witness=? AND origin=? AND skill=? AND version=?",
                                  (witness, origin, row['skill'], row['version'])).fetchone()
@@ -281,7 +284,14 @@ def current_withheld(db, config, name, *, repair=None, candidate=None):
     problems = for_skill(db, config, name, pending=candidate)
     if repair and not _confirmed(problems, repair):
         raise ValueError('The confirmed problem changed during periodic improvement')
-    return periodic_withheld(db, [p['repair'] for p in problems.values() if p.get('repair')])
+    # A late check can also promote a weak signal to a confirmed recurrence.
+    # Only its designated job may then spend the next repair attempt.
+    claimed = set()
+    if not repair:
+        for problem in problems.values():
+            if problem.get('recurrence') and problem['state'] == 'confirmed':
+                claimed.update(_primary(db, problem))
+    return periodic_withheld(db, [p['repair'] for p in problems.values() if p.get('repair')], claimed=claimed)
 
 
 def confirmed(db, config, *, withheld=None):
@@ -553,6 +563,9 @@ def guard_inputs(db, config, binding, **checks):
     """Recheck the original decision at each actual model admission."""
     from scripts.runtime import guard_model_input, ModelLaunchDenied
 
+    if not binding and not _table(db, 'learning_problems'):
+        return
+
     def check(_):
         try:
             require(db, config, binding, **checks)
@@ -570,11 +583,21 @@ def require_before_write(db, config, binding, record):
         require(db, config, binding, candidate=record)
 
 
-def require(db, config, binding, *, rows=None, candidate=None):
+def require(db, config, binding, *, rows=None, candidate=None, source='observation'):
     """A problem is justification to reconsider a lesson, never approval to publish it."""
     from scripts.learning_reflection import _holdout_cases, _without_holdout
 
     if not binding:
+        # A late check can identify an ordinary planned lesson as a repeat.
+        # Keep a mixed request intact and let the next pass reselect fresh rows.
+        by_name = {}
+        for row in rows or ():
+            if ('skill' in row.keys() and row['skill'] in config.get('skills', {})
+                    and row['kind'] in ('success', 'failure', 'correction')):
+                by_name.setdefault(row['skill'], set()).add(f"{source}:{row['id']}")
+        for name, ids in by_name.items():
+            if ids.intersection(current_withheld(db, config, name, candidate=candidate)):
+                raise ValueError('The selected observations repeat an earlier repair input')
         return
     problem = current(db, config, binding, candidate=candidate)
     if not problem or blocked(config, problem) or not _approved(db, config):

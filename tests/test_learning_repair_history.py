@@ -224,6 +224,187 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         self.assertIn('train', requests[0])
         self.assertEqual(item['status'], 'no_change', item.get('reason'))
 
+    def late_copy(self, *, related=True):
+        row = self.checked('late-copy', 'correction', value='owner' if related else 'other',
+                           family='invoice-check' if related else 'amount-check')
+        receipt = self.db.execute("SELECT * FROM task_checks WHERE session='late-copy'").fetchone()
+        self.db.execute("DELETE FROM task_checks WHERE session='late-copy'")
+        self.db.commit()
+
+        def deliver():
+            with learning.connection(self.config) as writer:
+                writer.execute('INSERT INTO task_checks VALUES (?,?,?,?,?,?,?)', tuple(receipt))
+                writer.commit()
+            self.assertEqual(row['id'] in self.repair('awaiting_use')['withheld_observation_ids'], related)
+        return row, deliver
+
+    def ordinary_reflect(self, *, related=True, early=False):
+        from scripts import learning_reflection
+
+        row, deliver = self.late_copy(related=related)
+        if early:
+            delivery, = learning_after_turn.enqueue_observations(self.db, [row])
+            self.db.commit()
+        original = learning_reflection.reflect
+
+        def before_reflect(*args, **kwargs):
+            deliver()
+            return original(*args, **kwargs)
+
+        calls = []
+        with (self.fixture.respond(calls, draft=False),
+              patch.object(learning_reflection, 'reflect', side_effect=before_reflect) as launch):
+            if early:
+                self.fixture.run_item(delivery)
+            else:
+                self.scheduled()
+        launch.assert_called_once()
+        return [r['id'] for call in calls for r in call['turns']]
+
+    def test_scheduled_reflect_rechecks_an_ordinary_late_copy(self):
+        self.assertEqual(self.ordinary_reflect(), [])
+
+    def test_early_reflect_rechecks_an_ordinary_late_copy(self):
+        self.assertEqual(self.ordinary_reflect(early=True), [])
+
+    def test_an_unrelated_ordinary_lesson_remains_available(self):
+        self.assertEqual(len(self.ordinary_reflect(related=False)), 1)
+
+    def test_late_receipt_excludes_same_work_from_scheduled_optimizer(self):
+        from scripts.learning_worker import _scheduled_training_evidence
+
+        row, deliver = self.late_copy()
+        self.fixture.mirror([row])
+        rows = self.db.execute('SELECT * FROM evidence WHERE session=?', (row['session'],)).fetchall()
+        self.assertEqual(len(_scheduled_training_evidence(self.config, self.db, rows)), 1)
+        deliver()
+        self.assertEqual(_scheduled_training_evidence(self.config, self.db, rows), [])
+
+    def test_late_copy_cannot_return_as_a_plain_regression_fallback(self):
+        from scripts import learning_periodic as periodic
+
+        self.fixture.rules.update(ab_before_apply=True, continuous_learning={'rollback_on_regression': False})
+        self.fixture.enable()
+        self.config = self.fixture.config
+        cases = dict(train=[{'id': 'train', 'prompt': 'Compare two invoices.'}], holdout=[])
+
+        def evaluate(*args, **kwargs):
+            row = self.checked('added-during-audit', 'correction', value='owner')
+            self.db.execute("UPDATE observations SET case_id='train' WHERE id=?", (row['id'],))
+            self.db.commit()
+            self.assertIn(row['id'], self.repair('awaiting_use')['withheld_observation_ids'])
+            failed = dict(case_id='train', check='literal', deterministic=True, protected=False,
+                          active_passes=0, baseline_passes=kwargs['repeats'])
+            return dict(complete=True, resources=dict(model_runs=0, tokens={'total': 0}),
+                        comparisons={'previous_skill': dict(checks=[failed], paired=1, expected=1)})
+
+        with (patch.object(periodic, 'review_inputs', return_value=(cases, {})),
+              patch.object(periodic, '_cached_evaluation', side_effect=evaluate) as audit,
+              patch.object(periodic, '_draft', return_value=None) as draft):
+            item, = periodic.run_review(self.config, self.db, 2)['items']
+        audit.assert_called_once()
+        draft.assert_not_called()
+        self.assertEqual(item['status'], 'audited', item.get('reason'))
+        self.assertIn('no longer eligible', item['reason'])
+
+    def test_receipt_delivered_after_reflect_preparation_stops_model_admission(self):
+        from scripts import runtime
+
+        _, deliver = self.late_copy()
+        requests = []
+
+        def send(*args, **kwargs):
+            deliver()
+            runtime.require_model_consent()
+            requests.append(1)
+            return {'status': 'preflight_error'}
+
+        with patch.object(runtime, 'run_model', side_effect=send) as attempt:
+            self.scheduled()
+        attempt.assert_called_once()
+        self.assertFalse(requests)
+
+    def test_receipt_delivered_inside_periodic_runner_stops_model_admission(self):
+        from scripts import learning_periodic as periodic, runtime
+
+        row, deliver = self.late_copy()
+        self.db.execute("UPDATE observations SET case_id='train' WHERE id=?", (row['id'],))
+        self.db.commit()
+        self.fixture.rules.update(ab_before_apply=True)
+        self.fixture.enable()
+        self.config = self.fixture.config
+        cases = dict(train=[{'id': 'train', 'prompt': 'Compare two invoices.'}], holdout=[])
+        failed = dict(case_id='train', deterministic=True, active_passes=0, baseline_passes=0)
+        audit = dict(complete=True, resources=dict(model_runs=0, tokens={'total': 0}),
+                     comparisons={'without_skill': dict(checks=[failed], paired=1, expected=1)})
+        requests = []
+
+        def send(*args, **kwargs):
+            deliver()
+            runtime.require_model_consent()
+            requests.append(1)
+            return {'status': 'preflight_error'}
+
+        with (patch.object(periodic, 'review_inputs', return_value=(cases, {})),
+              patch.object(periodic, '_cached_evaluation', return_value=audit),
+              patch.object(periodic, 'approved_runner'),
+              patch.object(periodic, 'run_model', side_effect=send) as attempt):
+            item, = periodic.run_review(self.config, self.db, 2)['items']
+        self.assertEqual(attempt.call_count, 1, item.get('reason'))
+        self.assertFalse(requests)
+        self.assertIn('no longer eligible', item['reason'])
+
+    def test_mixed_ordinary_topic_leaves_unaffected_rows_for_the_next_batch(self):
+        from scripts import learning_reflection
+
+        _, deliver = self.late_copy()
+        fresh = self.checked('unrelated-receipt', 'correction', family='currency-check')
+        original = learning_reflection.reflect
+
+        def before_reflect(*args, **kwargs):
+            deliver()
+            return original(*args, **kwargs)
+
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            with patch.object(learning_reflection, 'reflect', side_effect=before_reflect):
+                self.scheduled()
+            self.assertFalse(calls)
+            self.scheduled()
+        self.assertEqual([[r['id'] for r in c['turns']] for c in calls], [[fresh['id']]])
+
+    def test_late_confirmation_needs_a_budgeted_repair_instead_of_an_ordinary_call(self):
+        from scripts import learning_reflection
+
+        self.checked('first-fresh', 'correction', teach=False)
+        self.checked('another-fresh', 'correction')
+        receipt = self.db.execute("SELECT * FROM task_checks WHERE session='another-fresh'").fetchone()
+        self.db.execute("DELETE FROM task_checks WHERE session='another-fresh'")
+        for i in range(learning_after_turn.MAX_ATTEMPTS_PER_WINDOW):
+            self.db.execute("INSERT OR IGNORE INTO after_turn_attempts VALUES(?,?,?)",
+                            (f'prior-{i}', learning_after_turn._stamp(None), 1))
+        self.db.commit()
+        original = learning_reflection.reflect
+
+        def before_reflect(*args, **kwargs):
+            with learning.connection(self.config) as writer:
+                writer.execute('INSERT INTO task_checks VALUES (?,?,?,?,?,?,?)', tuple(receipt))
+                writer.commit()
+            self.assertEqual(self.rows()[self.version]['state'], 'confirmed')
+            return original(*args, **kwargs)
+
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            with patch.object(learning_reflection, 'reflect', side_effect=before_reflect) as launch:
+                self.scheduled()
+            launch.assert_called_once()
+            self.assertFalse(calls)
+            self.db.execute("DELETE FROM after_turn_attempts WHERE witness LIKE 'prior-%'")
+            self.db.commit()
+            self.scheduled()
+        self.assertEqual(len(calls), 1)
+        self.assertIn('repair', calls[0])
+
     def test_predecessor_pass_cannot_promote_copied_feedback(self):
         self.checked('replayed-owner', 'correction', value='owner')
         self.checked('fresh-one', 'correction')

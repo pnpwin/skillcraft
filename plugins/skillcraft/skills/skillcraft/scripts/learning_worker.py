@@ -773,6 +773,9 @@ def _scheduled_training_evidence(config, db, rows):
         return rows
     from scripts.learning_reflection import _holdout_cases, _holdout_relation_turns, _relation_holdout_turn, _without_holdout
     from scripts.learning_followup_holdout import training_rows
+    from scripts.learning_repairs import unreserved_evidence
+
+    rows = unreserved_evidence(db, rows, config=config)
 
     if (config.get('automation') or {}).get('reflect') is not True:
         rows = training_rows(db, rows, config=config)
@@ -1038,6 +1041,10 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         report.update(source_canonical=str(source), linked_source=is_linked)
         from scripts.learning_promotion import promote, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
+        if scheduled:
+            from scripts.learning_repairs import guard_inputs
+
+            guard_inputs(db, config, None, rows=rows, source='evidence')
         if not scheduled and learning_dispatch.current() is not None:
             _guard_checkpoint(config, name, settings, source, is_linked)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):
