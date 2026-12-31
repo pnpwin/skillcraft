@@ -1570,6 +1570,13 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                         raise ValueError('A/B is disabled for this saved selection comparison')
                     retry = _review_evidence(config, db, plan, entry, reload_config, reader=reader)
                 elif plan.get('description'):
+                    # Check eligibility before dispatching new work. An installed
+                    # revision can only finish its own prior exchange here.
+                    if not interrupted and not policy.get('include_existing', True) and not any(
+                            group['target'] == plan['target']
+                            and group['events'][-1]['after_hash'] == entry['active_hash']
+                            for group in list_pending_publications(config['state'], recheck=recheck)):
+                        raise ValueError('Periodic review of existing skills is disabled')
                     from scripts.learning_description import review as review_description
                     # The comparison is already complete after a swap. Waiting for
                     # a missing catalog probe must not retire it as partial A/B.

@@ -426,15 +426,6 @@ def review(config, db, plan, entry, directory, policy, reload_config, interrupte
         with input_reader(config, db) as reader:
             _recover_selection(config, plan, entry, directory, reader, reload_config, options, guard, record)
         return _publish_selection(config, db, entry, options, guard, record, candidate)
-    # This gate admits new work. After an exchange the old version can no
-    # longer be the active publication. Confirmation above cannot install it.
-    if not policy.get('include_existing', True):
-        from scripts.learning_publications import list_pending_publications
-
-        with input_reader(config, db) as reader:
-            if not any(group['target'] == str(live) and group['events'][-1]['after_hash'] == version
-                       for group in list_pending_publications(config['state'], recheck=reader.check)):
-                raise ValueError('Periodic review of existing skills is disabled')
     guard()
     guard_model_input(lambda _: guard())
     if 'codex' in options and not _codex_descriptions_visible(config, options['codex'], name):
