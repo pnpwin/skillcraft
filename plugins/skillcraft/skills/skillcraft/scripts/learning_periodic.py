@@ -172,7 +172,7 @@ def _training_note(row):
     return note[:500]
 
 
-def _evidence(db, config, name, version, *, active_review=False, handled=None, turns=None):
+def _evidence(db, config, name, version, *, active_review=False, handled=None, turns=None, reserved=()):
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_reflection import _evidence as reflected_evidence, _holdout_relation_turns, early_evidence
 
@@ -221,6 +221,10 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None, t
                 handled.add(row['case_id'])
             continue
         result.append({'id': f"evidence:{row['id']}", 'case_id': row['case_id'], 'note': _training_note(row)})
+    if reserved:
+        if handled is not None:
+            handled.update(r['case_id'] for r in result if r['case_id'] and r['id'] in reserved)
+        result = [r for r in result if r['id'] not in reserved]
     return result[-24:]
 
 
@@ -293,7 +297,16 @@ def _optimizer(options, settings, policy):
     return optimizer_profile(options, settings.get('optimizer'))
 
 
-def _draft(config, entry, options, settings, policy, current, live, train, signals, key, item_dir, guard):
+def _draft(config, entry, options, settings, policy, current, live, train, signals, key, item_dir, guard, *, db):
+    from scripts.learning_repairs import optimizer_attempt
+    from scripts.runtime import guard_model_input, model_inputs, ModelLaunchDenied
+
+    def check_inputs(_):
+        try:
+            guard()
+        except ERRORS as error:
+            raise ModelLaunchDenied(str(error)) from error
+
     harness, route, model = _optimizer(options, settings, policy)
     patterns = settings.get('editable', EDITABLE)
     training = [{'id': row['id'], 'prompt': sanitize(row['prompt']), 'checks': row.get('checks', []),
@@ -327,12 +340,17 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
                 raise ValueError('Prior optimizer call was interrupted; retry in the next window')
             require_model_consent()
             guard()
-            with approved_runner(config, harness, route, skill_name=entry['name']):
+            with approved_runner(config, harness, route, skill_name=entry['name']), model_inputs():
+                guard_model_input(check_inputs)
                 editable = settings.get('editable') or []
                 text_only = any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable)
-                result = run_model(prompt, attempt, model, mode='optimizer', harness=harness,
-                                   timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
-                                   text_only=text_only)
+
+                def optimize():
+                    return run_model(prompt, attempt, model, mode='optimizer', harness=harness,
+                                     timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
+                                     text_only=text_only)
+
+                result = optimizer_attempt(config, db, entry, attempt, optimize)
             if result['status'] != 'completed':
                 raise ValueError(f"Periodic optimizer did not complete: {result['status']}")
             proposal = validate_proposal(parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8')))
@@ -358,7 +376,8 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
     return stage_candidate(content_path=content, state_dir=config['state'], project_root=config['root'],
                            name=entry['name'], kind='revision', source_path=live, collision_roots=scopes,
                            expected_source_hash=entry['active_hash'], candidate_id=f'periodic-{key[:40]}',
-                           requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source)
+                           requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source,
+                           periodic_problem=entry.get('problem'))
 
 
 def _script_changes(source, candidate):
@@ -684,13 +703,18 @@ def _plans(config, db, policy):
         elif row['kind'] == policy['mode']:
             seen[row['target']] = row['evidence_hash']
     periods = publication_turns(db, config, recheck=recheck)
-    outcomes_for = publication_outcomes(db, config, turns=periods)
-    from scripts import learning_repairs
+    from scripts import learning_problems, learning_repairs
 
-    problems = learning_repairs.confirmed(db, config) if improve else {}
+    history = learning_problems.status(db, config)['problems']
+    problems = {(p['name'], p['version']): p for p in history if improve and p['state'] == 'confirmed'}
+    repairs = {(p['name'], r['version']): r for p in history
+               if (r := p.get('repair')) and r['status'] != 'superseded'}
+    withheld = learning_repairs.periodic_withheld(db, repairs.values())
+    outcomes_for = publication_outcomes(db, config, turns=periods, repairs=repairs)
     publication_seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
     descriptions = opportunities(config, db, publication_seen) if pair else {}
-    ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods)
+    ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods,
+                                withheld=withheld)
               if pair else [])
     # Even on the A/B path, Reflect can take well-founded corrections on selected
     # packages with no publication history. Its own policy governs promotion.
@@ -703,10 +727,11 @@ def _plans(config, db, policy):
         events = group['events'] if group else []
         latest = events[-1] if events else None
         turns = periods.get((name, version))
-        evidence = _evidence(db, config, name, version, active_review=True, turns=turns)
+        evidence = _evidence(db, config, name, version, active_review=True, turns=turns, reserved=withheld)
         outcomes = outcomes_for(name, version, latest['before_hash'] if latest else None)
         experience = (_experience_sources(config, db, name, version, turns=turns)
                       if improve and config['automation'].get('reflect') else [])
+        experience = [i for i in experience if f'observation:{i}' not in withheld]
         evidence_hash = fingerprint([name, version, evidence, outcomes, experience, config['fingerprint'],
                                      config.get('activity_v1'), config.get('continuous_disabled')])
         if problem := problems.get((name, version)):
@@ -745,7 +770,7 @@ def _plans(config, db, policy):
     return list(selected.values())
 
 
-def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions, periods):
+def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptions, periods, *, withheld=()):
     legacy_starts = None
     ranked = []
     continuous = continuous_controls(config)
@@ -755,7 +780,7 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
         name = latest['name']
         handled = set()
         turns = periods.get((name, latest['after_hash']))
-        evidence = _evidence(db, config, name, latest['after_hash'], handled=handled, turns=turns)
+        evidence = _evidence(db, config, name, latest['after_hash'], handled=handled, turns=turns, reserved=withheld)
         previous_hash = latest['before_hash']
         outcomes = outcomes_for(name, latest['after_hash'], previous_hash)
         evidence_hash = fingerprint([evidence, outcomes]) if outcomes else fingerprint(evidence)
@@ -914,6 +939,8 @@ def _write_report(directory, report):
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
     if report.get('status') == 'stale_inputs':
         sections.insert(0, '<p>Approved inputs changed or were not recorded. The next review selects again.</p>')
+    for repair in report.get('repairs', ()):
+        sections.append(f"<p>Repair · {escape(repair['name'])} · {escape(repair['status'])}</p>")
     curator = report.get('curator') or {}
     if curator:
         summary_text = (f"Curator · {len(curator.get('inventory', []))} skills · "
@@ -982,17 +1009,24 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
 
     name = plan['name']
     repair = candidate = None
+    selected = {}
+    signals = {}
+
+    def stale_inputs(reserved):
+        return (any(row['id'] in reserved for row in selected.values())
+                or any(f'case:{case}' in reserved for case in signals.keys() - selected.keys()))
 
     def check_repair(reader):
-        if not repair:
+        if not repair and not signals:
             return
         if candidate:
             from scripts.learning_reflection import _candidate_already_written
 
             if _candidate_already_written(config, candidate):
                 return
-        if not learning_repairs.current(reader, config, repair, candidate=candidate):
-            raise ValueError('The confirmed problem changed during periodic improvement')
+        reserved = learning_repairs.current_withheld(reader, config, name, repair=repair, candidate=candidate)
+        if stale_inputs(reserved):
+            raise ValueError('Selected training evidence is no longer eligible')
 
     def guard():
         with input_reader(config, db) as reader:
@@ -1116,20 +1150,31 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
             entry['reason'] = 'Reflect already owns this improvement'
             return False
     signals = _training_signals(entry['audit'], splits['train'], plan['evidence'], repeats)
+    if withheld := plan.get('withheld'):
+        for item in plan['evidence']:
+            if item.get('id') in withheld:
+                signals.pop(item.get('case_id'), None)
     # Do not turn a handled case into another request via the regression fallback.
     for case in plan.get('handled_cases', ()):
         signals.pop(case, None)
     if not signals:
         entry['reason'] = 'No independently reproducible defect in approved training cases'
         return False
+    if repair and not learning_repairs.trains_on_problem(review_reader(config, db), problem, signals):
+        # Another approved case can still justify its own ordinary improvement.
+        # It cannot provide a publication receipt for this repair.
+        repair = None
+        entry.pop('problem')
     selected = {row['case_id']: row for row in plan['evidence'] if row['case_id'] in signals}
-    if selected and live_hash == latest['after_hash']:
+    if live_hash == latest['after_hash']:
         # A pause can span another queue's completion or a newly protected turn.
         # Revalidate the frozen inputs without adding fresh evidence to this job.
         reader = review_reader(config, db)
         turns = publication_turns(reader, config, recheck=getattr(reader, 'check', None))
-        eligible = _evidence(reader, config, name, latest['after_hash'], turns=turns.get((name, latest['after_hash'])))
-        if any(row not in eligible for row in selected.values()):
+        reserved = learning_repairs.current_withheld(reader, config, name, repair=repair)
+        eligible = _evidence(reader, config, name, latest['after_hash'],
+                             turns=turns.get((name, latest['after_hash'])), reserved=reserved) if selected else []
+        if stale_inputs(reserved) or any(row not in eligible for row in selected.values()):
             entry['reason'] = 'Selected training evidence is no longer eligible'
             return False
     from scripts.learning_curator import pinned_source
@@ -1145,6 +1190,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     basis = plan.get('optimizer_basis', plan['evidence_hash'])
     key = fingerprint([audit_key, signals, basis, policy.get('optimizer'), settings.get('optimizer'),
                        settings.get('editable')])
+    if plan.get('problem'):
+        key = fingerprint([key, plan['problem']])
     candidate_id = f'periodic-{key[:40]}'
     try:
         candidate, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
@@ -1156,8 +1203,12 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
                                                or candidate['candidate_hash'] != live_hash):
         raise ValueError('Active skill changed since the periodic audit')
     if not candidate:
+        if (learning_repairs.repeat_wait(db, repair)
+                and not (state / 'periodic-reviews' / 'artifacts' / key / 'proposal.json').is_file()):
+            entry.update(status='deferred_budget', reason='The rolling repair attempt budget is full')
+            return True
         candidate = _draft(config, entry, options, settings, policy, current, live, splits['train'], signals,
-                           key, directory, guard)
+                           key, directory, guard, db=db)
     if not candidate:
         entry['status'] = 'no_change'
         _finish_training(review_reader(config, db), plan, selected)
@@ -1201,6 +1252,9 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
 
     evidence = plan.get('evidence') or []
     experience = plan.get('experience_sources', [])
+    if withheld := plan.get('withheld'):
+        evidence = [item for item in evidence if item.get('id') not in withheld]
+        experience = [i for i in experience if f'observation:{i}' not in withheld]
     # A frozen plan may outlive two publications, ending at the same hash.
     turns = (publication_turns(reader, config, recheck=recheck).get((name, version))
              if evidence or experience else None)
@@ -1413,21 +1467,31 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     # cohorts cannot prove the original inputs. Preserve completed items and
     # let the next review select pending work under its own ID.
     stale_inputs = frozen.get('approval_hash') != approval_hash(config)
-    if not stale_inputs:
+
+    def report_repairs():
         from scripts import learning_problems
 
         with input_reader(config, db) as inputs:
-            learning_problems.reconcile(db, config, reader=inputs)
+            history = learning_problems.reconcile(db, config, reader=inputs)
+        report['repairs'] = [dict(p['repair'], name=p['name']) for p in history['problems'] if p.get('repair')]
+
+    if not stale_inputs:
+        report_repairs()
+    from scripts.learning_repairs import periodic_withheld
+
+    withheld = periodic_withheld(reader, report.get('repairs', [])) if not stale_inputs else set()
     waiting_for_node = False
     resumed_publications = None
     for index, plan in enumerate(plans):
+        if withheld:
+            plan = dict(plan, withheld=withheld)
         prior = report['items'][index] if index < len(report['items']) else {}
         if prior.get('finished') or (stale_inputs and prior.get('status') == 'needs_review'):
             continue
         _check_reader(reader)
         latest, start = plan['latest'], plan.get('start')
         item_directory = directory / sha256(plan['target'].encode()).hexdigest()[:16]
-        entry = {'name': plan['name'], 'target': plan['target'],
+        entry = {'name': plan['name'], 'target': plan['target'], 'review_id': review_id,
                  'active_hash': plan.get('active_hash') or latest['after_hash'],
                  'previous_hash': start['before_hash'] if start and not plan.get('blocked_reason') else None,
                  'publications': [] if plan.get('description') else plan['events'],
@@ -1537,6 +1601,9 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         report['status'] = 'stale_inputs'
         _write_report(directory, report)
         return report
+    if any(item.get('status') == 'applied' for item in report['items']):
+        # A strict optimizer may have just published in this same window.
+        report_repairs()
     continuous = continuous_controls(config)
     if continuous.get('curator') and 'curator' not in report:
         from scripts.learning_library import maintain

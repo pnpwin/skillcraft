@@ -773,6 +773,9 @@ def _scheduled_training_evidence(config, db, rows):
         return rows
     from scripts.learning_reflection import _holdout_cases, _holdout_relation_turns, _relation_holdout_turn, _without_holdout
     from scripts.learning_followup_holdout import training_rows
+    from scripts.learning_repairs import unreserved_evidence
+
+    rows = unreserved_evidence(db, rows, config=config)
 
     if (config.get('automation') or {}).get('reflect') is not True:
         rows = training_rows(db, rows, config=config)
@@ -803,6 +806,7 @@ def _scheduled_training_evidence(config, db, rows):
 def _scheduled_session_inputs(config, db, name, version, rows):
     """Build the same checked session split used by scheduled_revision."""
     from scripts.learning_observations import derived_cases, protected_session_cases
+    from scripts.learning_repairs import current_withheld
 
     observed = db.execute(
         "SELECT * FROM observations WHERE skill=? AND version=? "
@@ -819,10 +823,16 @@ def _scheduled_session_inputs(config, db, name, version, rows):
         relation_turns = _holdout_relation_turns(db, config)
         observed = [row for row in observed if not _relation_holdout_turn(row, relation_turns, json.loads(row['details']))]
     cases = [case for split in derived_cases(observed) for case in split]
+    # A shared prompt can have both an old repair input and a fresh check.
+    # Exclude reserved observations before picking one check per group, but
+    # keep the original success protections when building the holdout.
+    reserved = current_withheld(db, config, name)
+    eligible = [r for r in observed if f"observation:{r['id']}" not in reserved]
+    training = cases if len(eligible) == len(observed) else [case for split in derived_cases(eligible) for case in split]
     defects = {row['independent'] for row in rows
                if row['reproducible'] and row['kind'] in {'failure', 'correction'}}
     inherited = protected_session_cases(db, name, version)
-    train = [case for case in cases
+    train = [case for case in training
              if case['group'] in defects and not families([case]) & families(inherited)]
     holdout = [*inherited, *(case for case in cases
                              if case.get('protect') and not families([case]) & families(train + inherited))]
@@ -1038,6 +1048,11 @@ def revise(config, name, settings, source, version, rows, attempt, db, *, reuse_
         report.update(source_canonical=str(source), linked_source=is_linked)
         from scripts.learning_promotion import promote, tree_modes, verify_code
         approved = require_model_approval(config, name=name)
+        if scheduled:
+            from scripts.learning_repairs import guard_inputs
+
+            checks = tuple(case['id'] for case in session_inputs[0]) if session_inputs else ()
+            guard_inputs(db, config, None, rows=rows, source='evidence', session_checks=(name, checks))
         if not scheduled and learning_dispatch.current() is not None:
             _guard_checkpoint(config, name, settings, source, is_linked)
         if 'binary' in settings.get('harnesses', {}).get('codex', {}):

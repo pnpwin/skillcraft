@@ -11,18 +11,71 @@ def _table(db, name='learning_repair_jobs'):
 
 
 def reference(problem):
-    return {key: problem[key] for key in ('problem_id', 'source_id', 'version', 'name', 'defect', 'evidence_hash')}
+    ref = {key: problem[key] for key in ('problem_id', 'source_id', 'version', 'name', 'defect', 'evidence_hash')}
+    if problem.get('recurrence'):
+        ref['recurrence'] = problem['recurrence']
+    return ref
+
+
+def repeat_witness(problem):
+    """Reserve a repeat on the shared rolling budget when there is no early queue witness."""
+    if problem and problem.get('recurrence'):
+        return 'repair:' + _digest(*_key(problem))
+    return None
+
+
+def repeat_wait(db, problem):
+    if not repeat_witness(problem):
+        return None
+    from scripts.learning_after_turn import status
+
+    budget = status(db)
+    if budget['attempts_24h'] >= budget['attempt_limit_24h']:
+        return 'attempt_budget'
+    return None
+
+
+def optimizer_attempt(config, db, entry, attempt, run):
+    """Only a fresh periodic repeat needs a new slot. Audits and saved proposals do not."""
+    from scripts.learning_after_turn import release_attempt, reserve_attempt
+    from scripts.learning_dispatch import Deferred
+    from scripts.learning_retries import release_unstarted_attempt, retry_policy
+    from scripts.runtime import ModelLaunchDenied
+
+    witness = repeat_witness(entry.get('problem'))
+    if not witness:
+        return run()
+    batch = entry['review_id']
+    with retry_policy(config, db, batch, witness):
+        state = reserve_attempt(db, witness, batch)
+        if state == 'limit':
+            raise Deferred('deferred_budget')
+        if state != 'reserved':
+            raise ValueError('This repair has already received an optimizer attempt')
+        try:
+            result = run()
+        except ModelLaunchDenied as error:
+            if not error.previous_attempts:
+                release_attempt(db, witness, batch)
+            raise
+        if result.get('status') == 'preflight_error':
+            release_unstarted_attempt(db, witness, batch, attempt)
+        return result
 
 
 def _primary(db, problem):
     support = [f for f in problem['evidence'] if f['role'] == 'current'
                and f['basis'] in ('independently_checked_failure', 'repeated_problem')]
+    return observation_ids(db, problem['name'], problem['version'], support)
+
+
+def observation_ids(db, name, version, support):
     ids = {i for fact in support for i in fact['observation_ids']}
     mirrors = {f['attempt_id']: f['verdicts'] for f in support if f['client'] == 'hermes' and f['profile_id']}
     if mirrors:
         for i, kind, attempt in db.execute("""SELECT id,kind,json_extract(details,'$.hermes_attempt')
                 FROM observations WHERE harness='hermes' AND skill=? AND version=? AND json_valid(details)
-                AND kind IN ('failure','correction')""", (problem['name'], problem['version'])):
+                AND kind IN ('failure','correction','success')""", (name, version)):
             if kind in mirrors.get(attempt, ()):
                 ids.add(i)
     return ids
@@ -81,6 +134,8 @@ def describe(db, problems):
                 budget = budget or status(db)
                 if budget['attempts_24h'] >= budget['attempt_limit_24h']:
                     problem['improve']['reason'] = 'attempt_budget'
+        if problem['improve']['status'] in ('pending', 'pending_review') and (reason := repeat_wait(db, problem)):
+            problem['improve'].update(reason=reason)
 
 
 def _record(db, problem, *, job=None, reason=None, owned=()):
@@ -106,6 +161,8 @@ def retire(db, problems):
     if not _table(db):
         return
     for problem in problems:
+        if withheld := withheld_ids([problem]):
+            _settle_overlaps(db, 0, withheld)
         db.execute("""UPDATE learning_repair_jobs SET reason='problem_changed'
             WHERE problem_id=? AND (evidence_hash<>? OR ?) AND reason IS NOT 'problem_changed'
             AND queue_id IN (SELECT id FROM after_turn_queue WHERE status='pending'
@@ -126,14 +183,15 @@ def selection(db, config, rows):
                 FROM learning_repair_jobs j JOIN json_each(j.owned) s"""):
             (ids if bound else retired).add(value)
     sources = {}
+    feedback = ('correction', 'success') if _table(db, 'learning_problems') else ('correction',)
     for row in rows:
-        if row['id'] not in ids and row['kind'] == 'correction' and row['skill']:
+        if row['id'] not in ids and row['kind'] in feedback and row['skill']:
             sources.setdefault((row['skill'], row['version']), []).append(row)
     if sources:
-        for key, problem in confirmed(db, config).items():
+        for key, problem in confirmed(db, config, withheld=ids).items():
             if key in sources:
                 primary = _primary(db, problem)
-                if _job(db, problem) or blocked(config, problem):
+                if _job(db, problem) or blocked(config, problem) or repeat_wait(db, problem):
                     ids.update(primary)
                 else:
                     ids.update(primary & _handled(db, sources[key]))
@@ -144,21 +202,31 @@ def selection(db, config, rows):
     return ids | (retired - owners.keys()), owners
 
 
-def unreserved_evidence(db, rows):
+def unreserved_evidence(db, rows, *, config=None):
     """Keep the ordinary optimizer from spending again on the same receipts."""
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_periodic import _same_finding
 
-    if not rows or not _table(db):
+    if not rows or not (_table(db) or _table(db, 'learning_problems')):
         return rows
     mirrors = {(r['origin'], r['witness']): r for r in rows if r['origin'] in ('session', 'tool_check')}
     if not mirrors:
         return rows
+    name, version = rows[0]['skill'], rows[0]['version']
+    repeated = set()
+    if config and name in config.get('skills', {}):
+        # A repeat can be waiting for budget even before it owns a queue
+        # item. Its mirror may not route around the wait as ordinary work.
+        local = dict(config, skills={name: config['skills'][name]})
+        problem = confirmed(db, local, withheld=repeated).get((name, version))
+        if problem and problem.get('recurrence'):
+            repeated.update(_primary(db, problem))
+    if _table(db):
+        repeated.update(r[0] for r in db.execute("""SELECT s.value FROM learning_repair_jobs j
+            JOIN json_each(j.owned) s WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL"""))
     owned = set()
-    for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=? AND id IN (
-            SELECT s.value FROM learning_repair_jobs j JOIN json_each(j.owned) s
-            WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL)""",
-                          (rows[0]['skill'], rows[0]['version'])):
+    for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=?
+            AND id IN (SELECT value FROM json_each(?))""", (name, version, json.dumps(sorted(repeated)))):
         for key in evidence_witnesses(row):
             if _same_finding(row, mirrors.get(key)):
                 owned.add(mirrors[key]['id'])
@@ -182,18 +250,69 @@ def _handled(db, rows):
             or any(_same_finding(r, consumed.get(k)) for k in evidence_witnesses(r))}
 
 
-def confirmed(db, config):
+def withheld_ids(problems):
+    return {i for p in problems for i in p.get('repair', {}).get('withheld_observation_ids', ())}
+
+
+def periodic_withheld(db, repairs, *, claimed=()):
+    """Translate both forms of the same receipt before limiting or ranking a cohort."""
+    from scripts.learning_observations import evidence_witnesses
+    from scripts.learning_periodic import _same_finding
+
+    ids = {i for repair in repairs for i in repair.get('withheld_observation_ids', ())}
+    ids.update(claimed)
+    if not ids:
+        return set()
+    excluded = {f'observation:{i}' for i in ids}
+    for row in _observations(db, ids):
+        if row['case_id']:
+            excluded.add(f"case:{row['case_id']}")
+        for origin, witness in evidence_witnesses(row):
+            receipt = db.execute("SELECT * FROM evidence WHERE witness=? AND origin=? AND skill=? AND version=?",
+                                 (witness, origin, row['skill'], row['version'])).fetchone()
+            if _same_finding(row, receipt):
+                excluded.add(f"evidence:{receipt['id']}")
+    return excluded
+
+
+def current_withheld(db, config, name, *, repair=None, candidate=None):
+    """Recheck a late task receipt even when the frozen plan had no known repeat."""
+    from scripts.learning_problems import for_skill
+
+    if not repair and not _table(db, 'learning_problems'):
+        return set()
+    problems = for_skill(db, config, name, pending=candidate)
+    if repair and not _confirmed(problems, repair):
+        raise ValueError('The confirmed problem changed during periodic improvement')
+    # A late check can also promote a weak signal to a confirmed recurrence.
+    # Only its designated job may then spend the next repair attempt.
+    claimed = set()
+    if not repair:
+        for problem in problems.values():
+            if problem.get('recurrence') and problem['state'] == 'confirmed':
+                claimed.update(_primary(db, problem))
+    return periodic_withheld(db, [p['repair'] for p in problems.values() if p.get('repair')], claimed=claimed)
+
+
+def confirmed(db, config, *, withheld=None):
     from scripts import learning_problems
 
-    return {(p['name'], p['version']): p for p in learning_problems.status(db, config)['problems']
-            if p['state'] == 'confirmed'}
+    problems = learning_problems.status(db, config)['problems']
+    if withheld is not None:
+        withheld.update(withheld_ids(problems))
+    return {(p['name'], p['version']): p for p in problems if p['state'] == 'confirmed'}
 
 
 def current(db, config, ref, *, candidate=None):
-    from scripts.learning_problems import confirmed_problem
+    from scripts.learning_problems import for_skill
 
-    p = confirmed_problem(db, config, ref, pending=candidate)
-    if p and reference(p) == {k: ref[k] for k in reference(p)}:
+    return _confirmed(for_skill(db, config, ref['name'], pending=candidate), ref)
+
+
+def _confirmed(problems, ref):
+    p = problems.get(ref['problem_id'])
+    if (p and p['state'] == 'confirmed' and p.get('recurrence') == ref.get('recurrence')
+            and all(ref.get(k) == v for k, v in reference(p).items())):
         return p
     return None
 
@@ -201,6 +320,11 @@ def current(db, config, ref, *, candidate=None):
 def _observations(db, ids):
     return db.execute('SELECT * FROM observations WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id',
                       (json.dumps(sorted(ids)),)).fetchall()
+
+
+def trains_on_problem(db, problem, signals):
+    """A reproduced regression can be unrelated to the defect that raised priority."""
+    return any(row['case_id'] in signals for row in _observations(db, _primary(db, problem)))
 
 
 def _receipt(db, rows):
@@ -382,7 +506,10 @@ def pending(db, config, *, reader=None, scheduled=False):
         return
     # A repeated input may add a new observation without a new job.
     # Claim the additional receipt before either ordinary planner runs.
-    for problem in _reconcile(db, config, reader):
+    problems = _reconcile(db, config, reader)
+    if early and (withheld := withheld_ids(problems)):
+        _settle_overlaps(journal, 0, withheld)
+    for problem in problems:
         if problem['state'] == 'confirmed' and (early or _job(journal, problem)):
             bind(journal, config, problem)
 
@@ -436,6 +563,9 @@ def guard_inputs(db, config, binding, **checks):
     """Recheck the original decision at each actual model admission."""
     from scripts.runtime import guard_model_input, ModelLaunchDenied
 
+    if not binding and not _table(db, 'learning_problems'):
+        return
+
     def check(_):
         try:
             require(db, config, binding, **checks)
@@ -453,11 +583,26 @@ def require_before_write(db, config, binding, record):
         require(db, config, binding, candidate=record)
 
 
-def require(db, config, binding, *, rows=None, candidate=None):
+def require(db, config, binding, *, rows=None, candidate=None, source='observation', session_checks=None):
     """A problem is justification to reconsider a lesson, never approval to publish it."""
     from scripts.learning_reflection import _holdout_cases, _without_holdout
 
     if not binding:
+        # A late check can identify an ordinary planned lesson as a repeat.
+        # Keep a mixed request intact and let the next pass reselect fresh rows.
+        by_name = {}
+        for row in rows or ():
+            if ('skill' in row.keys() and row['skill'] in config.get('skills', {})
+                    and row['kind'] in ('success', 'failure', 'correction')):
+                by_name.setdefault(row['skill'], set()).add(f"{source}:{row['id']}")
+        if session_checks:
+            skill, checks = session_checks
+            for case_id in checks:
+                if case_id.startswith('session-'):
+                    by_name.setdefault(skill, set()).add('observation:' + case_id.removeprefix('session-'))
+        for name, ids in by_name.items():
+            if ids.intersection(current_withheld(db, config, name, candidate=candidate)):
+                raise ValueError('The selected observations repeat an earlier repair input')
         return
     problem = current(db, config, binding, candidate=candidate)
     if not problem or blocked(config, problem) or not _approved(db, config):

@@ -1318,12 +1318,13 @@ class LearningScopeTests(unittest.TestCase):
             ]})
             return {'status': 'completed'}
 
-        with (patch.object(learning_periodic, 'run_model', side_effect=propose),
+        with (learning.connection(config) as db,
+              patch.object(learning_periodic, 'run_model', side_effect=propose),
               patch.object(learning_periodic, 'require_model_consent')):
             candidate = learning_periodic._draft(
                 config, {'name': 'demo', 'active_hash': before}, {'codex': {'model': 'gpt-test'}},
                 config['skills']['demo'], {}, source, source, [{'id': 'case', 'prompt': 'Print fixed.'}],
-                {'case': 'Approved correction'}, 'scope-fixture', directory, lambda: None,
+                {'case': 'Approved correction'}, 'scope-fixture', directory, lambda: None, db=db,
             )
         self.assertTrue(candidate['requires_manual_apply'])
         self.assertEqual(str(source), candidate['target_path'])
