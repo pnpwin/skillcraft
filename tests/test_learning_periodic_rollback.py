@@ -123,12 +123,91 @@ class PeriodicRollbackTests(unittest.TestCase):
         self.assertEqual('audited', read_json(self.report)['items'][0]['status'])
         self.finish()
 
-    def test_report_saved_before_journal_write(self):
-        with patch.object(periodic, '_record_target', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+    def stop_after_report(self):
+        with (patch.object(periodic, '_record_target', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
             self.fx.review(1)
         self.assertEqual('rolled_back', read_json(self.report)['items'][0]['status'])
         self.assertEqual([], self.seen())
+
+    def test_report_saved_before_journal_write(self):
+        self.stop_after_report()
         self.finish()
+
+    def test_saved_rollback_requires_the_same_audit(self):
+        self.stop_after_report()
+        report = read_json(self.report)
+        report['items'][0]['regressions'][0]['active_passes'] = 1
+        write_json(self.report, report)
+        self.assert_uncredited()
+
+    def test_saved_rollback_requires_the_same_publication(self):
+        self.stop_after_report()
+        record = read_json(self.path)
+        record['publication']['event_id'] = 'another:' + record['candidate_hash']
+        write_json(self.path, record)
+        self.assert_uncredited()
+
+    def test_saved_rollback_requires_the_receipt(self):
+        self.stop_after_report()
+        record = read_json(self.path)
+        record['rollback'].pop('periodic_audit', None)
+        write_json(self.path, record)
+        self.assert_uncredited()
+
+    def test_a_saved_report_cannot_credit_a_manual_restore(self):
+        with (patch.object(candidates, 'rollback_candidate', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.fx.review(1)
+        self.rollback(candidate_id=self.record['id'], state_dir=self.state)
+        report = read_json(self.report)
+        report['items'][0].update(status='rolled_back', regression_action='rolled_back', restored_hash=self.before)
+        write_json(self.report, report)
+        self.assert_uncredited()
+
+    def legacy_report(self):
+        self.stop_after_report()
+        cohort = self.folder / 'cohort.json'
+        data = read_json(cohort)
+        data['plans'][0].pop('rollback_receipts', None)
+        write_json(cohort, data)
+        record = read_json(self.path)
+        record['rollback'].pop('periodic_audit', None)
+        write_json(self.path, record)
+        report = read_json(self.report)
+        del report['items'][0]['review_id']
+        write_json(self.report, report)
+        return report
+
+    def test_legacy_saved_result_can_still_finish(self):
+        self.legacy_report()
+        self.finish()
+
+    def test_legacy_result_from_another_review_is_not_credited(self):
+        report = self.legacy_report()
+        report['review_id'] = 7
+        write_json(self.report, report)
+        self.assert_uncredited()
+
+    def test_legacy_header_cannot_override_a_conflicting_item(self):
+        report = self.legacy_report()
+        report['items'][0]['review_id'] = 7
+        write_json(self.report, report)
+        self.assert_uncredited()
+
+    def test_current_report_header_must_match_the_review(self):
+        self.stop_after_report()
+        report = read_json(self.report)
+        report['review_id'] = 7
+        write_json(self.report, report)
+        self.assert_uncredited()
+
+    def test_current_report_still_requires_the_review_id_on_the_item(self):
+        self.stop_after_report()
+        report = read_json(self.report)
+        del report['items'][0]['review_id']
+        write_json(self.report, report)
+        self.assert_uncredited()
 
     def test_write_error_keeps_the_saved_audit_available(self):
         def stop(path, report):
@@ -144,10 +223,7 @@ class PeriodicRollbackTests(unittest.TestCase):
 
     def test_recovered_report_is_saved_before_the_journal(self):
         self.stop_after_restore()
-        with patch.object(periodic, '_record_target', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.fx.review(1)
-        self.assertEqual('rolled_back', read_json(self.report)['items'][0]['status'])
-        self.assertEqual([], self.seen())
+        self.stop_after_report()
         self.finish()
 
     def test_unrelated_later_visit_does_not_replace_the_missing_journal_entry(self):
@@ -243,6 +319,7 @@ class PeriodicRollbackTests(unittest.TestCase):
         record['rollback'].pop('periodic_audit', None)
         write_json(self.path, record)
         self.assert_uncredited()
+        self.assertIn('No receipt', read_json(self.report)['items'][0]['reason'])
 
     def test_different_publication_is_not_credited(self):
         self.stop_after_restore()

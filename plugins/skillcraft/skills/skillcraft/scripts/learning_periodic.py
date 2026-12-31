@@ -850,7 +850,7 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
                     not outcomes.get('risk'), not evidence)
         ranked.append((priority, {'target': group['target'], 'name': name, 'latest': latest, 'start': start,
                                   'events': [event['event_id'] for event in pending] or [latest['event_id']],
-                                  'blocked_reason': blocked_reason,
+                                  'blocked_reason': blocked_reason, 'rollback_receipts': True,
                                   'outcomes': outcomes, 'outcome_only': outcome_only and not pending,
                                   'handled_cases': sorted(handled - {row.get('case_id') for row in evidence}),
                                   'evidence': evidence, 'evidence_hash': evidence_hash, 'optimizer_basis': basis}))
@@ -987,18 +987,31 @@ def _completed_rollback(config, plan, prior, reader):
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'], recheck=reader.check)
     if record.get('status') != 'rolled_back':
         return False
+    reported = prior.get('status') == 'rolled_back'
+    if reported:
+        # Reconstruct exactly what the worker saved just before rollback.
+        prior = dict(prior, status='audited')
+        if prior.pop('regression_action') != 'rolled_back' or prior.pop('restored_hash') != latest['before_hash']:
+            raise ValueError('Saved rollback result does not match the periodic audit')
     restored = record.get('rollback') or {}
     publication = record.get('publication') or {}
-    if (restored.get('periodic_audit') != _rollback_receipt(plan, prior)
-            or publication.get('event_id') != latest['event_id'] or publication.get('active') is not False
+    if not isinstance(restored, dict) or not restored.get('periodic_audit'):
+        raise ValueError('No receipt links this rollback to the saved periodic audit')
+    if (restored['periodic_audit'] != _rollback_receipt(plan, prior)
+            or not isinstance(publication, dict) or publication.get('event_id') != latest['event_id']
+            or publication.get('active') is not False or record.get('target_path') != plan['target']
+            or restored.get('source') != plan['target']
             or record.get('kind') != 'revision' or record.get('candidate_hash') != version
             or record.get('source_hash') != latest['before_hash']
             or restored.get('before_hash') != version or restored.get('after_hash') != latest['before_hash']):
         raise ValueError('Rollback does not match the saved periodic audit')
+    if reported:
+        # The report attests to the completed tree check. A later owner edit
+        # cannot change that historical result. No more filesystem work is due.
+        return True
     reader.check()
     live, linked = source_identity(config, config['skills'][plan['name']])
-    if (linked or str(live) != plan['target'] or record.get('target_path') != str(live)
-            or restored.get('source') != str(live) or not restored.get('directory_identity')
+    if (linked or str(live) != plan['target'] or not restored.get('directory_identity')
             or learning_promotion.directory_identity(live) != restored['directory_identity']
             or tree_hash(live, recheck=reader.check) != latest['before_hash']
             or learning_promotion.tree_modes(live) != restored.get('after_modes')
@@ -1566,12 +1579,24 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                  'publications': [] if plan.get('description') else plan['events'],
                  'outcomes': plan.get('outcomes') or {},
                  'status': 'checking', 'audit': {}}
-        if prior.get('status') == 'audited' and prior.get('regressions'):
+        reported = prior.get('status') == 'rolled_back'
+        if reported or (prior.get('status') == 'audited' and prior.get('regressions')):
             try:
-                if prior.get('review_id') != review_id:
+                # Legacy reports have the ID in the header only. Never let
+                # that fallback override an explicit ID or apply to new work.
+                legacy = not plan.get('rollback_receipts')
+                if legacy and 'review_id' not in prior:
+                    prior = dict(prior, review_id=report.get('review_id'))
+                if report.get('review_id') != review_id or prior.get('review_id') != review_id:
                     raise ValueError('Saved audit belongs to another review')
-                with input_reader(config, db) as inputs:
-                    if _completed_rollback(config, plan, prior, inputs):
+                # A legacy rolled_back item already attested to the exchange.
+                # An audited item alone always needs a candidate receipt.
+                if not (reported and legacy):
+                    with input_reader(config, db) as inputs:
+                        completed = _completed_rollback(config, plan, prior, inputs)
+                    if reported and not completed:
+                        raise ValueError('Saved rollback requires the completed automatic revision')
+                    if completed and not reported:
                         prior = dict(prior, status='rolled_back', regression_action='rolled_back',
                                      restored_hash=latest['before_hash'])
             except (KeyError, TypeError, ValueError, FileNotFoundError) as error:
@@ -1613,7 +1638,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                     # transaction. Only finish bookkeeping for that same item.
                     if (not entry['previous_hash'] or prior.get('restored_hash') != entry['previous_hash']
                             or any(prior.get(key) != entry[key] for key in
-                                   ('review_id', 'name', 'target', 'active_hash', 'previous_hash', 'publications'))):
+                                   ('name', 'target', 'active_hash', 'previous_hash', 'publications'))):
                         raise ValueError('Saved rollback result does not match the periodic cohort')
                     entry.update(prior)
                     # The target visit and the outcome rows commit together.

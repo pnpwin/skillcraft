@@ -799,6 +799,9 @@ rollback result. On restart, the worker can use this receipt to finish the
 original report and journal even if the approved examples have since changed.
 It preserves owner edits, pins and newer publications. When the report still
 says `audited`, identical restored bytes alone cannot prove an automatic rollback.
+For new selections, the worker also checks the receipt when the saved report
+already says `rolled_back`. Older selections can finish the journal from an
+existing matching `rolled_back` item.
 
 ## Library review
 
