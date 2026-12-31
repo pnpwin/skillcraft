@@ -1065,6 +1065,22 @@ class JournalTest(unittest.TestCase):
     def test_exact_hermes_copy_has_one_witness_and_either_valid_period(self):
         self.check_first_publication_profiles(same=True)
 
+    def test_withholding_a_second_hermes_copy_excludes_both_forms_without_changing_owner(self):
+        from scripts import learning_outcomes, learning_periodic, learning_repairs
+
+        self.check_first_publication_profiles(same=True)
+        version = self.loaded[0]['snapshot_hash']
+        with learning.connection(self.config) as db:
+            later, = [r for r in learning_outcomes._journal_reads(db, mirrors=True)
+                      if r['skill'] == 'one' and r['started_at_ms'] == 21]
+            facts = [dict(observation_ids=[], client='hermes', profile_id=later['profile_id'],
+                          attempt_id=later['id'], verdicts=['correction'])]
+            self.assertFalse(learning_repairs.observation_ids(db, 'one', version, facts))
+            blocked = learning_repairs.observation_ids(db, 'one', version, facts, withheld=True)
+            self.assertEqual(len(blocked), 1)
+            reserved = learning_repairs.periodic_withheld(db, [dict(withheld_observation_ids=blocked)])
+            self.assertFalse(learning_periodic._evidence(db, self.config, 'one', version, reserved=reserved))
+
     def check_first_publication_profiles(self, *, same=False):
         from scripts import learning_outcomes, learning_periodic
         from scripts.learning_journal import _digest

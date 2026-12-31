@@ -1215,6 +1215,16 @@ def with_hermes_note(db, row):
     return row
 
 
+def hermes_attempts(details, *, include_copies=False):
+    """Only the primary attempt owns a correction. All exact copies can exclude it."""
+    if not isinstance(details, dict) or not isinstance(details.get('hermes_attempt'), str):
+        return
+    yield details['hermes_attempt']
+    copies = details.get('hermes_period_copies')
+    if include_copies and isinstance(copies, list):
+        yield from (key for key in copies if isinstance(key, str))
+
+
 def _link_imported_attempt(db, values, detail, columns):
     """Keep one exact correction and its automatic period links across profile moves."""
     prior = db.execute("SELECT * FROM observations WHERE witness=? AND json_valid(details)",

@@ -490,11 +490,10 @@ class _Period:
         if self.single and row['harness'] == 'hermes' and 'details' in row.keys():
             # The automatic import binds this ID to the profile. Two profiles
             # can use identical session and turn names for different evidence.
-            details = _mapping(row['details'])
-            attempt = details.get('hermes_attempt')
-            copies = details.get('hermes_period_copies', [])
-            links = [attempt, *copies] if isinstance(copies, list) else [attempt]
-            known = [self.mirrors[key] for key in links if isinstance(key, str) and key in self.mirrors]
+            from scripts.learning_observations import hermes_attempts
+
+            links = hermes_attempts(_mapping(row['details']), include_copies=True)
+            known = [self.mirrors[key] for key in links if key in self.mirrors]
             if known:
                 return any(known)
         return self.reads.get(_key(row), self.single)

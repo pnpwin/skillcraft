@@ -131,7 +131,7 @@ def _current(db, config, scope, known, *, pending=None):
             from scripts.learning_repairs import observation_ids
 
             withheld = result.get('withheld', [])
-            repair['withheld_observation_ids'] = sorted(observation_ids(db, name, version, withheld))
+            repair['withheld_observation_ids'] = sorted(observation_ids(db, name, version, withheld, withheld=True))
             problems[old['problem_id']] = learning_repair_history.retired(old, repair)
         facts = result.get('evidence')
         if not facts:

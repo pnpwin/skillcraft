@@ -69,14 +69,17 @@ def _primary(db, problem):
     return observation_ids(db, problem['name'], problem['version'], support)
 
 
-def observation_ids(db, name, version, support):
+def observation_ids(db, name, version, support, *, withheld=False):
     ids = {i for fact in support for i in fact['observation_ids']}
     mirrors = {f['attempt_id']: f['verdicts'] for f in support if f['client'] == 'hermes' and f['profile_id']}
     if mirrors:
-        for i, kind, attempt in db.execute("""SELECT id,kind,json_extract(details,'$.hermes_attempt')
+        from scripts.learning_observations import hermes_attempts
+
+        for i, kind, details in db.execute("""SELECT id,kind,details
                 FROM observations WHERE harness='hermes' AND skill=? AND version=? AND json_valid(details)
                 AND kind IN ('failure','correction','success')""", (name, version)):
-            if kind in mirrors.get(attempt, ()):
+            links = hermes_attempts(json.loads(details), include_copies=withheld)
+            if any(kind in mirrors.get(attempt, ()) for attempt in links):
                 ids.add(i)
     return ids
 
