@@ -295,23 +295,32 @@ class OutcomesTests(JournalFixture):
         self.assertEqual(result['active']['corrections'], 2)
         self.assertTrue(result['risk'])
 
-    def test_passing_replay_cannot_erase_the_original_correction_family(self):
+    def test_replay_cannot_erase_the_original_correction_family(self):
         self.feedback(self.turn('prior', OLD), OLD, 'success')
-        for direct_first in (True, False):
-            with self.subTest(direct_first=direct_first):
-                self.db.execute('SAVEPOINT delivery')
-                if direct_first:
-                    self.checked(self.turn('pass', NEW), NEW, value='pear')
-                self.corrected_retry('one', 'pear')
-                if not direct_first:
-                    self.checked(self.turn('pass', NEW), NEW, value='pear')
-                self.corrected_retry('two', 'plum')
-                result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
-                self.db.execute('ROLLBACK TO delivery')
-                self.db.execute('RELEASE delivery')
-                self.assertEqual(result['active']['measured_tasks'], 2)
-                self.assertEqual(result['matched_measured_tasks']['active'], 2)
-                self.assertTrue(result['risk'])
+        for replay_first in (True, False):
+            for kind in ('direct', 'retry', 'corrected'):
+                with self.subTest(replay_first=replay_first, kind=kind):
+                    self.check_family_replay(replay_first, kind)
+
+    def check_family_replay(self, replay_first, kind):
+        self.db.execute('SAVEPOINT delivery')
+        if not replay_first:
+            self.corrected_retry('one', 'pear')
+        replay = self.turn('pass', NEW, key='other', task='copy')
+        if kind == 'corrected':
+            self.feedback(replay, NEW, 'correction')
+        if kind != 'direct':
+            replay = self.turn('pass', NEW, turn='retry', task='copy')
+        self.checked(replay, NEW, value='pear')
+        if replay_first:
+            self.corrected_retry('one', 'pear')
+        self.corrected_retry('two', 'plum')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.db.execute('ROLLBACK TO delivery')
+        self.db.execute('RELEASE delivery')
+        self.assertEqual(result['active']['measured_tasks'], 2)
+        self.assertEqual(result['matched_measured_tasks']['active'], 2)
+        self.assertTrue(result['risk'])
 
     def test_client_switch_or_missing_client_cannot_reopen_for_regression(self):
         for previous, current in [('codex_cli', 'codex_desktop'), ('codex_cli', 'opencode'),

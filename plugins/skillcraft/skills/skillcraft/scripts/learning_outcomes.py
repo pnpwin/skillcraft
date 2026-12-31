@@ -358,6 +358,12 @@ def _retry_inputs(attempts):
     return {first: next(iter(keys)) for first, keys in inputs.items() if len(keys) == 1}
 
 
+def _family_evidence(row):
+    # A retry disqualifies first pass, but cannot outweigh an explicit
+    # correction. A one-off request cannot displace a repeated family.
+    return row['corrected'] or row['failed'], row['bad'], row['repeated']
+
+
 def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
     attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns)
     retries = _retry_inputs(attempts) if sources is not None else {}
@@ -402,12 +408,11 @@ def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
         if previous is not None:
             # A successful replay cannot erase a correction's original family.
             # Conflicting corrections cannot be attributed by delivery order.
-            if previous['bad'] and not current['bad']:
+            if _family_evidence(previous) > _family_evidence(current):
                 current['family'] = previous['family']
                 current['repeated'] = previous['repeated']
-            elif previous['bad'] == current['bad'] and previous['family'] != current['family']:
+            elif _family_evidence(previous) == _family_evidence(current) and previous['family'] != current['family']:
                 current['family'] = None
-                current['repeated'] = False
             for field in ('bad', 'corrected', 'failed', 'verified', 'native_failure'):
                 current[field] |= previous[field]
         if include_evidence:
