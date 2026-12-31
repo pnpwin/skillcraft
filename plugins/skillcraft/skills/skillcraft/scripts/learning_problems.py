@@ -157,7 +157,8 @@ def _current(db, config, scope, known, *, pending=None):
             from scripts.learning_repairs import repair_exclusions
 
             repair['withheld_observation_ids'] = repair_exclusions(
-                db, name, version, result, recurring=repair['status'] == 'recurring')
+                db, name, version, result, recurring=repair['status'] == 'recurring',
+                repair=repair if event.get('lesson_id') else None)
             problems[old['problem_id']] = learning_repair_history.retired(old, repair)
         facts = result.get('evidence')
         if not facts:
