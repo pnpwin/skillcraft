@@ -614,6 +614,14 @@ priority, even if the turn was synced automatically in the past.
 This signal supplies no training text, permission to run A/B or decision
 to publish or roll back.
 
+Starting with the first dated revision, periodic review uses the same
+time boundaries as the current assessment. Known task times must be
+strictly before the exchange intent or strictly after confirmation on
+the corresponding version. For a single revision, missing times do not
+invalidate other evidence. Standalone comparison results and feedback
+without a journaled attempt remain available. A checked input seen before
+the repair cannot certify a fresh use of that repair.
+
 When the same content returns, periodic priority uses the latest publication
 and its immediate predecessor. After A → B → C → B, only the last B and C
 contribute to this comparison. Match feedback to the original use, even if

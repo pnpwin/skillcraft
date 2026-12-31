@@ -510,6 +510,16 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         sample, = self.repair('observed')['evidence']
         self.assertEqual(sample['outcome'], 'success')
 
+    def test_first_publication_checks_earlier_aliases_only_within_the_same_client(self):
+        self.only_one_publication()
+        self.checked('before', 'correction', alias='copy', offset=-30)
+        self.checked('renamed', alias='copy')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+        self.checked('other', 'correction', client='codex_desktop', alias='different', offset=-30)
+        self.checked('fresh', alias='different')
+        sample, = self.repair('observed')['evidence']
+        self.assertEqual((sample['outcome'], sample['client']), ('success', 'codex_cli'))
+
     def test_undated_copy_cannot_be_used_to_confirm_a_follow_up(self):
         self.only_one_publication()
         self.checked('undated', 'correction', value='same', offset=None)
