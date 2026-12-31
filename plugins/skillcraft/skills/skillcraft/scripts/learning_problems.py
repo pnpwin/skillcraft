@@ -50,7 +50,7 @@ def evidence(active, previous, linked):
     return sorted(facts, key=lambda x: (x['role'], x['unit_id'], x['attempt_id']))
 
 
-def _enabled(db, config):
+def tracking_enabled(db, config):
     return (not config.get('hermes') and not config.get('task_profile')
             and not config.get('automation_needs_approval') and enabled(config)
             and learning_outcomes.continuous_controls(config).get('detect_regressions') and installed(db))
@@ -134,7 +134,7 @@ def _current(db, config, scope, known, *, pending=None):
 
 def confirmed_problem(db, config, ref, *, pending=None):
     """Recompute a single approval on its current source, not a stored projection."""
-    if not _enabled(db, config) or ref['name'] not in config.get('skills', {}):
+    if not tracking_enabled(db, config) or ref['name'] not in config.get('skills', {}):
         return None
     scope = _digest(config['scope'], str(config['root']))
     local = dict(config, skills={ref['name']: config['skills'][ref['name']]})
@@ -180,7 +180,7 @@ def _projection(db, config, now):
 
 def status(db, config, *, now=None):
     """A read-only projection, including changes since the last worker pass."""
-    if not _enabled(db, config):
+    if not tracking_enabled(db, config):
         return {'status': 'disabled', 'problems': []}
     return _projection(db, config, int(time.time() if now is None else now))[0]
 
@@ -210,7 +210,7 @@ def reconcile(db, config, *, reader=None, now=None):
     from scripts.learning_automation import permits
     from scripts.learning_scheduler import worker_reader
 
-    if not _enabled(db, config) or not permits(config, 'background'):
+    if not tracking_enabled(db, config) or not permits(config, 'background'):
         return {'status': 'disabled', 'problems': []}
     if reader is None:
         reader = worker_reader(config, db, background=True)

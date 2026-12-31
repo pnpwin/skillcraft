@@ -618,6 +618,89 @@ class RepairTests(FollowupFixture):
         self.assertEqual(len(calls), 1)
         self.assertEqual(learning_batch._improve_groups(self.config, self.db, self.config['automation']), [])
 
+    def pause(self):
+        from scripts.learning_defaults import PREFERENCES
+
+        write_json(self.home / PREFERENCES, {'continuous_learning': False})
+        self.assertTrue(learning.config_for(self.project)['continuous_disabled'])
+
+    def test_owner_pause_before_manual_claim_cannot_admit_a_repair(self):
+        from scripts.learning_scheduler_registry import InspectionStopped
+
+        rows = self.repeated()
+        learning_after_turn.enqueue_observations(self.db, rows)
+        self.db.commit()
+        project = learning_problems._projection
+
+        def stop(*args, **kwargs):
+            result = project(*args, **kwargs)
+            self.pause()
+            return result
+
+        calls = []
+        with self.respond(calls), patch.object(learning_problems, '_projection', side_effect=stop) as projection:
+            try:
+                self.run_item(self.pending()[0])
+            except InspectionStopped:
+                pass
+        self.assertTrue(projection.called)
+        self.assertFalse(calls)
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_repair_jobs'").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM after_turn_attempts").fetchone())
+
+    def test_pause_between_binding_and_reflection_spends_no_attempt(self):
+        rows = self.repeated()
+        learning_after_turn.enqueue_observations(self.db, rows)
+        self.db.commit()
+        reflect = learning_reflection.reflect
+
+        def stop(*args, **kwargs):
+            self.pause()
+            return reflect(*args, **kwargs)
+
+        calls = []
+        with self.respond(calls), patch.object(learning_reflection, 'reflect', side_effect=stop) as runner:
+            self.run_item(self.pending()[0])
+        self.assertTrue(runner.called)
+        self.assertFalse(calls)
+        self.assertFalse(self.db.execute("SELECT 1 FROM after_turn_attempts").fetchone())
+
+    def test_explicit_second_topic_owns_the_same_repair_as_the_next_schedule(self):
+        rows = self.repeated()
+        self.db.execute("UPDATE observations SET topic='totals' WHERE id=?", (rows[1]['id'],))
+        self.db.commit()
+        calls = []
+        with self.respond(calls, draft=False):
+            report = learning_batch.run_batch(self.config, self.db, reflect_topic='totals', update=self.fail)
+            self.assertEqual(len(calls), 1, report)
+            self.assertEqual([r['id'] for r in calls[0]['turns']], [rows[1]['id']])
+            self.assertIn('repair', calls[0])
+            self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+            self.db.commit()
+            learning_batch.run_batch(self.config, self.db, update=self.fail)
+            self.review()
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(self.pending())
+
+    def test_explicit_topic_stops_when_its_other_support_is_retracted(self):
+        rows = self.repeated()
+        self.db.execute("UPDATE observations SET topic='totals' WHERE id=?", (rows[1]['id'],))
+        self.db.commit()
+        plan = learning_batch._plan
+
+        def retract(*args, **kwargs):
+            result = plan(*args, **kwargs)
+            self.assertTrue(result)
+            self.db.execute("DELETE FROM observations WHERE id=?", (rows[1]['id'],))
+            return result
+
+        calls = []
+        with self.respond(calls), patch.object(learning_batch, '_plan', side_effect=retract):
+            report = learning_batch.run_batch(self.config, self.db, reflect_topic='invoice', update=self.fail)
+        self.assertFalse(calls)
+        self.assertIn('changed', json.dumps(report))
+        self.assertEqual(self.problem()['state'], 'monitoring')
+
     def test_pinned_problem_cannot_start_a_repair(self):
         self.repeated()
         learning_curator.pin(root=self.project, skill='ledger', source='.agents/skills/ledger')

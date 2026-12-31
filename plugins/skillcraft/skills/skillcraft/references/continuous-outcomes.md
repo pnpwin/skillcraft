@@ -691,8 +691,11 @@ still match. Replaying a delivery adds no attempt.
 Read `improve` on a confirmed problem. `pending_review` means a worker has
 yet to consider the evidence. A bound job reports its `queue_id` or
 `batch_item_id` and state. Scheduled work can run first without enabling
-an after-turn trigger. `done` only describes delivery. Check the lesson and the catalog
-receipt for publication. The following reasons explain common waits.
+an after-turn trigger. Choosing one of several related topics with
+`work --reflect-topic` uses that topic for the same repair. A later
+scheduled pass cannot charge the other topics again for the same evidence.
+`done` only describes delivery. Check the lesson and the catalog receipt
+for publication. The following reasons explain common waits.
 
 | Reason | Next opportunity |
 |---|---|

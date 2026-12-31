@@ -348,22 +348,28 @@ def bind(db, config, problem):
     return {'status': 'enqueued', 'queue_id': job['id']}
 
 
+def _approved(db, config):
+    from scripts.learning_problems import tracking_enabled
+    from scripts.learning_profile import reload_policy
+
+    latest = reload_policy(config)
+    return (latest and latest['fingerprint'] == config['fingerprint']
+            and latest.get('automation_inputs') == config.get('automation_inputs')
+            and permits(latest, 'background') and tracking_enabled(db, latest))
+
+
 def _reconcile(db, config, reader):
     from scripts import learning_dispatch, learning_problems
-    from scripts.learning_profile import reload_policy
     from scripts.learning_scheduler_registry import WorkerInspection
 
     if reader is None and learning_dispatch.current() is None:
         # Explicit follow-up uses the enrolled project policy, even when
         # the automatic worker service is unavailable.
-        def approved():
-            latest = reload_policy(config)
-            return (latest and latest['fingerprint'] == config['fingerprint']
-                    and latest.get('automation_inputs') == config.get('automation_inputs')
-                    and permits(latest, 'background'))
-
-        reader = WorkerInspection(db, approved)
-    return learning_problems.reconcile(db, config, reader=reader)['problems']
+        reader = WorkerInspection(db, lambda: _approved(db, config))
+    result = learning_problems.reconcile(db, config, reader=reader)
+    if reader is not None and result['status'] == 'ok':
+        reader.check()
+    return result['problems']
 
 
 def pending(db, config, *, reader=None, scheduled=False):
@@ -387,7 +393,7 @@ def bound_queue(db, queue_id):
 
 
 def scheduled(db, config, item_id, rows, expected, *, reader=None):
-    """Bind the ordinary scheduler's own selection without enabling an early trigger."""
+    """Bind a scheduled or explicit topic without enabling an early trigger."""
     journal = reader if reader is not None else db
     problems = _reconcile(db, config, reader)
     ref = reference(expected)
@@ -402,6 +408,7 @@ def scheduled(db, config, item_id, rows, expected, *, reader=None):
         return False
     binding = dict(ref, batch_item_id=item_id, inputs=_receipt(journal, rows))
     _record(journal, problem, job=binding, owned=primary | ids)
+    _settle_overlaps(journal, 0, primary | ids)
     return True
 
 
@@ -453,7 +460,7 @@ def require(db, config, binding, *, rows=None, candidate=None):
     if not binding:
         return
     problem = current(db, config, binding, candidate=candidate)
-    if not problem or blocked(config, problem):
+    if not problem or blocked(config, problem) or not _approved(db, config):
         raise ValueError('The confirmed problem, permission or active version changed')
     job = _job(db, problem)
     if not job or json.loads(job['receipt']) != binding:

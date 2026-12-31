@@ -638,7 +638,7 @@ def _without_holdout(db, observations, holdout, *, include_case_material=False, 
     return eligible
 
 
-def plan(db, config, existing, *, initialize=True):
+def plan(db, config, existing, *, initialize=True, requested_topic=None):
     """Use the existing batch budget. Keep saved drafts ready for later A/B."""
     from scripts.learning_experience_publish import allowed as experience_publish_allowed, resolved_conflicts
 
@@ -691,6 +691,8 @@ def plan(db, config, existing, *, initialize=True):
             pending_skills.add(row['skill'])
     repair_topics = {}
     for row in eligible:
+        if requested_topic is not None and row['topic'] != requested_topic:
+            continue
         if row['topic'] in occupied or row['skill'] in occupied or row['id'] in interrupted:
             continue
         key = _key(row)

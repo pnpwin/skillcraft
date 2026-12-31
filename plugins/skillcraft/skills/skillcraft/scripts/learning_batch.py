@@ -1427,7 +1427,7 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
             reflected_plan = []
         else:
             # Explicit feedback and recovery of pending writes take precedence.
-            reflected_plan = plan(db, config, reflection_occupants)
+            reflected_plan = plan(db, config, reflection_occupants, requested_topic=reflect_topic)
         if profile_tasks:
             reflected_plan = [item for item in reflected_plan if item['operation'] == 'reflect-verify'
                               and _profile_task_rows(item['rows'])]
@@ -1572,6 +1572,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     from threading import Event
     from scripts.learning_dispatch import Deferred
     from scripts.learning_retries import WAITING_STATUSES, waiting_status
+    from scripts import learning_repairs
     from scripts.learning_scheduler import RETRY_DELAYS, policy as scheduler_policy
     from scripts.learning_scheduler_registry import InspectionStopped
     from scripts.runtime import ModelLaunchDenied, model_consent
@@ -1639,8 +1640,6 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 return {'status': 'approval_changed', 'items': []}
         # Recheck after locking because another hook may have completed the run.
         if not profile_tasks and (after_turn_id is not None or reflect_topic is None):
-            from scripts import learning_repairs
-
             previous = learning_repairs.for_witness(reader, queued['witness']) if after_turn_id is not None else None
             learning_repairs.pending(db, config, reader=claim_reader, scheduled=reflect_topic is None)
             if after_turn_id is not None:
@@ -1810,7 +1809,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                      if item.get("skip_reason") else None, stamp),
                 )
                 if not item.get("skip_reason"):
-                    if (scheduled and not profile_tasks and item.get('repair')
+                    if (not profile_tasks and item.get('repair')
                             and not learning_repairs.scheduled(db, config, created.lastrowid, item['rows'],
                                                                item['repair'], reader=claim_reader)):
                         result = {'status': 'approval_changed', 'reason': 'Planned repair input or source changed'}
