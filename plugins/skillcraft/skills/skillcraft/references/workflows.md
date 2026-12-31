@@ -810,6 +810,8 @@ flowchart LR
     OBSERVED_REPAIR -->|Late correction| RETURNED_REPAIR
     RETURNED_REPAIR --> SUPPORTED
     WAIT_USE -->|Snapshot replaced| OLD_REPAIR["Retain the publication link and stop crediting new results"]
+    HISTORY_STATE -.->|Read only| REPAIR_VIEW["Show the original and current versions, job, decision and unmet requirements in status and periodic review"]
+    WAIT_USE -.->|Verified publication and independent results| REPAIR_VIEW
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST

@@ -474,7 +474,12 @@ def current_assessment(db, config, *, candidates=()):
               'comparison_gaps': [], 'controlled_comparison': 'not_measured', 'interval': 'wilson_95'}
     if not enabled(config) or not installed(db):
         return dict(result, status='disabled' if not enabled(config) else 'unavailable')
-    from scripts import learning_benefit_store, learning_followup, learning_problems
+    from scripts import (
+        learning_benefit_store,
+        learning_followup,
+        learning_problem_report,
+        learning_problems,
+    )
     from scripts.learning_automation import benefit_budget
     from scripts.learning_benefit_evidence import reflect_reviews
 
@@ -485,7 +490,8 @@ def current_assessment(db, config, *, candidates=()):
         reviews.setdefault(key, []).extend(checks)
     result['judge'] = learning_benefit_store.status(db, benefit_budget(config['automation']))
     result['followup_comparisons'] = learning_followup.status(db, config)
-    result['problem_history'] = learning_problems.status(db, config)
+    history = learning_problems.status(db, config)
+    result['problem_history'] = {**history, **learning_problem_report.summary(db, config, history)}
     if result['followup_comparisons'].get('controlled_comparison') == 'measured':
         result['controlled_comparison'] = 'measured'
     if result['judge']['enabled'] and config.get('hermes') and config['automation']['ab_before_apply']:

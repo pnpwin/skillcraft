@@ -513,6 +513,9 @@ inherits periodic Improve when `periodic_review` is omitted.
   When Reflect and improvement are approved, one existing queue item can
   carry a confirmed problem. It shares the normal attempt budget. Check
   `problem_history.problems[].improve` for its state or reason for waiting.
+  The status and periodic report share a [problem overview](continuous-outcomes.md#following-a-repair)
+  and a separate list of waits. These read existing evidence without
+  changing the policy or starting an evaluation.
   After a verified publication, [repair history](continuous-outcomes.md#checking-a-published-repair)
   records independent reuse in `problem_history.problems[].repair` and the
   periodic report. A repeat on new evidence uses the existing rolling attempt

@@ -678,6 +678,35 @@ projection with `persisted: false`. It never saves the projection, starts
 improvement or changes a skill. Disabling detection or excluding a source
 hides its history without treating the problem as fixed.
 
+#### Following a repair
+
+Run `learning.py status PROJECT` and read `current_assessment.problem_history`.
+The periodic `report.json` includes the same `overview` and `waiting` lists
+under `problem_history`, even when no new skills were selected. The HTML
+report shows the problem IDs and versions in shortened form. Use the full
+IDs from JSON to match a row to the detailed `problems` in status.
+
+1. Match `source_id`, `name` and `version` to the version assessment.
+   The problem belongs to `version`. The current tree is `current_version`.
+   After a verified publication, `basis` in the overview keeps the original
+   reason for repair. `previous_problem_id` links a recurrence to its parent.
+2. Read `job` for the recorded queue or batch delivery. Read `decision`
+   for the problem state, the bound lesson or periodic decision, or the
+   latest observation of a published repair. A delivered job can leave
+   a draft or produce no change. A candidate ID alone cannot confirm a repair.
+3. Check `publication_id`, `repair_version` and `results`. The counts cover
+   later independent checks on the repair. Zero checks means there is no
+   measured first-pass rate. Even a successful observation leaves the
+   extra benefit of using the skill unproven. Use the separate controlled
+   comparisons to assess that benefit.
+
+The `waiting` list names a pending prerequisite by problem ID and reason.
+`data` covers missing support or independent use. `permission` covers a
+pin or an operation disabled by the owner. `ab` identifies an independent
+comparison required by the proposal or policy, or an incomplete comparison.
+`budget` waits for an attempt slot. `review` needs further verification.
+Other checks still apply. The report never changes a grant or starts A/B.
+
 #### From a confirmed problem to a repair
 
 A confirmed problem can bind an eligible owner instruction or checked

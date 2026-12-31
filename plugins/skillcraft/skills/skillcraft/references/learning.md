@@ -1064,6 +1064,9 @@ Ordinary Reflect checks continue without A/B.
 Inspect the review HTML report under
 `state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
 reports for outcomes and incomplete checks.
+The [problem overview](continuous-outcomes.md#following-a-repair) in that
+report links the original version to its job, decision, published repair
+and subsequent checks. Inspect the waiting list for unmet requirements.
 
 ### Learning when to select a skill
 
