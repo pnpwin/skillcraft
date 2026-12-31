@@ -521,6 +521,15 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         self.checked('genuinely-fresh')
         self.assertEqual(len(self.repair('observed')['evidence']), 1)
 
+    def test_stale_read_after_confirmation_cannot_retract_a_fresh_repair_result(self):
+        self.only_one_publication()
+        _, end = self.published['publication_ms']
+        self.db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq=(
+            SELECT seq FROM messages WHERE session='control-before' AND role='assistant')""", (end + 40, end + 50))
+        self.db.commit()
+        self.checked('fresh', value='control-before', offset=30)
+        self.assertEqual(len(self.repair('observed')['evidence']), 1)
+
     def test_first_publication_checks_earlier_aliases_only_within_the_same_client(self):
         self.only_one_publication()
         self.checked('before', 'correction', alias='copy', offset=-30)

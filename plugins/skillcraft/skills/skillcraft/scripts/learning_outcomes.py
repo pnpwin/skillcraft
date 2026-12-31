@@ -168,7 +168,8 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 if eligible is None:
                     # A copy from either side of the first exchange cannot
                     # certify a new use of the repair. Keep only its identity.
-                    if window.single and key in window.reads and _bound(row):
+                    if (window.single and key in window.reads and _bound(row)
+                            and (row['started_at_ms'] is None or row['started_at_ms'] <= window.confirmed_at)):
                         fact = attempts.get(key) or checked.get((row['id'], row['source_id'], row['version']))
                         if fact and fact['verified'] and fact['family']:
                             earlier[owner, row['skill'], fact['family']].update(
@@ -477,8 +478,9 @@ def _matched_rate(rows):
 
 
 class _Period:
-    def __init__(self, *, single):
-        self.single = single
+    def __init__(self, confirmed_at):
+        self.confirmed_at = confirmed_at
+        self.single = confirmed_at is not None
         # True for a whole task, False for a single valid read in a split task,
         # None for an out-of-period read. Older evidence may have no read at all.
         self.reads = {}
@@ -488,9 +490,13 @@ class _Period:
         if self.single and row['harness'] == 'hermes' and 'details' in row.keys():
             # The automatic import binds this ID to the profile. Two profiles
             # can use identical session and turn names for different evidence.
-            attempt = _mapping(row['details']).get('hermes_attempt')
-            if isinstance(attempt, str) and attempt in self.mirrors:
-                return self.mirrors[attempt]
+            details = _mapping(row['details'])
+            attempt = details.get('hermes_attempt')
+            copies = details.get('hermes_period_copies', [])
+            links = [attempt, *copies] if isinstance(copies, list) else [attempt]
+            known = [self.mirrors[key] for key in links if isinstance(key, str) and key in self.mirrors]
+            if known:
+                return any(known)
         return self.reads.get(_key(row), self.single)
 
 
@@ -519,9 +525,10 @@ def publication_turns(db, config, *, recheck=None, candidates=None):
         path = _periods(rows)
         if any(after is None for _, _, after in path.values()):
             continue  # Only a single legacy revision has no dated period.
+        confirmed_at = rows[0]['publication_ms'][1] if len(rows) == 1 and path else None
         for row in rows:
             for field in ('source_hash', 'candidate_hash'):
-                allowed[name, row.get(field)] = _Period(single=len(rows) == 1 and bool(path))
+                allowed[name, row.get(field)] = _Period(confirmed_at)
         # A broken chain must not fall back to the full snapshot history.
         for row, before, after in path.values():
             if after and after[1] == float('inf'):

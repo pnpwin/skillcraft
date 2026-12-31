@@ -621,8 +621,12 @@ the corresponding version. For a single revision, missing times do not
 invalidate other evidence. Standalone comparison results and feedback
 without a journaled attempt remain available. An automatic Hermes import
 links a correction and its reproduced example to the specific profile's
-attempt. A checked input seen before or during a repair cannot certify
-a fresh use of that repair.
+attempt. Exact copies retain one feedback record. An automatic replay can
+link that record to a second eligible attempt without changing its original
+owner or granting another repair attempt. For a copy imported before those
+links were recorded, the next permitted automatic sync can establish the
+additional link. A checked input seen before or during a repair cannot
+certify a fresh use of that repair.
 
 When the same content returns, periodic priority uses the latest publication
 and its immediate predecessor. After A → B → C → B, only the last B and C
