@@ -135,7 +135,7 @@ def _mirror_facts(db):
     if not has_automatic_inputs(db):
         return checked
     for row in db.execute("""
-            SELECT e.seq,e.attempt,e.origin,e.status,i.source_id,i.version,i.family,i.literal,i.normalized
+            SELECT e.seq,e.attempt,e.origin,e.status,i.*
             FROM outcome_mirror_inputs i JOIN outcome_events e ON i.event_seq=e.seq
             WHERE i.automatic=1 AND e.kind='verdict' AND e.origin IN ('artifact','task_check')
             ORDER BY e.seq"""):
@@ -147,6 +147,10 @@ def _mirror_facts(db):
         fact.setdefault('event_seqs', set()).add(row['seq'])
         fact.setdefault('inputs', set()).add((row['family'], row['literal'], row['normalized']))
         fact['native_failure'] |= row['origin'] == 'artifact' and row['status'] == 'failure'
+        if row['status'] in ('failure', 'correction'):
+            fact['checked_defect'] = True
+        if row['origin'] == 'task_check' and 'report' in row.keys() and isinstance(row['report'], str):
+            fact['report'] = row['report']
     for fact in checked.values():
         identities = fact.pop('inputs')
         if len(identities) == 1:
@@ -311,9 +315,12 @@ def _attempts(db, config, *, sources=None, turns=None):
             attempt['family'] = ('approved_case', row['topic'], row['case_id'])
             attempt['input'] = proof['input_hash']
             attempt['verified'] = True
+            attempt['checked_defect'] = row['kind'] in ('failure', 'correction')
             if row['kind'] == 'failure':
                 attempt['native_failure'] = True
     if 'task_checks' in tables:
+        from scripts.learning_task_receipts import report_evidence
+
         for row in db.execute("""
             SELECT harness,session,turn,receipt FROM task_checks WHERE status='verified'
             """):
@@ -327,6 +334,9 @@ def _attempts(db, config, *, sources=None, turns=None):
             attempt['task_check'] = True
             if not attempt['verified']:
                 attempt['family'] = ('checked_task', facts['family'])
+                attempt['checked_defect'] = receipt.get('corrected') is True
+                if sources is not None and receipt.get('report'):
+                    attempt['report'] = report_evidence(db, _key(row), receipt)
                 attempt['literal'] = facts['input']
                 alias = facts.get('normalized_body')
                 attempt['input'] = alias if isinstance(alias, str) and alias else facts['input']

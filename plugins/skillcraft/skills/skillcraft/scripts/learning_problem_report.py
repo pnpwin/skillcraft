@@ -79,7 +79,7 @@ def _periodic_blocked(config, row):
 
 def _wait(config, row, latest):
     if row['decision'] == 'awaiting_use':
-        return 'data', 'independent_use'
+        return 'data', 'repair_result_unverified' if row.get('unverified_result') else 'independent_use'
     if row['state'] == 'monitoring':
         return 'data', 'independent_confirmation'
     if row['state'] != 'confirmed':
@@ -140,6 +140,8 @@ def summary(db, config, history, *, items=()):
                        publication_id=repair['publication_id'], repair_version=repair['version'],
                        results=dict(results, total=len(repair['evidence'])),
                        incremental_benefit=repair['incremental_benefit'])
+            if repair.get('unverified_result'):
+                row['unverified_result'] = True
         elif problem['state'] == 'confirmed':
             latest = lessons.get((problem['problem_id'], problem['evidence_hash']), {})
             item = periodic.get(problem['problem_id'], {})
@@ -175,6 +177,8 @@ def html(history):
         if counts := row.get('results'):
             parts.append(f"Repair {row['repair_version'][:12]} · first-pass successes {counts['success']}/{counts['total']}"
                          f" · additional benefit {row['incremental_benefit']}")
+            if row.get('unverified_result'):
+                parts.append('The task check did not verify the repaired requirement.')
         sections.append('<p>' + '<br>'.join(map(escape, parts)) + '</p>')
     if history['waiting']:
         sections.append('<h2>Waiting</h2>')

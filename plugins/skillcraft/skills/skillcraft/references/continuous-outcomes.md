@@ -775,7 +775,7 @@ supply that link. The periodic report includes the same repair states.
 | `repair.status` | Meaning |
 |---|---|
 | `awaiting_use` | Still waiting for independent results on the repaired version |
-| `observed` | A fresh checked task in each affected family passed on the first attempt |
+| `observed` | A fresh first attempt in each affected family passed a check covering the repaired requirement |
 | `recurring` | A later result in an affected family required correction or retry, or failed |
 | `superseded` | The published snapshot is no longer the current target |
 
@@ -789,6 +789,22 @@ result. The record keeps opaque references and re-evaluates the underlying
 observations. A successful use alone cannot
 measure the incremental benefit of the change. See the separate version
 comparison for that question.
+
+If the earlier file passed validation but the user still had to correct
+the answer, another valid file alone cannot prove the repair. Look for
+`repair_result_unverified` in the waiting list. The file keeps its own
+result. The repair stays at `awaiting_use` until a check covers the defect.
+An independent check that detected the original failure can establish
+recovery on the same kind of work.
+
+For a reviewed instruction to add a count to a report, Learning can
+also check a single labelled count against the verified JSON operation.
+For example, two matching rows with the same name produce one distinct
+name. The check for “matching rows” expects two, even when the file
+contains one name. Learning accepts the labelled line on its own or after
+the exact checked output. An ambiguous, missing or changed reply cannot
+confirm the repair. Only a check reference can pass through automatic
+Hermes sync. There is no additional model call.
 
 On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.

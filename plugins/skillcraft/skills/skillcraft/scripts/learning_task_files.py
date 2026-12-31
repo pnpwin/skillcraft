@@ -332,7 +332,37 @@ def capture(config, prompt):
         return None
 
 
-def verify(config, snapshot):
+def report_requirement(instruction):
+    """Match one complete count requirement, never a keyword in a longer rule."""
+    from scripts.learning_journal import _digest
+
+    match = re.fullmatch(
+        r'(?:(?:always )?(?:also|additionally) (?:include|add|append) (?:the )?(?:number|count) of '
+        r'([\w -]+?)(?: in (?:the )?(?:report|answer|summary|response))?|'
+        r'(?:всегда )?(?:также|дополнительно) (?:включай|добавляй) (?:число|количество) '
+        r'([\w -]+?)(?: в (?:отч[её]т|ответ|сводку))?)\.?', instruction.casefold())
+    if match:
+        return _digest('count', match[1] or match[2])
+
+
+def reported_count(prompt, answer, counts, output):
+    """Only a labelled, unambiguous report of a value computed by the file verifier."""
+    from scripts.learning_journal import _digest
+
+    body, _, line = answer.strip().rpartition('\n')
+    if body and sha256(body.encode()).hexdigest() != output:
+        return None
+    match = re.fullmatch(r'([\w -]+):[ \t]*([0-9]+)\.?', line.casefold())
+    if not match:
+        return None
+    label, value = match.groups()
+    if label.endswith(' checks') and not _FILTER_FORMS[0].fullmatch(re.sub(r'[ \t\r\n]+', ' ', prompt).strip()):
+        return None
+    if label in counts and str(counts[label]) == value:
+        return _digest('count', label)
+
+
+def verify(config, snapshot, *, counts=None):
     """Recompute the required result from the pinned input and validate final bytes."""
     try:
         src, dst = (_relative(snapshot[key]) for key in ('input_path', 'output_path'))
@@ -365,6 +395,15 @@ def verify(config, snapshot):
             if _state(root_fd, src) != signature or _state(root_fd, dst) != result_signature:
                 raise _Unverified('Task files changed during verification')
         family = sha256(json.dumps([operation, fields, numeric], separators=(',', ':')).encode()).hexdigest()
+        if counts is not None:
+            counts.update({'input rows': len(rows), 'output rows': len(actual),
+                           'входных строк': len(rows), 'выходных строк': len(actual)})
+            if operation == DISTINCT:
+                # Count the selected input rows before deduplication.
+                _, where, value = fields
+                selected = sum(row[where] == value for row in rows)
+                counts.update({'matching rows': selected, 'selected rows': selected,
+                               'отобранных строк': selected, value.casefold() + ' checks': selected})
         return {'input': input_digest, 'output': sha256(output).hexdigest(), 'family': family,
                 'topic': f'{operation}-{family[:12]}', 'checks': [_requirement(operation, fields, numeric)]}
     except _Unverified:
