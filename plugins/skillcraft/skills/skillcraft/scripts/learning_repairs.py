@@ -94,10 +94,10 @@ def _job(db, problem):
 def queue_states(db, problem_ids):
     """Snapshot only the selected problems' jobs before review can retire or resume them."""
     if not problem_ids or not _table(db):
-        return {}
-    return dict(db.execute("""SELECT q.id,q.status FROM learning_repair_jobs j
+        return []
+    return [list(row) for row in db.execute("""SELECT q.id,q.status FROM learning_repair_jobs j
         JOIN after_turn_queue q ON q.id=j.queue_id
-        WHERE j.problem_id IN (SELECT value FROM json_each(?))""", (json.dumps(problem_ids),)))
+        WHERE j.problem_id IN (SELECT value FROM json_each(?)) ORDER BY q.id""", (json.dumps(problem_ids),))]
 
 
 def blocked(config, problem):

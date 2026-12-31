@@ -1522,6 +1522,7 @@ def _retire_exchange(config, plan, directory, reader, reload_config):
 def run_review(config, db, review_id, *, reload_config=None, reader=None):
     """Run one frozen cohort under the caller's existing project worker lock."""
     from scripts import learning_dispatch
+    from scripts.learning_repairs import periodic_withheld, queue_states
     from scripts.scheduler_opencode import require_runner
 
     if reader is None:
@@ -1559,6 +1560,12 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                   'approval_hash': approval_hash(config),
                   'continuous_v1': bool(config.get('continuous_v1')),
                   'continuous_disabled': bool(config.get('continuous_disabled'))}
+        # Reconciliation can suspend a job before this review writes its first item.
+        # Keep the original counts reproducible across a restart of the same review.
+        problem_ids = [p['problem']['problem_id'] for p in frozen['plans'] if p.get('problem')]
+        if problem_ids:
+            with input_reader(config, db) as inputs:
+                frozen['repair_queue_before'] = queue_states(inputs, problem_ids)
         check_plan()
         write_json(cohort, frozen)
         reader.commit()
@@ -1592,12 +1599,8 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                 report['problem_history'] = learning_problem_report.summary(inputs, config, history, items=report['items'])
         report['repairs'] = [dict(p['repair'], name=p['name']) for p in history['problems'] if p.get('repair')]
 
-    from scripts.learning_repairs import periodic_withheld, queue_states
-
-    prior_jobs = {}
+    prior_jobs = dict(frozen.get('repair_queue_before', ()))
     if not stale_inputs:
-        # A resumed job's evidence can be older than the current review cohort.
-        prior_jobs = queue_states(reader, [p['problem']['problem_id'] for p in plans if p.get('problem')])
         report_repairs()
 
     withheld = periodic_withheld(reader, report.get('repairs', [])) if not stale_inputs else set()

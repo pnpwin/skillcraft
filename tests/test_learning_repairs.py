@@ -157,6 +157,24 @@ class RepairTests(FollowupFixture):
         self.assertEqual(len(self.pending()), 2)
         self.assertEqual((queue['enqueued'], queue['duplicates']), (1, 1))
 
+    def test_resuming_the_same_review_keeps_the_original_queue_counts(self):
+        self.repeated()
+        self.review()
+        job, = self.pending()
+        self.fact('third', teach=False)
+        self.other_feedback()
+        self.db.commit()
+        with patch.object(learning_periodic, '_review_evidence', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.review(2)
+        self.db.rollback()
+        self.assertFalse(self.pending())
+        item, = self.review(2)['items']
+        queue = item['reflect_queue']
+        self.assertEqual(queue['queue_id'], job['id'])
+        self.assertEqual(len(self.pending()), 2)
+        self.assertEqual((queue['enqueued'], queue['duplicates']), (1, 1))
+
     def test_one_queue_item_owns_two_distinct_corrections_and_replay(self):
         rows = self.repeated()
         entry, = self.review()['items']

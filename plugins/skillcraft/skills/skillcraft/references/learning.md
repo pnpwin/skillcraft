@@ -1080,7 +1080,9 @@ counters count distinct active jobs after grouping the evidence.
 Two new corrections combined into one job count as one
 `enqueued` and zero `duplicates`. A suspended job that resumes counts as
 enqueued. A job that was already pending at the start of the review counts
-once as a duplicate. An ordinary delivery can proceed while a repair waits for
+once as a duplicate. The review keeps the selected repairs' initial queue IDs
+and states in its local cohort so a restart uses the same starting point.
+An ordinary delivery can proceed while a repair waits for
 evidence. In that case `repair_status` and `reason` describe the repair
 separately from the overall queue status.
 
