@@ -3,7 +3,7 @@ from collections import Counter
 import json
 import time
 
-from scripts import learning, learning_outcomes
+from scripts import learning, learning_outcomes, learning_repair_history
 from scripts.learning_assessment import _periods, revision_groups
 from scripts.learning_journal import _digest
 from scripts.learning_journal_schema import enabled, installed
@@ -41,6 +41,7 @@ def evidence(active, previous, linked):
                     'role': role, 'client': client, 'profile_id': profile,
                     'family_id': _digest(group[1]) if group else None,
                     'input_id': _digest(original['input']) if original['input'] else None,
+                    'input_aliases': learning_repair_history.aliases(original),
                     'unit_id': _digest(key), 'attempt_id': attempt['attempt_id'],
                     'observation_ids': sorted(attempt.get('observation_ids', ())),
                     'event_seqs': sorted(attempt.get('event_seqs', ())),
@@ -89,10 +90,14 @@ def _snapshot(config, recheck, pending=None):
     for name, (path, version) in targets.items():
         source = _digest(path)
         history = revisions.get((source, name), [])
-        edge = _periods(history).get(version) if history else None
+        periods = _periods(history) if history else {}
+        edge = periods.get(version)
         before = (edge[0]['source_hash'] if edge and (not edge[2] or edge[2][1] == float('inf'))
                   else legacy.get((path, version)))
-        live[source] = name, version, before, edge[1:] if edge else bool(history)
+        latest = next((row for row, _, interval in periods.values()
+                       if interval and interval[1] == float('inf')), None)
+        event = learning_repair_history.publication(latest, path) if latest else None
+        live[source] = name, version, before, (edge[1:] if edge else bool(history), event)
     return live, candidates
 
 
@@ -110,8 +115,18 @@ def _current(db, config, scope, known, *, pending=None):
     turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
     compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True)
     problems = {}
-    for source, (name, version, before, _) in live.items():
-        result = compare(name, version, before)
+    for source, (name, version, before, (_, event)) in live.items():
+        old = known.get(event['binding']['problem_id']) if event else None
+        repair = (learning_repair_history.link(db, old, event)
+                  if old and old['source_id'] == source and old['name'] == name else None)
+        if repair and repair['version'] != version:
+            repair['status'] = 'superseded'
+        if repair and repair['status'] != 'superseded':
+            result = compare(name, version, before, repair=repair)
+        else:
+            result = compare(name, version, before)
+        if repair:
+            problems[old['problem_id']] = learning_repair_history.retired(old, repair)
         facts = result.get('evidence')
         if not facts:
             continue
@@ -129,6 +144,8 @@ def _current(db, config, scope, known, *, pending=None):
                              state='confirmed' if confirmed else 'monitoring',
                              risk=result['risk'], signals=result['signals'], missing=missing,
                              evidence_hash=_digest(before, units), evidence=facts, basis=basis)
+        if repair and repair['status'] == 'recurring':
+            problems[key]['recurrence'] = {k: repair[k] for k in ('problem_id', 'publication_id')}
     return live, problems
 
 
@@ -138,7 +155,7 @@ def confirmed_problem(db, config, ref, *, pending=None):
         return None
     scope = _digest(config['scope'], str(config['root']))
     local = dict(config, skills={ref['name']: config['skills'][ref['name']]})
-    _, problems = _current(db, local, scope, {}, pending=pending)
+    _, problems = _current(db, local, scope, _known(db, scope), pending=pending)
     problem = problems.get(ref['problem_id'])
     if problem and problem['state'] == 'confirmed':
         return problem
@@ -154,6 +171,9 @@ def _projection(db, config, now):
         if key in current or source not in live:
             continue
         _, version, before, _ = live[source]
+        if old.get('repair') and version != old['version']:
+            current[key] = learning_repair_history.retired(old, dict(old['repair'], status='superseded', evidence=[]))
+            continue
         changed_tree = version != old['version']
         superseded = changed_tree and old['state'] != 'withdrawn'
         # Preserve the transition log, not primary references from a period
@@ -166,7 +186,7 @@ def _projection(db, config, now):
     changes, items = [], []
     for key, item in sorted(current.items()):
         prior = known.get(key, {})
-        change = any(prior.get(k) != item[k] for k in ('state', 'evidence_hash'))
+        change = any(prior.get(k) != item.get(k) for k in ('state', 'evidence_hash', 'repair', 'recurrence'))
         item.update(opened_at=prior.get('opened_at', now), updated_at=now if change else prior['updated_at'],
                     revision=prior.get('revision', 0) + int(change))
         if prior != item:

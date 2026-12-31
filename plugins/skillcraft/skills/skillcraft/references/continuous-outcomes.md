@@ -713,6 +713,37 @@ The usual exact-change checks and catalog verification still apply.
 With automatic publication disabled, an eligible proposal stays private.
 Disabling A/B leaves inferred repairs that require comparison pending.
 
+#### Checking a published repair
+
+The original snapshot becomes `superseded`. Its `repair` entry links the
+problem and evidence to an exact candidate, publication and catalog-verified
+target. A draft, an unrelated manual edit and a failed catalog check cannot
+supply that link. The periodic report includes the same repair states.
+
+| `repair.status` | Meaning |
+|---|---|
+| `awaiting_use` | Still waiting for independent results on the repaired version |
+| `observed` | A fresh checked task in each affected family passed on the first attempt |
+| `recurring` | A later result in an affected family required correction or retry, or failed |
+| `superseded` | The published snapshot is no longer the current target |
+
+Use the same source, client, profile and task family. The task must start
+after publication confirmation. A read alone, an unknown answer, an input
+already used as evidence or its normalized copy cannot demonstrate success.
+Late feedback can change the result. The record keeps opaque references
+and re-evaluates the underlying observations. A successful use alone cannot
+measure the incremental benefit of the change. See the separate version
+comparison for that question.
+
+On recurrence, a new problem links back through `recurrence`. The usual
+confirmation rule still applies. One weak correction stays under observation.
+A new repair requires fresh eligible evidence and retains the original
+pin, review and publication rules. Repeated improvement shares the existing
+rolling Reflect attempt budget even when the ordinary schedule or periodic
+optimizer goes first. An early request consumes a single slot. Check
+`improve.reason` for `attempt_budget`. Recovery of an incomplete publication
+and rollback after a protected regression have their own checks.
+
 ### Quality rollback
 
 The automatic Learning preset enables `automation.continuous_learning.rollback_on_regression`.

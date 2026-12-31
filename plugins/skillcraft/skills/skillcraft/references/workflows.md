@@ -799,6 +799,12 @@ flowchart LR
     COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     ST -->|Bound repair| REPAIR_CHECK["Recheck exact inputs and source again before approved publication"]
+    REPAIR_CHECK -->|Catalog confirms the exact successor| WAIT_USE["Wait for independent checked use in the same family, client and profile"]
+    WAIT_USE -->|First pass, no later correction| OBSERVED_REPAIR["Record observed reuse separately from measured benefit"]
+    WAIT_USE -->|New defect| RETURNED_REPAIR["Link recurrence and check the existing confirmation rule and budget"]
+    OBSERVED_REPAIR -->|Late correction| RETURNED_REPAIR
+    RETURNED_REPAIR --> SUPPORTED
+    WAIT_USE -->|Snapshot replaced| OLD_REPAIR["Retain the publication link and stop crediting new results"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST

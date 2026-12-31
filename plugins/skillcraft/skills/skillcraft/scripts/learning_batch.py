@@ -1019,7 +1019,7 @@ def _improve_groups(config, db, automation):
             "AND kind IN ('success','failure','correction') ORDER BY id",
             (name, version),
         ).fetchall()
-        rows = unreserved_evidence(db, rows)
+        rows = unreserved_evidence(db, rows, config=config)
         if not unique_batch(rows):
             continue
         # There is one revision candidate per skill in a batch. The worker
@@ -1973,10 +1973,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 active_queue = (db.execute('SELECT witness FROM after_turn_queue WHERE id=?',
                                            (batch['after_turn_id'],)).fetchone() if batch['after_turn_id'] else None)
                 reservation = active_queue or retry_reservation
+                witness = reservation['witness'] if reservation else None
+                if not witness and operation == 'reflect' and not profile_tasks:
+                    binding = learning_repairs.for_batch(db, batch_id, item_row['name'], item_row['topic'])
+                    witness = learning_repairs.repeat_witness(binding)
                 from scripts.learning_timing_background import job as timing_job, timing_policy
                 queued_from = ('after', batch['after_turn_id']) if batch['after_turn_id'] else None
                 with (model_consent(require_approval, after_inputs=require_transfer if transfer_check else None),
-                      retry_policy(config, db, batch_id, reservation['witness'] if reservation else None),
+                      retry_policy(config, db, batch_id, witness),
                       timing_job(db, config, operation, 'item', item_row['id'], queued_from=queued_from, reader=reader,
                                  rows=rows, origin=item_row['source_table'], after_commit=pending_timings,
                                  reload_config=lambda: timing_policy(config))):

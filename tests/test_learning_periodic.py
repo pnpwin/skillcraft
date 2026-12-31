@@ -821,6 +821,64 @@ class PeriodicReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'snapshot changed'):
                 periodic._review_evidence(config, db, plan, {'name': 'fixture-skill'}, lambda: config)
 
+    def test_strict_periodic_repair_waits_for_an_independent_checked_use(self):
+        from scripts import learning_problems
+        from scripts.learning_observations import write_observation
+        from tests.test_learning_basic import BasicPublicationTests
+
+        self.enterContext(patch.object(learning, 'wake'))
+        self.enterContext(patch.object(learning, 'register_enrollment'))
+        self.policy['automation'].update(reflect=True, continuous_learning={'rollback_on_regression': False})
+        self.enroll()
+        apply = candidates.apply_candidate
+
+        def manual(**kwargs):
+            return apply(harness='codex', catalog_probe=BasicPublicationTests.native_probe, **kwargs)
+
+        with patch.object(candidates, 'apply_candidate', side_effect=manual):
+            self.publish('Use the word correct.')
+            self.review(1)
+            before = self.publish('Use the word incorrect.')
+
+        config = learning.config_for(self.project)
+
+        def checked(session, kind, value):
+            pair = ('codex', session, 'first')
+            inventory = learning.source_inventory(config)
+            version = tree_hash(self.live)
+            latest = learning.staged_candidates(config['state'], limit=None, publication_times=True)[0]
+            start = latest['publication_ms'][1] + 10
+            learning.observe(self.project, *pair, 'user', 'Sort the selected names.', [], defer_feedback=True)
+            learning.observe(self.project, *pair, 'assistant', 'A sorted report.', inventory,
+                             capture_facts={'journal': {'client': 'codex_cli', 'reads': inventory,
+                                                        'started_at_ms': start, 'finished_at_ms': start + 1}})
+            with learning.connection(config) as db:
+                proof = {'provenance': 'native', 'case_id': 'train', 'skill': 'fixture-skill',
+                         'version': version, 'input_hash': value, 'artifacts': {'result': 'a' * 64},
+                         'tool_event_hashes': ['1' * 64]}
+                write_observation(db, *pair, 'example', kind, 'invoice', session, case_id='train',
+                                  bindings={'fixture-skill': version}, excerpt='Checked output.',
+                                  details={'proof': proof})
+                db.commit()
+                row, = learning_problems.status(db, config)['problems']
+                return row
+
+        current = checked('broken', 'failure', 'a' * 64)
+        self.assertEqual(current['state'], 'confirmed')
+        result = self.review(2)
+        item, = result['items']
+        self.assertEqual(item['status'], 'applied', item.get('reason'))
+        self.assertEqual(item['problem']['version'], before['candidate_hash'])
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertIn('repairs', result)
+        self.assertEqual(len(result['repairs']), 1)
+        self.assertEqual(result['repairs'][0]['status'], 'awaiting_use')
+        row = checked('exercise', 'success', 'b' * 64)
+        self.assertEqual(row['repair']['status'], 'observed')
+        self.assertEqual(row['repair']['candidate_id'], item['candidate_id'])
+        self.assertEqual(row['repair']['version'], tree_hash(self.live))
+        self.assertEqual(len(self.optimizer_calls), 1)
+
     def test_audit_and_automatic_successor_with_approved_ab(self):
         prior = self.publish('Use the word correct.')
         self.assertEqual(self.review(1)['items'][0]['status'], 'audited')

@@ -1,0 +1,377 @@
+"""Recheck a catalog-confirmed repair using independent outcomes, never the training response."""
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from scripts import learning, learning_after_turn, learning_batch, learning_problems
+from scripts.learning_observations import write_observation
+from scripts.utils import tree_hash, write_json
+from tests import test_learning_repairs as fixtures
+
+
+class RepairHistoryTests(unittest.TestCase):
+    def setUp(self):
+        c = self.fixture = fixtures.RepairTests()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        self.db, self.config = c.db, c.config
+        self.original = c.fact
+
+        def fact(session, kind='correction', **kwargs):
+            return self.checked(session, kind, **kwargs)
+
+        with patch.object(c, 'fact', side_effect=fact):
+            c.publication()
+        self.config = c.config
+        self.known = json.loads(self.db.execute("SELECT record FROM learning_problems").fetchone()[0])
+        self.assertEqual(self.known['state'], 'confirmed')
+        self.published, _ = learning.staged_candidates(c.state, limit=None, publication_times=True)
+        self.version = tree_hash(c.skill)
+        self.assertEqual(self.version, self.published['candidate_hash'])
+        self.candidate = c.state / 'candidates' / self.published['id'] / 'candidate.json'
+        self.event = json.loads(self.candidate.read_text())['publication']
+        self.assertTrue(self.published['catalog']['verified'])
+
+    def checked(self, session, kind='success', *, teach=True, family='invoice-check', client='codex_cli',
+                value=None, alias=None, offset=10):
+        row = self.original(session, kind, teach=teach)
+        pair = ('codex', session, 'first')
+        version = tree_hash(self.fixture.skill)
+        data = {'family': family, 'input': value or session, 'checks': ['verified']}
+        if alias:
+            data['normalized_body'] = alias
+        receipt = {'bindings': {'ledger': version}, 'tools': 'proof', 'writer': 'write-event',
+                   'events': ['write-event'], 'corrected': kind == 'correction', 'result': data}
+        self.db.execute('INSERT INTO task_checks VALUES (?,?,?,?,?,?,?)',
+                        (*pair, 'policy', '{}', 'verified', json.dumps(receipt)))
+        versions = learning.staged_candidates(self.fixture.state, limit=None, publication_times=True)
+        end = versions[0]['publication_ms'][1] if versions else 0
+        stamp = end + offset if offset is not None else None
+        self.db.execute('''UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=?,client=?
+            WHERE answer_seq=(SELECT seq FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant')''',
+                        (stamp, stamp, client, *pair))
+        self.db.commit()
+        return row
+
+    def rows(self, *, write=False):
+        result = (learning_problems.reconcile if write else learning_problems.status)(self.db, self.config)
+        return {p['version']: p for p in result['problems']}
+
+    def repair(self, expected, *, write=False):
+        problem = self.rows(write=write)[self.known['version']]
+        self.assertIn('repair', problem)
+        result = problem['repair']
+        self.assertEqual(result['status'], expected)
+        self.assertEqual(result['version'], self.version)
+        self.assertEqual(result['candidate_id'], self.published['id'])
+        self.assertEqual(result['publication_id'], self.event['event_id'])
+        self.assertEqual(result['source_id'], self.known['source_id'])
+        self.assertEqual(result['evidence_hash'], self.known['evidence_hash'])
+        return result
+
+    def test_receipt_without_use_remains_pending_and_read_only(self):
+        before = self.db.total_changes
+        repair = self.repair('awaiting_use')
+        self.assertEqual(repair['evidence'], [])
+        self.assertEqual(self.db.total_changes, before)
+        self.assertEqual(self.repair('awaiting_use', write=True), repair)
+        before = self.db.total_changes
+        self.assertEqual(self.repair('awaiting_use', write=True), repair)
+        self.assertEqual(self.db.total_changes, before)
+
+    def test_matched_later_success_is_an_observation_only(self):
+        self.checked('novel-control')
+        repair = self.repair('observed', write=True)
+        sample, = repair['evidence']
+        self.assertEqual(sample['client'], 'codex_cli')
+        self.assertEqual(sample['outcome'], 'success')
+        self.assertEqual(repair['incremental_benefit'], 'not_established')
+        self.assertFalse(self.fixture.pending())
+        raw = json.dumps(repair)
+        for text in ('novel-control', 'invoice-check', str(self.fixture.project), 'Always include'):
+            self.assertNotIn(text, raw)
+        self.assertEqual(self.repair('observed'), repair)
+
+    def test_receipt_replayed_in_another_session_is_not_independent(self):
+        self.checked('new-session', value='owner')
+        self.checked('also-copied', value='different', alias='support')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_other_client_and_other_family_do_not_prove_a_repair(self):
+        self.checked('unrelated', family='totals')
+        self.checked('desktop', client='codex_desktop')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_missing_and_overlapping_times_do_not_count(self):
+        self.checked('unknown-time', offset=None)
+        self.checked('overlap', offset=0)
+        self.checked('old-input', offset=-1000)
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_unchecked_load_does_not_confirm_reuse(self):
+        self.original('unmeasured')
+        self.db.execute("DELETE FROM observations WHERE session='unmeasured'")
+        self.db.commit()
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_follow_up_turn_without_a_new_read_marks_the_checked_first_result(self):
+        self.checked('later')
+        self.repair('observed', write=True)
+        pair = ('codex', 'later', 'revision')
+        self.assertTrue(learning.observe(self.fixture.project, *pair, 'user', 'Fix the incorrect row in the output.',
+                                         [], target_turn='first', defer_feedback=True))
+        self.assertTrue(learning.observe(self.fixture.project, *pair, 'assistant', 'I received the correction.', [],
+                                         capture_facts={'journal': {'client': 'codex_cli', 'reads': {}}}))
+        event = self.db.execute("""SELECT attempt FROM outcome_events WHERE kind='verdict'
+                                  AND origin='feedback' AND status='correction'""").fetchone()
+        self.assertIsNotNone(event)
+        sample, = self.repair('recurring', write=True)['evidence']
+        self.assertEqual((sample['attempt_id'], sample['outcome']), (event[0], 'correction'))
+        self.assertEqual(self.rows()[self.version]['state'], 'monitoring')
+
+    def test_late_feedback_reopens_observation_without_authorizing_rollback(self):
+        self.checked('later')
+        self.repair('observed', write=True)
+        write_observation(self.db, 'codex', 'later', 'first', 'after', 'correction', 'invoice', 'late',
+                          bindings={'ledger': self.version}, excerpt='A later correction.',
+                          details={'review_turn': 'second'})
+        self.db.commit()
+        result = self.repair('recurring', write=True)
+        self.assertEqual(result['evidence'][0]['outcome'], 'correction')
+        self.assertEqual(self.rows()[self.version]['state'], 'monitoring')
+        self.assertEqual(tree_hash(self.fixture.skill), self.version)
+        self.db.execute("DELETE FROM observations WHERE session='later' AND kind='correction'")
+        self.db.commit()
+        self.repair('observed', write=True)
+
+    def test_two_fresh_defects_link_the_next_version_to_its_parent(self):
+        self.checked('next-1', 'correction')
+        self.checked('next-2', 'correction')
+        self.repair('recurring', write=True)
+        current = self.rows()[self.version]
+        self.assertEqual(current['state'], 'confirmed', current)
+        self.assertEqual(current['recurrence']['problem_id'], self.known['problem_id'])
+        self.assertEqual(current['recurrence']['publication_id'], self.event['event_id'])
+        self.assertNotEqual(current['problem_id'], self.known['problem_id'])
+        self.fixture.review(2)
+        self.fixture.review(3)
+        self.assertEqual(len(self.fixture.pending()), 1)
+        self.assertEqual(self.rows()[self.version]['improve']['queue_id'], self.fixture.pending()[0]['id'])
+
+    def test_duplicate_input_and_one_new_failure_cannot_create_a_second_confirmation(self):
+        self.checked('training-copy', 'correction', value='owner')
+        self.checked('new-input', 'correction')
+        self.checked('replay', 'correction', value='new-input')
+        result = self.repair('recurring', write=True)
+        self.assertEqual(len(result['evidence']), 1)
+        self.assertEqual(self.rows()[self.version]['state'], 'monitoring')
+
+    def test_withdrawing_observations_removes_a_success_and_its_references(self):
+        self.checked('removed')
+        observed = self.repair('observed', write=True)
+        sample, = observed['evidence']
+        self.db.execute("DELETE FROM observations WHERE session='removed'")
+        self.db.execute("DELETE FROM task_checks WHERE session='removed'")
+        self.db.commit()
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+        self.assertNotIn(sample['attempt_id'], json.dumps(self.rows()))
+
+    def test_changed_tree_does_not_inherit_the_repair(self):
+        self.repair('awaiting_use', write=True)
+        self.fixture.manifest.write_text(self.fixture.manifest.read_text() + 'Manual edit.\n')
+        self.checked('on-owner-tree')
+        self.assertEqual(self.repair('superseded', write=True)['evidence'], [])
+
+    def test_invalid_catalog_receipt_cannot_attest_to_the_new_version(self):
+        self.checked('ok')
+        self.repair('observed')
+        record = json.loads(self.candidate.read_text())
+        record['catalog']['target_hash'] = '8' * 64
+        write_json(self.candidate, record)
+        self.assertNotIn('repair', self.rows()[self.known['version']])
+
+    def test_wrong_job_receipt_cannot_attribute_the_repair(self):
+        self.repair('awaiting_use')
+        record = json.loads(self.candidate.read_text())
+        record['lesson']['problem']['queue_id'] += 1
+        write_json(self.candidate, record)
+        self.assertNotIn('repair', self.rows()[self.known['version']])
+
+    def test_periodic_report_surfaces_observation_without_an_extra_request(self):
+        self.checked('healthy')
+        report = self.fixture.review(2)
+        self.assertIn('repairs', report)
+        item, = report['repairs']
+        self.assertEqual(item['problem_id'], self.known['problem_id'])
+        self.assertEqual(item['status'], 'observed')
+        self.assertIn('observed', Path(report['report_html']).read_text())
+        self.assertFalse(self.fixture.pending())
+
+    def test_pinned_recurrence_retains_history_without_repairing(self):
+        from scripts import learning_curator
+
+        self.checked('later-first', 'correction')
+        self.checked('later-second', 'correction')
+        with patch.object(learning_curator, 'pinned_source', return_value=True):
+            self.repair('recurring')
+            self.fixture.review(2)
+            self.assertFalse(self.fixture.pending())
+            self.assertEqual(self.rows()[self.version]['improve']['reason'], 'pinned')
+
+    def scheduled(self):
+        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        return learning_batch.run_batch(self.config, self.db, update=self.fail)
+
+    def test_scheduled_repeat_uses_one_slot_even_on_redelivery(self):
+        self.checked('new-one', 'correction')
+        self.checked('new-two', 'correction')
+        self.repair('recurring', write=True)
+        before = learning_after_turn.status(self.db)['attempts_24h']
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.scheduled()
+            self.scheduled()
+            self.fixture.review(2)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('repair', calls[0])
+        self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'], before + 1)
+        self.assertFalse(self.fixture.pending())
+
+    def test_early_repeat_does_not_double_charge(self):
+        self.checked('new-one', 'correction')
+        self.checked('new-two', 'correction')
+        self.repair('recurring')
+        self.fixture.review(2)
+        queued, = self.fixture.pending()
+        before = learning_after_turn.status(self.db)['attempts_24h']
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.fixture.run_item(queued)
+            self.scheduled()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'], before + 1)
+
+    def test_repeat_is_cancelled_if_the_new_basis_is_withdrawn(self):
+        self.checked('new-one', 'correction')
+        self.checked('new-two', 'correction')
+        self.repair('recurring')
+        self.fixture.review(2)
+        queued, = self.fixture.pending()
+        self.db.execute("DELETE FROM observations WHERE session='new-two'")
+        self.db.execute("DELETE FROM task_checks WHERE session='new-two'")
+        self.db.commit()
+        calls = []
+        with self.fixture.respond(calls):
+            self.fixture.run_item(queued)
+        self.assertFalse(calls)
+        self.assertEqual(self.rows()[self.version]['state'], 'monitoring')
+        self.assertFalse(self.fixture.pending())
+
+    def test_prior_comparison_input_and_training_alias_remain_excluded(self):
+        self.checked('old-pass', value='prior')
+        self.checked('literal', value='bridge', alias='support')
+        self.checked('duplicate-alias', value='other', alias='bridge')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_overlapping_training_artifacts_do_not_spend_an_exhausted_repeat(self):
+        rows = [self.checked(session, 'correction') for session in ('new-one', 'new-two')]
+        self.fixture.mirror(rows)
+        self.repair('recurring', write=True)
+        for i in range(learning_after_turn.MAX_ATTEMPTS_PER_WINDOW):
+            self.db.execute("INSERT OR IGNORE INTO after_turn_attempts VALUES(?,?,?)",
+                            (f'prior-{i}', learning_after_turn._stamp(None), 1))
+        self.db.commit()
+        self.assertEqual(learning_batch._improve_groups(self.config, self.db, self.config['automation']), [])
+        learning.record(self.db, 'outside', 'ledger', self.version, 'session', 'codex',
+                        'other', 'first', 'unrelated', None, 'correction', 'Compare both currencies.', True)
+        groups = learning_batch._improve_groups(self.config, self.db, self.config['automation'])
+        self.assertEqual([r['witness'] for r in groups[0]['rows']], ['outside'])
+        self.db.execute("UPDATE evidence SET consumed=1 WHERE witness='outside'")
+        self.scheduled()
+        self.assertEqual(self.rows()[self.version]['improve']['reason'], 'attempt_budget')
+        self.db.execute("DELETE FROM after_turn_attempts WHERE witness LIKE 'prior-%'")
+        self.db.commit()
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.scheduled()
+        self.assertEqual(len(calls), 1)
+
+    def test_catalog_absent_and_validated_snapshot_is_not_verified_publication(self):
+        self.repair('awaiting_use')
+        record = json.loads(self.candidate.read_text())
+        record.update(status='applied_verified',
+                      catalog={'verified': False, 'reason': 'native_catalog_probe_unavailable'})
+        write_json(self.candidate, record)
+        self.assertNotIn('repair', self.rows()[self.known['version']])
+
+    def test_owner_restore_of_identical_content_cannot_resurrect_a_verified_use(self):
+        self.checked('confirmed-use')
+        self.repair('observed', write=True)
+        old = self.fixture.manifest.read_text()
+        self.fixture.manifest.write_text(old + 'Intervening manual change.\n')
+        self.repair('superseded', write=True)
+        self.fixture.manifest.write_text(old)
+        self.repair('superseded')
+
+    def test_second_publication_preserves_the_chain_but_needs_its_own_new_use(self):
+        from tests.test_learning_basic import BasicPublicationTests
+
+        self.checked('second-author', 'correction')
+        self.checked('second-support', 'correction', teach=False)
+        self.db.execute("UPDATE observations SET excerpt=? WHERE session='second-author'",
+                        ('Always also include a currency code with each invoice.',))
+        self.db.commit()
+        self.repair('recurring', write=True)
+        self.fixture.review(2)
+        job, = self.fixture.pending()
+        with (self.fixture.respond([]),
+              patch('scripts.learning_candidates.native_catalog_probe', return_value=BasicPublicationTests.native_probe),
+              patch('scripts.learning_candidates.verify_candidate', side_effect=AssertionError('A/B not approved'))):
+            report = self.fixture.run_item(job)
+        self.assertEqual(report['items'][0]['result']['candidate']['status'], 'applied_checked')
+        self.assertIn('currency code', self.fixture.manifest.read_text())
+        latest = self.rows(write=True)
+        self.assertEqual(latest[self.version]['repair']['status'], 'awaiting_use')
+        self.assertEqual(latest[self.version]['recurrence']['problem_id'], self.known['problem_id'])
+        self.assertEqual(latest[self.known['version']]['repair']['status'], 'superseded')
+        self.checked('second-exercise')
+        self.assertEqual(self.rows()[self.version]['repair']['status'], 'observed')
+
+    def test_periodic_repeat_releases_preflight_and_uses_one_real_reservation(self):
+        from scripts import learning_repairs
+
+        self.checked('first-later', 'correction')
+        self.checked('second-later', 'correction')
+        self.repair('recurring')
+        current = self.rows(write=True)[self.version]
+        entry = {'problem': learning_repairs.reference(current), 'review_id': 2}
+        before = learning_after_turn.status(self.db)['attempts_24h']
+
+        def send(status):
+            def run():
+                self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'], before + 1)
+                return {'status': status}
+
+            return learning_repairs.optimizer_attempt(self.config, self.db, entry, self.fixture.state / 'mock', run)
+
+        send('preflight_error')
+        self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'], before)
+        send('completed')
+        with self.assertRaisesRegex(ValueError, 'already'):
+            send('completed')
+        self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'], before + 1)
+
+    def test_exhausted_repeat_budget_does_not_fall_through_to_scheduled_work(self):
+        self.checked('new-one', 'correction')
+        self.checked('new-two', 'correction')
+        self.repair('recurring', write=True)
+        for i in range(learning_after_turn.MAX_ATTEMPTS_PER_WINDOW):
+            self.db.execute("INSERT OR IGNORE INTO after_turn_attempts VALUES(?,?,?)",
+                            (f'prior-{i}', learning_after_turn._stamp(None), 1))
+        self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        learning_batch.run_batch(self.config, self.db, update=self.fail)
+        self.assertEqual(self.rows()[self.version]['improve']['reason'], 'attempt_budget')
+        self.assertEqual(tree_hash(self.fixture.skill), self.version)

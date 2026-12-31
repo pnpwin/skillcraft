@@ -320,7 +320,8 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                     candidate_id: str | None = None, collision_roots: Sequence[Path] = (),
                     home_root: Path | None = None, target_root: Path | None = None,
                     expected_source_hash: str | None = None, lesson: dict | None = None,
-                    requires_manual_apply: bool = False, enrolled_source: Path | None = None) -> dict:
+                    requires_manual_apply: bool = False, enrolled_source: Path | None = None,
+                    periodic_problem: dict | None = None) -> dict:
     """Copy a skill into a private, hash-bound candidate record."""
     from scripts.learning_metadata import prepare_revision_stamp, write_stamp
 
@@ -391,6 +392,8 @@ def stage_candidate(*, content_path: Path, state_dir: Path, project_root: Path,
                 record["metadata_stamp"] = metadata_stamp
             if lesson is not None:
                 record["lesson"] = lesson
+            if periodic_problem is not None:
+                record['periodic_problem'] = periodic_problem
             if requires_manual_apply:
                 record["requires_manual_apply"] = True
             _write_json(destination / "candidate.json", record)

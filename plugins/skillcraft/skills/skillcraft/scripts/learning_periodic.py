@@ -293,7 +293,9 @@ def _optimizer(options, settings, policy):
     return optimizer_profile(options, settings.get('optimizer'))
 
 
-def _draft(config, entry, options, settings, policy, current, live, train, signals, key, item_dir, guard):
+def _draft(config, entry, options, settings, policy, current, live, train, signals, key, item_dir, guard, *, db):
+    from scripts.learning_repairs import optimizer_attempt
+
     harness, route, model = _optimizer(options, settings, policy)
     patterns = settings.get('editable', EDITABLE)
     training = [{'id': row['id'], 'prompt': sanitize(row['prompt']), 'checks': row.get('checks', []),
@@ -330,9 +332,13 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
             with approved_runner(config, harness, route, skill_name=entry['name']):
                 editable = settings.get('editable') or []
                 text_only = any(Path(pattern).parts[:1] == ('scripts',) for pattern in editable)
-                result = run_model(prompt, attempt, model, mode='optimizer', harness=harness,
-                                   timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
-                                   text_only=text_only)
+
+                def optimize():
+                    return run_model(prompt, attempt, model, mode='optimizer', harness=harness,
+                                     timeout=settings.get('timeout', 180), output_schema=REPLACEMENTS,
+                                     text_only=text_only)
+
+                result = optimizer_attempt(config, db, entry, attempt, optimize)
             if result['status'] != 'completed':
                 raise ValueError(f"Periodic optimizer did not complete: {result['status']}")
             proposal = validate_proposal(parse_json_response((attempt / 'response.txt').read_text(encoding='utf-8')))
@@ -358,7 +364,8 @@ def _draft(config, entry, options, settings, policy, current, live, train, signa
     return stage_candidate(content_path=content, state_dir=config['state'], project_root=config['root'],
                            name=entry['name'], kind='revision', source_path=live, collision_roots=scopes,
                            expected_source_hash=entry['active_hash'], candidate_id=f'periodic-{key[:40]}',
-                           requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source)
+                           requires_manual_apply=requires_manual_apply, enrolled_source=enrolled_source,
+                           periodic_problem=entry.get('problem'))
 
 
 def _script_changes(source, candidate):
@@ -914,6 +921,8 @@ def _write_report(directory, report):
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
     if report.get('status') == 'stale_inputs':
         sections.insert(0, '<p>Approved inputs changed or were not recorded. The next review selects again.</p>')
+    for repair in report.get('repairs', ()):
+        sections.append(f"<p>Repair · {escape(repair['name'])} · {escape(repair['status'])}</p>")
     curator = report.get('curator') or {}
     if curator:
         summary_text = (f"Curator · {len(curator.get('inventory', []))} skills · "
@@ -1145,6 +1154,8 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     basis = plan.get('optimizer_basis', plan['evidence_hash'])
     key = fingerprint([audit_key, signals, basis, policy.get('optimizer'), settings.get('optimizer'),
                        settings.get('editable')])
+    if plan.get('problem'):
+        key = fingerprint([key, plan['problem']])
     candidate_id = f'periodic-{key[:40]}'
     try:
         candidate, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
@@ -1156,8 +1167,12 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
                                                or candidate['candidate_hash'] != live_hash):
         raise ValueError('Active skill changed since the periodic audit')
     if not candidate:
+        if (learning_repairs.repeat_wait(db, repair)
+                and not (state / 'periodic-reviews' / 'artifacts' / key / 'proposal.json').is_file()):
+            entry.update(status='deferred_budget', reason='The rolling repair attempt budget is full')
+            return True
         candidate = _draft(config, entry, options, settings, policy, current, live, splits['train'], signals,
-                           key, directory, guard)
+                           key, directory, guard, db=db)
     if not candidate:
         entry['status'] = 'no_change'
         _finish_training(review_reader(config, db), plan, selected)
@@ -1413,11 +1428,16 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     # cohorts cannot prove the original inputs. Preserve completed items and
     # let the next review select pending work under its own ID.
     stale_inputs = frozen.get('approval_hash') != approval_hash(config)
-    if not stale_inputs:
+
+    def report_repairs():
         from scripts import learning_problems
 
         with input_reader(config, db) as inputs:
-            learning_problems.reconcile(db, config, reader=inputs)
+            history = learning_problems.reconcile(db, config, reader=inputs)
+        report['repairs'] = [dict(p['repair'], name=p['name']) for p in history['problems'] if p.get('repair')]
+
+    if not stale_inputs:
+        report_repairs()
     waiting_for_node = False
     resumed_publications = None
     for index, plan in enumerate(plans):
@@ -1427,7 +1447,7 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         _check_reader(reader)
         latest, start = plan['latest'], plan.get('start')
         item_directory = directory / sha256(plan['target'].encode()).hexdigest()[:16]
-        entry = {'name': plan['name'], 'target': plan['target'],
+        entry = {'name': plan['name'], 'target': plan['target'], 'review_id': review_id,
                  'active_hash': plan.get('active_hash') or latest['after_hash'],
                  'previous_hash': start['before_hash'] if start and not plan.get('blocked_reason') else None,
                  'publications': [] if plan.get('description') else plan['events'],
@@ -1537,6 +1557,9 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         report['status'] = 'stale_inputs'
         _write_report(directory, report)
         return report
+    if any(item.get('problem') and item.get('status') == 'applied' for item in report['items']):
+        # A strict optimizer may have just published in this same window.
+        report_repairs()
     continuous = continuous_controls(config)
     if continuous.get('curator') and 'curator' not in report:
         from scripts.learning_library import maintain

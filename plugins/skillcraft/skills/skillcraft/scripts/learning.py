@@ -2874,6 +2874,9 @@ def staged_candidates(state, *, limit=20, assessment=None, recheck=None, publica
                 from scripts.learning_publications import publication_window_ms
 
                 details['publication_ms'] = publication_window_ms(record)
+                if publication_times and record.get('periodic_problem') and isinstance(record.get('publication'), dict):
+                    details['periodic_problem'] = record['periodic_problem']
+                    details['publication_origin'] = record['publication'].get('origin')
             records.append(details)
         except (OSError, TypeError, ValueError):
             continue

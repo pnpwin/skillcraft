@@ -2491,6 +2491,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             return {'status': 'needs_review', 'reason': 'Approved repair inputs or skill version changed'}
     from scripts.learning_retries import retry_point, saved_preflight
 
+    # Scheduled recurrences share the rolling limit. An existing early
+    # reservation takes precedence and is never charged a second time.
+    scheduled_repeat = not early_witness and learning_repairs.repeat_witness(problem)
+    early_witness = early_witness or scheduled_repeat
     try:
         interrupted_retry = retry_point(attempt, prompt, optimizer_model, harness)
     except (OSError, ValueError, TypeError):
@@ -2529,6 +2533,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
 
                 reservation = reserve_attempt(db, early_witness, batch_id, now=now)
                 if reservation == 'limit':
+                    if scheduled_repeat:
+                        from scripts.learning_dispatch import Deferred
+
+                        raise Deferred('deferred_budget')
                     return {'status': 'deferred_budget', 'lesson_id': identity,
                             'reason': 'The rolling 24-hour Reflect model-attempt limit is full'}
                 if reservation != 'reserved':

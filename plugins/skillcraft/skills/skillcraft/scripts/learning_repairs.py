@@ -11,7 +11,56 @@ def _table(db, name='learning_repair_jobs'):
 
 
 def reference(problem):
-    return {key: problem[key] for key in ('problem_id', 'source_id', 'version', 'name', 'defect', 'evidence_hash')}
+    ref = {key: problem[key] for key in ('problem_id', 'source_id', 'version', 'name', 'defect', 'evidence_hash')}
+    if problem.get('recurrence'):
+        ref['recurrence'] = problem['recurrence']
+    return ref
+
+
+def repeat_witness(problem):
+    """Reserve a repeat on the shared rolling budget when there is no early queue witness."""
+    if problem and problem.get('recurrence'):
+        return 'repair:' + _digest(*_key(problem))
+    return None
+
+
+def repeat_wait(db, problem):
+    if not repeat_witness(problem):
+        return None
+    from scripts.learning_after_turn import status
+
+    budget = status(db)
+    if budget['attempts_24h'] >= budget['attempt_limit_24h']:
+        return 'attempt_budget'
+    return None
+
+
+def optimizer_attempt(config, db, entry, attempt, run):
+    """Only a fresh periodic repeat needs a new slot. Audits and saved proposals do not."""
+    from scripts.learning_after_turn import release_attempt, reserve_attempt
+    from scripts.learning_dispatch import Deferred
+    from scripts.learning_retries import release_unstarted_attempt, retry_policy
+    from scripts.runtime import ModelLaunchDenied
+
+    witness = repeat_witness(entry.get('problem'))
+    if not witness:
+        return run()
+    batch = entry['review_id']
+    with retry_policy(config, db, batch, witness):
+        state = reserve_attempt(db, witness, batch)
+        if state == 'limit':
+            raise Deferred('deferred_budget')
+        if state != 'reserved':
+            raise ValueError('This repair has already received an optimizer attempt')
+        try:
+            result = run()
+        except ModelLaunchDenied as error:
+            if not error.previous_attempts:
+                release_attempt(db, witness, batch)
+            raise
+        if result.get('status') == 'preflight_error':
+            release_unstarted_attempt(db, witness, batch, attempt)
+        return result
 
 
 def _primary(db, problem):
@@ -81,6 +130,8 @@ def describe(db, problems):
                 budget = budget or status(db)
                 if budget['attempts_24h'] >= budget['attempt_limit_24h']:
                     problem['improve']['reason'] = 'attempt_budget'
+        if problem['improve']['status'] in ('pending', 'pending_review') and (reason := repeat_wait(db, problem)):
+            problem['improve'].update(reason=reason)
 
 
 def _record(db, problem, *, job=None, reason=None, owned=()):
@@ -133,7 +184,7 @@ def selection(db, config, rows):
         for key, problem in confirmed(db, config).items():
             if key in sources:
                 primary = _primary(db, problem)
-                if _job(db, problem) or blocked(config, problem):
+                if _job(db, problem) or blocked(config, problem) or repeat_wait(db, problem):
                     ids.update(primary)
                 else:
                     ids.update(primary & _handled(db, sources[key]))
@@ -144,7 +195,7 @@ def selection(db, config, rows):
     return ids | (retired - owners.keys()), owners
 
 
-def unreserved_evidence(db, rows):
+def unreserved_evidence(db, rows, *, config=None):
     """Keep the ordinary optimizer from spending again on the same receipts."""
     from scripts.learning_observations import evidence_witnesses
     from scripts.learning_periodic import _same_finding
@@ -154,11 +205,20 @@ def unreserved_evidence(db, rows):
     mirrors = {(r['origin'], r['witness']): r for r in rows if r['origin'] in ('session', 'tool_check')}
     if not mirrors:
         return rows
+    name, version = rows[0]['skill'], rows[0]['version']
+    repeated = []
+    if config and name in config.get('skills', {}):
+        # A repeat can be waiting for budget even before it owns a queue
+        # item. Its mirror may not route around the wait as ordinary work.
+        local = dict(config, skills={name: config['skills'][name]})
+        problem = confirmed(db, local).get((name, version))
+        if problem and problem.get('recurrence'):
+            repeated = sorted(_primary(db, problem))
     owned = set()
     for row in db.execute("""SELECT * FROM observations WHERE skill=? AND version=? AND id IN (
             SELECT s.value FROM learning_repair_jobs j JOIN json_each(j.owned) s
-            WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL)""",
-                          (rows[0]['skill'], rows[0]['version'])):
+            WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL
+            UNION ALL SELECT value FROM json_each(?))""", (name, version, json.dumps(repeated))):
         for key in evidence_witnesses(row):
             if _same_finding(row, mirrors.get(key)):
                 owned.add(mirrors[key]['id'])
@@ -193,7 +253,8 @@ def current(db, config, ref, *, candidate=None):
     from scripts.learning_problems import confirmed_problem
 
     p = confirmed_problem(db, config, ref, pending=candidate)
-    if p and reference(p) == {k: ref[k] for k in reference(p)}:
+    if (p and p.get('recurrence') == ref.get('recurrence')
+            and all(ref.get(k) == v for k, v in reference(p).items())):
         return p
     return None
 

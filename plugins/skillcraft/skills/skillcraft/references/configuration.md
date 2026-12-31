@@ -513,6 +513,10 @@ inherits periodic Improve when `periodic_review` is omitted.
   When Reflect and improvement are approved, one existing queue item can
   carry a confirmed problem. It shares the normal attempt budget. Check
   `problem_history.problems[].improve` for its state or reason for waiting.
+  After a verified publication, [repair history](continuous-outcomes.md#checking-a-published-repair)
+  records independent reuse in `problem_history.problems[].repair` and the
+  periodic report. A repeat on new evidence uses the existing rolling attempt
+  budget, including when a scheduled job or a strict periodic review runs first.
   Detection alone cannot authorize a draft, comparison or installation.
   The same controls govern [selection diagnostics](continuous-outcomes.md#selection-diagnostics).
   They run locally when you request status, even with A/B disabled. No model or

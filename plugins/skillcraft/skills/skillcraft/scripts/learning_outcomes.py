@@ -177,6 +177,9 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 if key in attempts:
                     attempts[key]['owner'] = owner
                     attempts[key]['attempt_id'] = row['id']
+                    attempts[key]['ordinal'] = row['ordinal']
+                    attempts[key]['started_at_ms'] = row['started_at_ms']
+                    attempts[key]['finished_at_ms'] = row['finished_at_ms']
             else:
                 disputed.add(key)
             if row['reason'] in ('missing_snapshot', 'unbound_read'):
@@ -311,6 +314,7 @@ def _attempts(db, config, *, sources=None, turns=None):
         representative = input_representatives(
             ((a['version'], a['family']), a['literal'], a['input']) for a in checked)
         for a in checked:
+            a['normalized'] = a['input']
             a['input'] = representative(((a['version'], a['family']), a['literal']))[1]
     return attempts, loaded, coverage
 
@@ -520,7 +524,7 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
         turns = publication_turns(db, config)
     versions, measured, _ = _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence)
 
-    def compare(name, current, previous):
+    def compare(name, current, previous, *, repair=None):
         active = measured.get((name, current), {})
         baseline = measured.get((name, previous), {})
         comparable = ({item['family'] for item in baseline.values()}
@@ -537,6 +541,12 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False):
         passing_families = {item['family'] for item in matched['previous'] if not item['bad']}
         linked = {key: item['family'] for key, item in active.items()
                   if item['bad'] and item['family'] in passing_families}
+        if repair is not None and include_evidence:
+            from scripts.learning_repair_history import observe
+
+            # A repaired family can have only failures on its predecessor.
+            # Reuse the same confirmation policy for fresh recurrences.
+            linked.update(observe(repair, active))
         linked_failures = sorted(map(repr, linked))
         repeated = any(count >= 2 for count in Counter(linked.values()).values())
         native_failures = sorted(repr(key) for key, item in active.items() if item['native_failure'])
