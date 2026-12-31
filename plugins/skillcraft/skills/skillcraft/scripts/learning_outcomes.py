@@ -319,19 +319,37 @@ def _attempts(db, config, *, sources=None, turns=None):
             'name': name, 'version': version, 'family': row['case_key'], 'input': row['case_key'],
             'verdicts': set(), 'verified': False, 'native_failure': False,
         }
+    separate_feedback = set()
     for row in db.execute("""
-        SELECT id,harness,session,turn,kind,skill,version,topic,case_id,details,excerpt
+        SELECT id,harness,session,turn,kind,skill,version,topic,case_id,details,excerpt,witness
         FROM observations WHERE kind IN ('success','failure','correction')
         ORDER BY id
         """):
         attempt = attempts.get(_key(row))
-        if not attempt or (attempt['name'], attempt['version']) != (row['skill'], row['version']):
+        matched = attempt and (attempt['name'], attempt['version']) == (row['skill'], row['version'])
+        if not matched and not (sources is not None and row['harness'] == 'hermes' and row['kind'] != 'success'):
             continue
         details = _mapping(row['details'])
         proof = native_proof(row, details)
         feedback = (details.get('review_turn') and details['review_turn'] != row['turn']
                     and bool(row['excerpt'].strip()) and not details.get('ambiguous_use'))
         if not (proof or feedback) or details.get('historical_context') or details.get('history_import'):
+            continue
+        if feedback and row['kind'] != 'success' and sources is not None:
+            # A correction captured during a pause may have no outcome event.
+            # Require its own review turn, not an annotation on the check.
+            from scripts.learning_observations import hermes_attempts
+
+            try:
+                witness = json.loads(row['witness'])
+            except (TypeError, ValueError):
+                witness = None
+            if isinstance(witness, list) and witness[:5] == [*_key(row), details['review_turn'], row['kind']]:
+                if matched:
+                    attempt['separate_feedback'] = True
+                if row['harness'] == 'hermes':
+                    separate_feedback.update((k, row['skill'], row['version']) for k in hermes_attempts(details))
+        if not matched:
             continue
         attempt['verdicts'].add(row['kind'])
         attempt.setdefault('observation_ids', []).append(row['id'])
@@ -380,6 +398,9 @@ def _attempts(db, config, *, sources=None, turns=None):
         loaded = bound
         attempts = {key: a for key, a in attempts.items()
                     if a.get('owner') and attempts[a.get('first_attempt', key)].get('owner')}
+        for a in attempts.values():
+            if a.get('separate_feedback') or (a['attempt_id'], a['name'], a['version']) in separate_feedback:
+                a['checked_defect'] = False
         checked = [a for a in attempts.values() if 'literal' in a and a['verdicts']]
         representative = input_representatives(
             ((a['version'], a['family']), a['literal'], a['input']) for a in checked)

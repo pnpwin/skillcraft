@@ -952,7 +952,7 @@ class PeriodicReviewTest(unittest.TestCase):
             row, = learning_problems.status(db, config)['problems']
             self.assertEqual(row['repair']['status'], 'awaiting_use')
 
-    def test_missing_result_does_not_change_the_approved_artifact_check(self):
+    def test_partial_artifact_metadata_cannot_replace_the_approved_check(self):
         from scripts import learning_problems
 
         _, _, _, checked = self.strict_periodic_repair('train')
@@ -980,6 +980,11 @@ class PeriodicReviewTest(unittest.TestCase):
         config = learning.config_for(self.project)
         with learning.connection(config) as db:
             self.assertTrue(db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+            # Learning retains the observed correction even when reuse
+            # measurement is paused and cannot supply its own event.
+            db.execute("DELETE FROM outcome_events WHERE origin='feedback'")
             row, = learning_problems.status(db, config)['problems']
             self.assertEqual(row['repair']['status'], 'awaiting_use')
 

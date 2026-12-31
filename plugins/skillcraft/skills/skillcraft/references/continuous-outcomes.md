@@ -795,9 +795,9 @@ the answer, another valid file alone cannot prove the repair. Look for
 `repair_result_unverified` in the waiting list. The file keeps its own
 result. The repair stays at `awaiting_use` until a check covers the defect.
 An independent check that detected the original failure can establish
-recovery on the same kind of work. Learning compares the declared checks,
-including required outputs that were missing in the failed attempt. A case
-ID alone is insufficient. A separate user correction still needs its own
+recovery on the same kind of work. Learning compares the declared checks
+and their targets. A case ID or a list of files alone is insufficient.
+A separate user correction still needs its own
 evidence, even if an earlier command or file check failed.
 
 For a reviewed instruction to add a count to a report, Learning can

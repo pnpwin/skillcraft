@@ -116,7 +116,9 @@ def observe(repair, active, baseline):
     families, excluded = set(repair['families']), set(repair['excluded_inputs'])
     # A check that already passed on a corrected result cannot, on its own,
     # distinguish a successful repair from a repetition of that defect.
-    detected, missed = {}, set()
+    criteria, missed = {}, set()
+    needs_report = 'report_target' in repair
+    report = repair.pop('report_target', None)
     # A previous success can have served as a training control without
     # appearing in the defect's adverse evidence. It is not a new task.
     original_inputs = excluded.copy()
@@ -124,16 +126,15 @@ def observe(repair, active, baseline):
         if item['family'] and item['verified'] and (cohort := _family(_sample(item['family']))) in families:
             for original, attempt in item['receipts']:
                 if attempt['verdicts'] & {'failure', 'correction'} and original_inputs.intersection(aliases(original)):
-                    if original is attempt and attempt.get('checked_defect') and attempt.get('criterion'):
-                        detected.setdefault(cohort, set()).add(attempt['criterion'])
+                    if (original is attempt and attempt.get('criterion')
+                            and (needs_report or attempt.get('checked_defect'))):
+                        criteria.setdefault(cohort, set()).add(attempt['criterion'])
                     else:
                         missed.add(cohort)
                 excluded.update(aliases(original))
     repair['excluded_inputs'] = sorted(excluded)
     passed, adverse, withheld = set(), {}, {}
     unverified = set()
-    needs_report = 'report_target' in repair
-    report = repair.pop('report_target', None)
     for key, item in active.items():
         group = item['family']
         if not group or not item['verified']:
@@ -155,12 +156,11 @@ def observe(repair, active, baseline):
             withheld[key] = item
             continue
         if not item['bad']:
+            checks = criteria.get(cohort, set())
+            covered = (cohort not in missed and len(checks) == 1
+                       and all(a.get('criterion') in checks for a in originals))
             if needs_report:
-                covered = report and all(a.get('report') == report for a in originals)
-            else:
-                criteria = detected.get(cohort, set())
-                covered = (cohort not in missed and len(criteria) == 1
-                           and all(a.get('criterion') in criteria for a in originals))
+                covered = covered and report and all(a.get('report') == report for a in originals)
             if not covered:
                 unverified.add(cohort)
                 continue

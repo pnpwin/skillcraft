@@ -683,6 +683,13 @@ class ReportRepairTests(RepairHistoryFixture):
         self.report('Output rows: 3')
         self.assertEqual(self.repair('awaiting_use')['evidence'], [])
 
+    def test_valid_count_on_a_replaced_check_cannot_prove_the_previous_requirement(self):
+        self.db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.result.checks[0]','other file') "
+                        "WHERE session IN ('owner','support')")
+        self.db.commit()
+        self.report('Input rows: 3')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
     def test_lost_lesson_rule_cannot_turn_a_file_only_check_into_a_repair(self):
         self.checked('later')
         self.repair('awaiting_use', write=True)
