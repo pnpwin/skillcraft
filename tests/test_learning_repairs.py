@@ -439,7 +439,7 @@ class RepairTests(FollowupFixture):
         calls = []
 
         def run():
-            self.db.execute("UPDATE learning_automation_schedule SET next_due_at='2000-01-01T00:00:00Z'")
+            self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
             self.db.commit()
             return learning_batch.run_batch(self.config, self.db, update=self.fail)
 
@@ -453,7 +453,7 @@ class RepairTests(FollowupFixture):
             self.assertEqual(self.problem()['improve'], {'status': 'done', 'batch_item_id': item['id']})
             self.review()
             self.assertEqual(self.pending(), [])
-            run()
+            self.assertNotEqual(run()['status'], 'not_due')
             self.assertEqual(len(calls), 1)
         self.assertFalse(self.db.execute("SELECT 1 FROM after_turn_attempts").fetchone())
 
@@ -545,6 +545,30 @@ class RepairTests(FollowupFixture):
             report = self.run_item(job)
         self.assertFalse(calls, report)
         self.assertFalse(self.db.execute('SELECT 1 FROM after_turn_attempts').fetchone())
+
+    def test_scheduled_mixed_topic_keeps_separate_work_without_repeating_the_repair(self):
+        rows = self.repeated()
+        self.db.execute("UPDATE observations SET topic='totals' WHERE id=?", (rows[1]['id'],))
+        write_observation(self.db, 'codex', 'other', 'turn', 'later', 'correction', 'invoice', 'other',
+                          excerpt='Always list reports by date.', bindings={},
+                          details={'prompt': 'Organize reports.', 'answer': 'Reports in random order.',
+                                   'review_turn': 'later', 'check': {'type': 'contains', 'value': 'date'}})
+        other = self.db.execute("SELECT id FROM observations WHERE session='other'").fetchone()[0]
+
+        def run():
+            self.db.execute("UPDATE learning_automation_schedule SET last_started_at='2000-01-01T00:00:00Z'")
+            self.db.commit()
+            self.assertNotEqual(learning_batch.run_batch(self.config, self.db, update=self.fail)['status'], 'not_due')
+
+        calls = []
+        with self.respond(calls, draft=False):
+            run()
+            run()
+        jobs = sorted((bool(c.get('repair')), [t['id'] for t in c['turns']]) for c in calls)
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0], (False, [other]))
+        self.assertTrue(jobs[1][0])
+        self.assertTrue(set(jobs[1][1]) <= {r['id'] for r in rows})
 
     def test_pinned_problem_cannot_start_a_repair(self):
         self.repeated()

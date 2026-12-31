@@ -623,6 +623,33 @@ class JournalTest(unittest.TestCase):
             observations = list(db.execute("SELECT * FROM observations WHERE kind='correction' ORDER BY id"))
         return receipts, observations
 
+    def test_permitted_automatic_replay_links_the_exact_manual_observation_once(self):
+        profile = self.feedback_profile('first', 'Correction: Always include the team.')
+        learning.import_hermes(self.project, profile)
+        before, = self.imported_corrections()[1]
+        self.assertNotIn('hermes_attempt', json.loads(before['details']))
+        for _ in range(2):
+            result = learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+            self.assertEqual((result['imported'], result['observations']), (0, 0))
+            after, = self.imported_corrections()[1]
+            detail = json.loads(after['details'])
+            self.assertIn('hermes_attempt', detail)
+            with learning.connection(self.config) as db:
+                attempt, = db.execute("SELECT DISTINCT attempt FROM outcome_reads WHERE skill='one'").fetchall()
+            self.assertEqual(detail.pop('hermes_attempt'), attempt[0])
+            self.assertEqual(detail, json.loads(before['details']))
+            self.assertEqual((after['id'], after['witness']), (before['id'], before['witness']))
+
+    def test_automatic_replay_does_not_link_a_different_manual_observation(self):
+        profile = self.feedback_profile('first', 'Correction: Always include the team.')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE observations SET details=json_set(details,'$.prompt','Another report')")
+        learning.import_hermes(self.project, profile, completed_session='same', automatic=True)
+        row, = self.imported_corrections()[1]
+        self.assertNotIn('hermes_attempt', json.loads(row['details']))
+        self.assertEqual(json.loads(row['details'])['prompt'], 'Another report')
+
     def test_import_retains_two_different_corrections_for_one_native_key(self):
         from scripts.learning_observations import evidence_witnesses
 

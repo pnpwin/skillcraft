@@ -1798,15 +1798,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 claim_check()
             batch_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             from scripts import learning_timing_store as timing
-            repair_sources = set()
             for ordinal, item in enumerate(planned):
-                # The plan was frozen before its first repair claimed any
-                # feedback. A second topic can still refer to that problem.
-                if repair_sources and item['operation'] == 'reflect' and item['source_table'] == 'observations':
-                    remaining = [row for row in item['rows'] if row['id'] not in repair_sources]
-                    if not remaining:
-                        continue
-                    item = dict(item, rows=remaining)
                 created = db.execute(
                     "INSERT INTO learning_batch_items(batch_id,ordinal,operation,name,topic,source_table,row_ids,"
                     "scope_hash,requires_continuous,status,result,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1820,9 +1812,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 if not item.get("skip_reason"):
                     timing.queued(db, 'item', created.lastrowid)
                     if scheduled and not profile_tasks and item['operation'] == 'reflect':
-                        owned = learning_repairs.scheduled(db, config, created.lastrowid, item['rows'],
-                                                          reader=claim_reader)
-                        repair_sources.update(owned or ())
+                        learning_repairs.scheduled(db, config, created.lastrowid, item['rows'], reader=claim_reader)
             if after_turn_id is not None:
                 db.execute("UPDATE after_turn_queue SET status='running',batch_id=?,updated_at=? WHERE id=?",
                            (batch_id, stamp, after_turn_id))

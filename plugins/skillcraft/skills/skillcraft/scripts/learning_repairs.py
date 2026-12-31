@@ -116,9 +116,10 @@ def retire(db, problems):
                    (problem['problem_id'],))
 
 
-def reserved(db, config, rows):
-    """Keep scheduled feedback from bypassing a retired, consumed or pinned repair."""
+def selection(db, config, rows):
+    """Partition scheduled topics before unrelated feedback can occupy the same slot."""
     ids = set()
+    owners = {}
     if _table(db):
         ids = {r[0] for r in db.execute("""SELECT s.value FROM learning_repair_jobs j
             JOIN json_each(j.owned) s WHERE j.queue_id IS NOT NULL OR j.batch_item_id IS NOT NULL""")}
@@ -131,7 +132,8 @@ def reserved(db, config, rows):
             if key in sources:
                 primary = _primary(db, problem)
                 ids.update(primary if blocked(config, problem) else primary & _handled(db, sources[key]))
-    return ids
+                owners.update((i, problem['problem_id']) for i in primary)
+    return ids, owners
 
 
 def unreserved_evidence(db, rows):
@@ -378,7 +380,6 @@ def scheduled(db, config, item_id, rows, *, reader=None):
         return
     binding = dict(reference(problem), batch_item_id=item_id, inputs=_receipt(journal, _observations(journal, ids)))
     _record(journal, problem, job=binding, owned=primary | ids)
-    return primary | ids
 
 
 def for_batch(db, batch_id, slot, topic):

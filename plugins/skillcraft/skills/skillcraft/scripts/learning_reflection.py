@@ -658,7 +658,8 @@ def plan(db, config, existing, *, initialize=True):
     reserved = reserved_results(db) if automation.get('ab_before_apply') is False else set()
     from scripts import learning_repairs
 
-    reserved |= learning_repairs.reserved(db, config, source_rows)
+    claimed, repairs = learning_repairs.selection(db, config, source_rows)
+    reserved |= claimed
     interrupted = interrupted_inputs(db, config['state'])
     rows = [row for row in source_rows if row['kind'] != 'failure' and row['id'] not in reserved]
     has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
@@ -688,13 +689,23 @@ def plan(db, config, existing, *, initialize=True):
         pending_topics.add(row['topic'])
         if row['skill']:
             pending_skills.add(row['skill'])
+    repair_topics = {}
     for row in eligible:
         if row['topic'] in occupied or row['skill'] in occupied or row['id'] in interrupted:
             continue
         key = _key(row)
         if key not in seen and _evidence(row) is not None:
+            # One problem can span topics, and a topic can also contain
+            # ordinary work. Leave unselected rows eligible for the next pass.
+            owner = repairs.get(row['id'])
+            if owner and repair_topics.get(owner, row['topic']) != row['topic']:
+                continue
             group = groups.setdefault(row['topic'], [])
+            if group and repairs.get(group[0]['id']) != owner:
+                continue
             if len(group) < MAX_TURNS:
+                if owner:
+                    repair_topics[owner] = row['topic']
                 group.append(row)
                 seen.add(key)
     planned = []

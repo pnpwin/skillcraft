@@ -1304,6 +1304,15 @@ def import_observations(db, source, session, config=None, *, source_profile=None
             'INSERT OR IGNORE INTO observations(' + ','.join(columns) + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
             tuple(values[key] for key in columns),
         ).rowcount
+        if not inserted and isinstance(detail, dict) and 'hermes_attempt' in detail:
+            # A manual import may predate automatic consent. Add only the
+            # link, and only on an exact replay of the retained observation.
+            prior = db.execute("""SELECT * FROM observations WHERE witness=? AND json_valid(details)
+                                AND json_type(details,'$.hermes_attempt') IS NULL""", (values['witness'],)).fetchone()
+            if (prior and all(prior[k] == values[k] for k in columns if k != 'details')
+                    and json.loads(prior['details']) == {k: v for k, v in detail.items() if k != 'hermes_attempt'}):
+                db.execute("UPDATE observations SET details=? WHERE id=? AND details=?",
+                           (values['details'], prior['id'], prior['details']))
         imported += inserted
         if imported_sessions is not None:
             # A replay can restore a missing exclusion without adding a second observation.
