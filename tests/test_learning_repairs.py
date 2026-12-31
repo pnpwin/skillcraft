@@ -428,6 +428,31 @@ class RepairTests(FollowupFixture):
             learning_batch.run_batch(self.config, self.db, update=self.fail)
         self.assertEqual([[r['id'] for r in c['turns']] for c in calls], [[fresh['id']]])
 
+    def test_multiple_reads_of_the_training_source_are_one_correction(self):
+        from scripts import learning_journal
+
+        real_reads = learning_journal.reads
+
+        def repeated_reads(facts):
+            return [dict(row, id=f'read-{n}') for row in real_reads(facts) for n in (1, 2)]
+
+        with patch.object(learning_journal, 'reads', side_effect=repeated_reads):
+            self.publication()
+        count, = self.db.execute("""SELECT COUNT(*) FROM outcome_reads r JOIN outcome_attempts a ON r.attempt=a.id
+            JOIN messages m ON m.seq=a.answer_seq WHERE m.session='owner'""").fetchone()
+        self.assertEqual(count, 2)
+        row = self.after_publication('copy')
+        self.assertEqual(self.withheld_feedback(), [row['id']])
+
+    def test_identical_correction_from_another_profile_stays_available(self):
+        self.publication()
+        self.after_publication('other-profile')
+        self.db.execute("""UPDATE outcome_tasks SET profile_id=? WHERE id IN (
+            SELECT a.task FROM outcome_attempts a JOIN messages m ON a.answer_seq=m.seq
+            WHERE m.session='other-profile')""", ('b' * 64,))
+        self.db.commit()
+        self.assertEqual(self.withheld_feedback(), [])
+
     def test_same_prompt_does_not_hide_unrelated_feedback(self):
         self.publication()
         self.after_publication('other-client', client='codex_desktop')

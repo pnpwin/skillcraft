@@ -88,8 +88,11 @@ def _feedback_copies(db, name, version, repair, facts):
     def correction(row):
         details = _mapping(row['details'])
         texts = details.get('prompt'), details.get('answer'), row['excerpt']
-        if row['kind'] == 'correction' and all(isinstance(s, str) and 0 < len(s) < LEGACY_EXCERPT_LIMIT
-                                               for s in texts):
+        # Mirrored Hermes observations have their own attempt links and
+        # profile aliases. Only checked mirrors can identify a task family.
+        if row['kind'] != 'correction' or details.get('hermes_attempt'):
+            return None
+        if all(isinstance(s, str) and 0 < len(s) < LEGACY_EXCERPT_LIMIT for s in texts):
             return _digest(*texts, row['case_id'], details.get('check'), details.get('recovered_tools', []))
 
     # A job can also own supporting signals that were never used for training.
@@ -100,9 +103,11 @@ def _feedback_copies(db, name, version, repair, facts):
         JOIN messages m USING(harness,session,turn)
         JOIN outcome_attempts a ON a.answer_seq=m.seq
         JOIN outcome_tasks t ON t.id=a.task
-        JOIN outcome_reads r ON r.attempt=a.id AND r.skill=o.skill AND r.version=o.version
         WHERE o.id IN (SELECT value FROM json_each(?)) AND m.role='assistant'
-          AND o.skill=? AND o.version=? AND r.source_id=? ORDER BY o.id""",
+          AND o.skill=? AND o.version=? AND a.origin='live' AND a.state='completed'
+          AND EXISTS (SELECT 1 FROM outcome_reads r WHERE r.attempt=a.id AND r.skill=o.skill
+                      AND r.version=o.version AND r.source_id=? AND r.basis IN ('bound','snapshot'))
+        ORDER BY o.id""",
         (queued['row_ids'], name, binding['version'], repair['source_id'])).fetchall()
     if _receipt(db, previous) != binding.get('inputs'):
         return set()
