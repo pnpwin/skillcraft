@@ -939,6 +939,18 @@ class PeriodicReviewTest(unittest.TestCase):
         self.assertFalse(report.get('repairs'))
         self.assertNotIn('repair', checked('invoice-exercise', 'success', 'b' * 64))
 
+    def test_changed_artifact_requirement_under_the_same_id_needs_new_proof(self):
+        from scripts import learning_problems
+
+        _, _, _, checked = self.strict_periodic_repair('train')
+        self.assertEqual(checked('exercise', 'success', 'b' * 64)['repair']['status'], 'observed')
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            db.execute("UPDATE observations SET details=json_set(details,'$.case.checks',json(?)) "
+                       "WHERE session='exercise' AND kind='success'", (json.dumps([{'type': 'exists'}]),))
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+
     def test_strict_periodic_repair_waits_for_an_independent_checked_use(self):
         before, result, item, checked = self.strict_periodic_repair('train')
         self.assertEqual(item['problem']['version'], before['candidate_hash'])

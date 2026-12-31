@@ -69,6 +69,8 @@ class FileTaskTests(unittest.TestCase):
         self.assertNotEqual(selected, counts['output rows'])
         line = f'Matching rows: {selected}'
         self.assertEqual(files.reported_count(DISTINCT, line, counts, proof['output']), target)
+        body = (self.root / 'result.json').read_text() + '\n'
+        self.assertEqual(files.reported_count(DISTINCT, body + line, counts, sha256(body.encode()).hexdigest()), target)
         for answer in ('', '97', 'Matching rows: 97', line + ' or 97', 'Not ' + line, line + '\n' + line,
                        '[]\n' + line, f'Failed checks: {selected}', f'Output rows: {selected}'):
             with self.subTest(answer=answer):

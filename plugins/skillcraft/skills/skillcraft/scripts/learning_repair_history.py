@@ -31,6 +31,8 @@ def publication(row, path):
     event = dict(binding=binding, lesson_id=lesson_id, candidate_id=row['id'], version=after,
                  publication_id=f"{row['id']}:{after}", before=row['source_hash'], confirmed_at_ms=window[1])
     proof = row.get('basic_checks')
+    if lesson_id:
+        event['rule_hash'] = _digest(lesson.get('rule'))
     if (lesson_id and isinstance(proof, dict) and proof.get('status') == 'passed'
             and proof.get('binding') == 'verbatim_owner_instruction_v2'
             and proof.get('lesson_id') == lesson_id and proof.get('candidate_hash') == after
@@ -67,7 +69,9 @@ def link(db, old, event, known):
         if lesson.get('problem') != binding:
             return None
         rule = lesson.get('rule')
-        if isinstance(rule, str) and (target := report_requirement(rule)):
+        if not isinstance(rule, str) or _digest(rule) != event.get('rule_hash'):
+            coverage['report_target'] = None
+        elif target := report_requirement(rule):
             # Re-establish the reviewed requirement on every read. A changed
             # or absent review cannot establish coverage via a different check.
             coverage['report_target'] = target if target == event.get('report_target') else None
@@ -112,7 +116,7 @@ def observe(repair, active, baseline):
     families, excluded = set(repair['families']), set(repair['excluded_inputs'])
     # A check that already passed on a corrected result cannot, on its own,
     # distinguish a successful repair from a repetition of that defect.
-    detected, missed = set(), set()
+    detected, missed = {}, set()
     # A previous success can have served as a training control without
     # appearing in the defect's adverse evidence. It is not a new task.
     original_inputs = excluded.copy()
@@ -120,7 +124,10 @@ def observe(repair, active, baseline):
         if item['family'] and item['verified'] and (cohort := _family(_sample(item['family']))) in families:
             for original, attempt in item['receipts']:
                 if attempt['verdicts'] & {'failure', 'correction'} and original_inputs.intersection(aliases(original)):
-                    (detected if original is attempt and attempt.get('checked_defect') else missed).add(cohort)
+                    if original is attempt and attempt.get('checked_defect') and attempt.get('criterion'):
+                        detected.setdefault(cohort, set()).add(attempt['criterion'])
+                    else:
+                        missed.add(cohort)
                 excluded.update(aliases(original))
     repair['excluded_inputs'] = sorted(excluded)
     passed, adverse, withheld = set(), {}, {}
@@ -148,8 +155,12 @@ def observe(repair, active, baseline):
             withheld[key] = item
             continue
         if not item['bad']:
-            covered = (report and all(a.get('report') == report for a in originals)
-                       if needs_report else cohort in detected and cohort not in missed)
+            if needs_report:
+                covered = report and all(a.get('report') == report for a in originals)
+            else:
+                criteria = detected.get(cohort, set())
+                covered = (cohort not in missed and len(criteria) == 1
+                           and all(a.get('criterion') in criteria for a in originals))
             if not covered:
                 unverified.add(cohort)
                 continue

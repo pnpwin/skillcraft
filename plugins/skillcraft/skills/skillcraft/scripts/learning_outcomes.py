@@ -128,14 +128,25 @@ def _bound(row):
             and (row['origin'] == 'hermes_mirror' or _mapping(row['bindings']).get(row['skill']) == row['version']))
 
 
+def artifact_criterion(details):
+    """Reapproving a weaker check under the same case ID must not prove a repair."""
+    from scripts.learning_journal import _digest
+
+    proof = details['proof']
+    case = details.get('case')
+    checks = case.get('checks') if isinstance(case, dict) else None
+    return _digest('artifact', checks or proof.get('dataset_sha256'), sorted(proof['artifacts']))
+
+
 def _mirror_facts(db):
-    from scripts.learning_journal_hermes import has_automatic_inputs
+    from scripts.learning_journal_hermes import has_automatic_inputs, mirror_checks
 
     checked = {}
     if not has_automatic_inputs(db):
         return checked
+    criteria = mirror_checks(db)
     for row in db.execute("""
-            SELECT e.seq,e.attempt,e.origin,e.status,i.*
+            SELECT e.seq,e.attempt,e.origin,e.status,i.source_id,i.version,i.family,i.literal,i.normalized
             FROM outcome_mirror_inputs i JOIN outcome_events e ON i.event_seq=e.seq
             WHERE i.automatic=1 AND e.kind='verdict' AND e.origin IN ('artifact','task_check')
             ORDER BY e.seq"""):
@@ -149,8 +160,8 @@ def _mirror_facts(db):
         fact['native_failure'] |= row['origin'] == 'artifact' and row['status'] == 'failure'
         if row['status'] in ('failure', 'correction'):
             fact['checked_defect'] = True
-        if row['origin'] == 'task_check' and 'report' in row.keys() and isinstance(row['report'], str):
-            fact['report'] = row['report']
+        if row['seq'] in criteria:
+            fact['criterion'], fact['report'] = criteria[row['seq']]
     for fact in checked.values():
         identities = fact.pop('inputs')
         if len(identities) == 1:
@@ -263,6 +274,10 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
             if current['verdicts'] or key == group[0]:
                 current['verdicts'].update(revisions[task])
                 if feedback.get(task):
+                    # A failed command followed by a valid file did not
+                    # detect a separate correction from the user.
+                    if not current['native_failure']:
+                        current['checked_defect'] = False
                     current.setdefault('event_seqs', set()).update(feedback[task])
     return Counter((name, version) for _, name, version in loads)
 
@@ -313,12 +328,14 @@ def _attempts(db, config, *, sources=None, turns=None):
         attempt.setdefault('observation_ids', []).append(row['id'])
         if proof:
             attempt['family'] = ('approved_case', row['topic'], row['case_id'])
+            attempt['criterion'] = artifact_criterion(details)
             attempt['input'] = proof['input_hash']
             attempt['verified'] = True
             attempt['checked_defect'] = row['kind'] in ('failure', 'correction')
             if row['kind'] == 'failure':
                 attempt['native_failure'] = True
     if 'task_checks' in tables:
+        from scripts.learning_journal import _digest
         from scripts.learning_task_receipts import report_evidence
 
         for row in db.execute("""
@@ -334,6 +351,7 @@ def _attempts(db, config, *, sources=None, turns=None):
             attempt['task_check'] = True
             if not attempt['verified']:
                 attempt['family'] = ('checked_task', facts['family'])
+                attempt['criterion'] = _digest('task', facts['checks'])
                 attempt['checked_defect'] = receipt.get('corrected') is True
                 if sources is not None and receipt.get('report'):
                     attempt['report'] = report_evidence(db, _key(row), receipt)

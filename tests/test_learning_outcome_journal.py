@@ -993,21 +993,40 @@ class JournalTest(unittest.TestCase):
         source, receipt = self.checked_report('fresh', 'Blocked checks: 2', profile=profile)
         learning.import_hermes(self.project, profile)
         with learning.connection(self.config) as db:
-            self.assertIsNone(db.execute('SELECT report FROM outcome_mirror_inputs').fetchone()[0])
-            db.execute('ALTER TABLE outcome_mirror_inputs DROP COLUMN report')
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_checks'").fetchone())
         self.assertEqual(self.priority()['active']['loaded_turns'], 0)
         learning.import_hermes(self.project, profile, completed_session='fresh', automatic=True)
         with learning.connection(self.config) as db:
-            report, = db.execute('SELECT report FROM outcome_mirror_inputs').fetchone()
+            # The previous importer writes these seven columns positionally.
+            db.execute('INSERT OR IGNORE INTO outcome_mirror_inputs SELECT ?,?,?,?,?,?,?',
+                       tuple(db.execute('SELECT * FROM outcome_mirror_inputs').fetchone()))
+            report, = db.execute('SELECT report FROM outcome_mirror_checks').fetchone()
             self.assertEqual(report, receipt['report']['target'])
             self.assertRegex(report, r'^[0-9a-f]{64}$')
         with learning.connection(source) as db:
             db.execute("UPDATE observed_turns SET answer='Changed' WHERE session='fresh'")
         learning.import_hermes(self.project, profile)
         with learning.connection(self.config) as db:
-            self.assertEqual(tuple(db.execute('SELECT automatic,report FROM outcome_mirror_inputs').fetchone()),
+            self.assertEqual(tuple(db.execute('SELECT automatic,report FROM outcome_mirror_inputs '
+                                              'JOIN outcome_mirror_checks USING(event_seq)').fetchone()),
                              (1, None))
+            db.execute("DELETE FROM outcome_events WHERE kind='verdict'")
+            self.assertFalse(db.execute('SELECT * FROM outcome_mirror_checks').fetchall())
         self.assertEqual(self.priority()['active']['loaded_turns'], 1)
+
+    def test_paused_import_retracts_a_changed_reply_without_granting_a_new_one(self):
+        profile = self.profile('first')
+        source, _ = self.checked_report('fresh', 'Blocked checks: 2', profile=profile)
+        learning.import_hermes(self.project, profile, completed_session='fresh', automatic=True)
+        with learning.connection(source) as db:
+            db.execute("UPDATE observed_turns SET answer='Changed' WHERE session='fresh'")
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(tuple(db.execute('SELECT report,receipt FROM outcome_mirror_checks').fetchone()),
+                             (None, None))
 
     def test_priority_uses_only_auto_verified_hermes_receipts(self):
         profile = self.profile('first')

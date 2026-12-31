@@ -683,6 +683,14 @@ class ReportRepairTests(RepairHistoryFixture):
         self.report('Output rows: 3')
         self.assertEqual(self.repair('awaiting_use')['evidence'], [])
 
+    def test_lost_lesson_rule_cannot_turn_a_file_only_check_into_a_repair(self):
+        self.checked('later')
+        self.repair('awaiting_use', write=True)
+        self.db.execute("UPDATE learning_lessons SET lesson=json_remove(lesson,'$.rule')")
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+        self.db.execute("UPDATE learning_lessons SET lesson=json_set(lesson,'$.rule','Use new formatting.')")
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+
     def test_recheck_reply_and_publication_without_reusing_an_old_success(self):
         self.report('Input rows: 3')
         result = self.repair('observed', write=True)
@@ -699,6 +707,23 @@ class ReportRepairTests(RepairHistoryFixture):
 
 
 class RepairHistoryTests(RepairHistoryFixture):
+    def test_retrying_a_command_does_not_check_the_users_separate_correction(self):
+        self.checked('new')
+        pair = ('codex', 'owner', 'review')
+        learning.observe(self.fixture.project, *pair, 'user', 'Fix the missing invoice in the answer.', [],
+                         target_turn='first', defer_feedback=True)
+        learning.observe(self.fixture.project, *pair, 'assistant', 'I received the correction.', [],
+                         capture_facts={'journal': {'client': 'codex_cli', 'reads': {}}})
+        self.assertTrue(self.db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_weaker_check_in_the_same_family_cannot_verify_the_repair(self):
+        self.checked('new')
+        self.repair('observed')
+        self.db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.result.checks[0]','exists') "
+                        "WHERE session='new'")
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
     def test_a_passing_file_check_that_missed_the_correction_still_needs_proof(self):
         from scripts import learning_problem_report
 

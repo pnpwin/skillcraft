@@ -350,7 +350,7 @@ def reported_count(prompt, answer, counts, output):
     from scripts.learning_journal import _digest
 
     body, _, line = answer.strip().rpartition('\n')
-    if body and sha256(body.encode()).hexdigest() != output:
+    if body and not any(sha256(text.encode()).hexdigest() == output for text in (body, body + '\n')):
         return None
     match = re.fullmatch(r'([\w -]+):[ \t]*([0-9]+)\.?', line.casefold())
     if not match:
