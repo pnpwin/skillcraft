@@ -347,8 +347,20 @@ def _ratio(numerator, denominator):
     return round(numerator / denominator, 4) if denominator else None
 
 
+def _retry_inputs(attempts):
+    """A check on a linked retry can identify the task, never certify its first answer."""
+    inputs = defaultdict(set)
+    for row in attempts.values():
+        first = row.get('first_attempt')
+        if (first and row.get('matchable') and row['verified'] and row['family']
+                and not attempts[first]['verified'] and row['owner'] == attempts[first]['owner']):
+            inputs[first].add((row['family'], row['input']))
+    return {first: next(iter(keys)) for first, keys in inputs.items() if len(keys) == 1}
+
+
 def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
     attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns)
+    retries = _retry_inputs(attempts) if sources is not None else {}
     versions = defaultdict(_stats)
     families = defaultdict(set)
     measured = defaultdict(dict)
@@ -359,7 +371,10 @@ def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
         if family is not None and attempt.get('matchable', True):
             # Fresh checked inputs count independently. Same-input user
             # confirmations can establish repetition across sessions.
-            identity = (version, attempt['input']) if attempt['verified'] else turn[:2]
+            if turn in retries:
+                identity = version, retries[turn]
+            else:
+                identity = (version, attempt['input']) if attempt['verified'] else turn[:2]
             families[name, family].add(identity)
     for identity, count in reads.items():
         versions[identity]['loaded_turns'] = count
@@ -372,7 +387,8 @@ def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
         original = attempts[first]
         name, version, family = (original[key] for key in ('name', 'version', 'family'))
         versions[name, version]['unmeasured_loads'] -= 1
-        identity = (family, original['input']) if family and original['verified'] else (family, *first[:2])
+        identity = ((family, original['input']) if family and original['verified']
+                    else retries.get(first, (family, *first[:2])))
         previous = measured[name, version].get(identity)
         current = {
             'family': family if original.get('matchable', True) else None,
@@ -384,6 +400,14 @@ def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
             'native_failure': attempt['native_failure'],
         }
         if previous is not None:
+            # A successful replay cannot erase a correction's original family.
+            # Conflicting corrections cannot be attributed by delivery order.
+            if previous['bad'] and not current['bad']:
+                current['family'] = previous['family']
+                current['repeated'] = previous['repeated']
+            elif previous['bad'] == current['bad'] and previous['family'] != current['family']:
+                current['family'] = None
+                current['repeated'] = False
             for field in ('bad', 'corrected', 'failed', 'verified', 'native_failure'):
                 current[field] |= previous[field]
         if include_evidence:

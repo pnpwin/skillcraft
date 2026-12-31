@@ -253,6 +253,66 @@ class OutcomesTests(JournalFixture):
         self.policy['track_reuse_after_patch'] = False
         self.assertEqual(status(self.db, self.config), {'status': 'disabled'})
 
+    def corrected_retry(self, session, value, *, key='same-prompt', client='codex_cli'):
+        self.feedback(self.turn(session, NEW, task='linked', client=client, key=key), NEW, 'correction')
+        retry = self.turn(session, NEW, turn='retry', task='linked', client=client)
+        if value:
+            self.checked(retry, NEW, value=value)
+        return retry
+
+    def test_late_verified_retry_deduplicates_a_correction_without_losing_attempts(self):
+        self.feedback(self.turn('prior', OLD), OLD, 'success')
+        self.corrected_retry('one', 'same')
+        retry = self.corrected_retry('two', None)
+        before = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertTrue(before['risk'])
+        self.checked(retry, NEW, value='same')
+        result = publication_outcomes(self.db, self.config, include_evidence=True)('fixture', NEW, OLD)
+        self.assertFalse(result['risk'])
+        self.assertEqual(result['matched_measured_tasks'], {'previous': 1, 'active': 1})
+        active = result['active']
+        self.assertEqual((active['loaded_turns'], active['measured_tasks'], active['corrections']), (4, 1, 1))
+        self.assertEqual((active['first_pass'], active['independently_checked_first_pass']), (0, 0))
+        facts = [row for row in result['evidence'] if row['role'] == 'current']
+        self.assertEqual(len({f['unit_id'] for f in facts}), 1)
+        self.assertEqual(len({f['attempt_id'] for f in facts}), 4)
+        self.assertEqual(sum(f['task_check'] for f in facts), 2)
+
+    def test_retry_identity_uses_the_checked_input_and_its_client(self):
+        self.feedback(self.turn('prior', OLD), OLD, 'success')
+        self.corrected_retry('one', 'pear')
+        self.corrected_retry('two', 'pear', key='different-prompt')
+        self.corrected_retry('desktop', 'pear', client='codex_desktop')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['active']['measured_tasks'], 2)
+        self.assertFalse(result['risk'])
+
+    def test_distinct_verified_retries_keep_a_repeated_problem(self):
+        self.feedback(self.turn('prior', OLD), OLD, 'success')
+        self.corrected_retry('one', 'pear')
+        self.corrected_retry('two', 'plum')
+        result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+        self.assertEqual(result['active']['corrections'], 2)
+        self.assertTrue(result['risk'])
+
+    def test_passing_replay_cannot_erase_the_original_correction_family(self):
+        self.feedback(self.turn('prior', OLD), OLD, 'success')
+        for direct_first in (True, False):
+            with self.subTest(direct_first=direct_first):
+                self.db.execute('SAVEPOINT delivery')
+                if direct_first:
+                    self.checked(self.turn('pass', NEW), NEW, value='pear')
+                self.corrected_retry('one', 'pear')
+                if not direct_first:
+                    self.checked(self.turn('pass', NEW), NEW, value='pear')
+                self.corrected_retry('two', 'plum')
+                result = publication_outcomes(self.db, self.config)('fixture', NEW, OLD)
+                self.db.execute('ROLLBACK TO delivery')
+                self.db.execute('RELEASE delivery')
+                self.assertEqual(result['active']['measured_tasks'], 2)
+                self.assertEqual(result['matched_measured_tasks']['active'], 2)
+                self.assertTrue(result['risk'])
+
     def test_client_switch_or_missing_client_cannot_reopen_for_regression(self):
         for previous, current in [('codex_cli', 'codex_desktop'), ('codex_cli', 'opencode'),
                                   ('codex', 'codex'), ('codex', 'codex_cli')]:
