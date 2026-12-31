@@ -534,7 +534,12 @@ inherits periodic Improve when `periodic_review` is omitted.
   or the corresponding automatic controls to `false` to opt out. The
   `optimize_description` switch allows [periodic description improvement](learning.md#learning-when-to-select-a-skill)
   with Reflect and improve mode. Automatic selection tests and Curator consolidation A/B run only with
-  `ab_before_apply: true`. Curator retains its independent checks. Authored policies that omit these fields
+  `ab_before_apply: true`. Automatic archival also requires the existing
+  capture, background, comparison and publication grants, observed use of a
+  checked replacement and no unresolved problem on either version. Curator
+  checks the retained native catalog entry after the move. With missing
+  observation or approval, enabled Curator can still report recommendations.
+  Authored policies that omit these fields
   keep automatic archive, consolidation, rollback and description optimization disabled.
 - Use [linked publication](linked-publication.md) to prepare a reviewed
   external patch or to authorize a specific linked source independently.

@@ -503,11 +503,8 @@ def period_rows(rows, turns):
     return rows if turns is None else [row for row in rows if turns.get(_key(row))]
 
 
-def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None):
-    """Give each frozen review plan a version comparison drawn from one journal view."""
-    policy = continuous_controls(config)
-    if not policy or not policy.get('track_reuse_after_patch', True):
-        return lambda *_: {}
+def _publication_summary(db, config, *, turns=None, include_evidence=False):
+    """Measure only the enrolled source in the right publication period."""
     from scripts.learning import skill_source
     from scripts.learning_journal import _digest
 
@@ -522,8 +519,18 @@ def publication_outcomes(db, config, *, turns=None, include_evidence=False, repa
             continue
     if turns is None:
         turns = publication_turns(db, config)
-    versions, measured, _ = _summarize(db, config, sources=sources, turns=turns,
-                                      include_evidence=include_evidence or bool(repairs))
+    return _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence)
+
+
+def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None):
+    """Give each frozen review plan a version comparison drawn from one journal view."""
+    policy = continuous_controls(config)
+    if not policy or not policy.get('track_reuse_after_patch', True):
+        return lambda *_: {}
+    from scripts.learning_journal import _digest
+
+    versions, measured, _ = _publication_summary(db, config, turns=turns,
+                                                 include_evidence=include_evidence or bool(repairs))
 
     def compare(name, current, previous, *, repair=None):
         active = measured.get((name, current), {})
