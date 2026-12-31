@@ -1129,6 +1129,9 @@ If the check ended before its result was saved, the worker checks the
 catalog again. A failed check restores the original revision when the usual
 ownership checks allow it. Owner edits, pins and manual adoption prevent
 automatic recovery. A finished publication can still need its report entry.
+With `include_existing: false`, only a published skill can start selection.
+The installed revision from that same review can finish confirmation after
+the previous version ceases to be active.
 
 The periodic report includes per-arm counts and resource usage. Publishing
 requires current write approval, an independent text-only review of the diff and native

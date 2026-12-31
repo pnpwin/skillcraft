@@ -430,6 +430,15 @@ def review(config, db, plan, entry, directory, policy, reload_config):
                 _recover_selection(config, plan, entry, directory, reader, reload_config, options, guard, record)
         if match:
             return _publish_selection(config, db, entry, options, guard, record, candidate)
+    # This gate admits new work. After an exchange the old version can no
+    # longer be the active publication. Confirmation above cannot install it.
+    if not policy.get('include_existing', True):
+        from scripts.learning_publications import list_pending_publications
+
+        with input_reader(config, db) as reader:
+            if not any(group['target'] == str(live) and group['events'][-1]['after_hash'] == version
+                       for group in list_pending_publications(config['state'], recheck=reader.check)):
+                raise ValueError('Periodic review of existing skills is disabled')
     guard()
     guard_model_input(lambda _: guard())
     if 'codex' in options and not _codex_descriptions_visible(config, options['codex'], name):
@@ -620,7 +629,7 @@ def _recover_selection(config, plan, entry, directory, reader, reload_config, op
 def _publish_selection(config, db, entry, options, guard, record, candidate, *, splits=None):
     from scripts.learning_batch import publish_creation
     from scripts.learning_curator import pinned_source
-    from scripts.learning_promotion import checking_rollback, directory_identity
+    from scripts.learning_promotion import checking_rollback, directory_identity, tree_modes
 
     resume = splits is None
     state, name = config['state'], record['name']
@@ -639,9 +648,10 @@ def _publish_selection(config, db, entry, options, guard, record, candidate, *, 
         swapped = resume or (active.get('status') == 'applying'
                              and (active.get('promotion') or {}).get('pending') is False)
         guard(publish=publish, expected=record['candidate_hash'] if swapped else version)
-        if resume:
+        if swapped:
             promotion = active['promotion']
             if (pinned_source(config['root'], live) or promotion.get('manual_adoption')
+                    or tree_modes(live) != active['candidate_modes']
                     or (not promotion.get('pending') and directory_identity(live) != promotion.get('directory_identity'))):
                 raise ValueError('Interrupted description requires owner review')
         if (digest(path) != record['verification']['report_hash'] or tree_hash(current) != version

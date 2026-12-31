@@ -64,7 +64,8 @@ class DescriptionRecoveryTests(unittest.TestCase):
               patch.object(promotion, '_atomic_exchange', side_effect=move),
               patch.object(candidates, 'verify_catalog', side_effect=inspect), self.assertRaises(KeyboardInterrupt)):
             self.fx.review(1)
-        self.path, = (self.state / 'candidates').glob('*/candidate.json')
+        self.path, = [p for p in (self.state / 'candidates').glob('*/candidate.json')
+                      if (read_json(p).get('verification') or {}).get('reason') == 'native_selection_gain']
         record = read_json(self.path)
         self.assertEqual(self.exchange.call_count, 1)
         self.assertEqual(tree_hash(self.live), record['candidate_hash'])
@@ -184,23 +185,36 @@ class DescriptionRecoveryTests(unittest.TestCase):
         self.probe.assert_not_called()
         self.assertNotIn('publication', read_json(self.path))
 
-    def pin_during_confirmation(self, *, resuming):
+    def change_during_confirmation(self, action, *, resuming):
         if resuming:
             self.interrupt()
         check = self.verify
 
-        def pin(*args, **kwargs):
+        def intervene(*args, **kwargs):
             result = check(*args, **kwargs)
-            learning_curator.pin(root=self.fx.project, skill=self.live.name,
-                                 source=self.live.relative_to(self.fx.project).as_posix())
+            if action == 'pin':
+                learning_curator.pin(root=self.fx.project, skill=self.live.name,
+                                     source=self.live.relative_to(self.fx.project).as_posix())
+            elif action == 'replace':
+                before = self.fx.home / 'before'
+                self.live.rename(before)
+                shutil.copytree(before, self.live)
+            else:
+                skill = self.live / 'SKILL.md'
+                skill.chmod(skill.stat().st_mode ^ 0o020)
             return result
 
-        self.probe.side_effect = pin
+        self.probe.side_effect = intervene
         for _ in range(2):
             self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
         path, = (self.state / 'candidates').glob('*/candidate.json')
         record = read_json(path)
-        self.assertTrue(learning_curator.pinned_source(self.fx.project, self.live))
+        if action == 'pin':
+            self.assertTrue(learning_curator.pinned_source(self.fx.project, self.live))
+        elif action == 'replace':
+            self.assertNotEqual(promotion.directory_identity(self.live), record['promotion']['directory_identity'])
+        else:
+            self.assertNotEqual(promotion.tree_modes(self.live), record['candidate_modes'])
         self.assertEqual(tree_hash(self.live), record['candidate_hash'])
         self.assertNotIn('publication', record)
         self.assertEqual(self.exchange.call_count, 1)
@@ -208,10 +222,55 @@ class DescriptionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.calls(), (1, 4, 18, 1))
 
     def test_owner_pin_during_the_first_native_check(self):
-        self.pin_during_confirmation(resuming=False)
+        self.change_during_confirmation('pin', resuming=False)
 
     def test_owner_pin_during_resumed_native_check(self):
-        self.pin_during_confirmation(resuming=True)
+        self.change_during_confirmation('pin', resuming=True)
+
+    def test_owner_replacement_during_the_first_native_check(self):
+        self.change_during_confirmation('replace', resuming=False)
+
+    def test_owner_replacement_during_resumed_native_check(self):
+        self.change_during_confirmation('replace', resuming=True)
+
+    def test_owner_mode_change_during_the_first_native_check(self):
+        self.change_during_confirmation('mode', resuming=False)
+
+    def test_owner_mode_change_during_resumed_native_check(self):
+        self.change_during_confirmation('mode', resuming=True)
+
+    def published_only(self):
+        self.selection.auto['periodic_review']['include_existing'] = False
+        self.fx.enroll()
+        self.config = learning.config_for(self.fx.project)
+        prior = self.fx.publish('Use the word correct for a validation fixture.')
+        self.assertEqual(self.fx.review(20)['items'][0]['status'], 'audited')
+        self.exchange.reset_mock()
+        return prior
+
+    def test_published_only_after_swap(self):
+        self.published_only()
+        self.finish('before_probe')
+
+    def test_published_only_after_catalog_receipt(self):
+        self.published_only()
+        self.finish('receipt')
+
+    def test_published_only_after_commit(self):
+        self.published_only()
+        self.finish('published')
+
+    def test_published_only_rechecks_eligibility_before_any_new_selection(self):
+        prior = self.published_only()
+        with (patch('scripts.learning_description.review', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.fx.review(1)
+        candidates.rollback_candidate(candidate_id=prior['id'], state_dir=self.state)
+        item, = self.fx.review(1)['items']
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('existing skills', item['reason'])
+        self.assertEqual(self.calls(), (0, 0, 0, 0))
+        self.probe.assert_not_called()
 
     def assert_preserved(self):
         current = tree_hash(self.live)
