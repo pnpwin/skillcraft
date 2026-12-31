@@ -850,7 +850,7 @@ def _comparison_plans(config, db, policy, groups, outcomes_for, seen, descriptio
                     not outcomes.get('risk'), not evidence)
         ranked.append((priority, {'target': group['target'], 'name': name, 'latest': latest, 'start': start,
                                   'events': [event['event_id'] for event in pending] or [latest['event_id']],
-                                  'blocked_reason': blocked_reason,
+                                  'blocked_reason': blocked_reason, 'rollback_receipts': True,
                                   'outcomes': outcomes, 'outcome_only': outcome_only and not pending,
                                   'handled_cases': sorted(handled - {row.get('case_id') for row in evidence}),
                                   'evidence': evidence, 'evidence_hash': evidence_hash, 'optimizer_basis': basis}))
@@ -968,6 +968,67 @@ def _write_report(directory, report):
     write_json(directory / 'report.json', report)
 
 
+def _rollback_receipt(plan, entry):
+    # The current set of withheld examples is recomputed on each wake.
+    frozen = {key: value for key, value in plan.items() if key != 'withheld'}
+    return fingerprint([frozen, entry])
+
+
+def _completed_rollback(config, plan, prior, reader):
+    """Recognize only this audit's own completed automatic exchange."""
+    from scripts import learning_promotion
+    from scripts.learning_curator import pinned_source
+
+    latest = plan['latest']
+    candidate_id, _, version = latest['event_id'].partition(':')
+    if (version != latest['after_hash'] or latest.get('origin') == 'manual' or not plan.get('start')
+            or plan['start']['event_id'] != latest['event_id']):
+        return False
+    reported = prior.get('status') == 'rolled_back'
+    if reported:
+        losses = prior.get('regressions')
+        if (prior.get('regression_action') != 'rolled_back' or not isinstance(losses, list)
+                or not any(isinstance(loss, dict) and loss.get('protected') for loss in losses)):
+            raise ValueError('Saved rollback lacks a protected regression or completed action')
+        # A legacy rolled_back item already attested to the exchange.
+        # An audited item alone always needs a candidate receipt.
+        if not plan.get('rollback_receipts'):
+            return True
+        # Reconstruct exactly what the worker saved just before rollback.
+        prior = dict(prior, status='audited')
+        del prior['regression_action']
+        if prior.pop('restored_hash') != latest['before_hash']:
+            raise ValueError('Saved rollback result does not match the periodic audit')
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'], recheck=reader.check)
+    if record.get('status') != 'rolled_back':
+        return False
+    restored = record.get('rollback') or {}
+    publication = record.get('publication') or {}
+    if not isinstance(restored, dict) or not restored.get('periodic_audit'):
+        raise ValueError('No receipt links this rollback to the saved periodic audit')
+    if (restored['periodic_audit'] != _rollback_receipt(plan, prior)
+            or not isinstance(publication, dict) or any(publication.get(k) != v for k, v in latest.items())
+            or publication.get('active') is not False or record.get('target_path') != plan['target']
+            or restored.get('source') != plan['target'] or record.get('name') != plan['name']
+            or record.get('kind') != 'revision' or record.get('candidate_hash') != version
+            or record.get('source_hash') != latest['before_hash']
+            or restored.get('before_hash') != version or restored.get('after_hash') != latest['before_hash']):
+        raise ValueError('Rollback does not match the saved periodic audit')
+    if reported:
+        # The report attests to the completed tree check. A later owner edit
+        # cannot change that historical result. No more filesystem work is due.
+        return True
+    reader.check()
+    live, linked = source_identity(config, config['skills'][plan['name']])
+    if (linked or str(live) != plan['target'] or not restored.get('directory_identity')
+            or learning_promotion.directory_identity(live) != restored['directory_identity']
+            or tree_hash(live, recheck=reader.check) != latest['before_hash']
+            or learning_promotion.tree_modes(live) != restored.get('after_modes')
+            or pinned_source(config['root'], live)):
+        raise ValueError('Restored skill changed or requires owner review')
+    return True
+
+
 def _regression_rollback(config, plan, entry, live, repeats, guard):
     """Use the audited predecessor only when the protected loss is reproducible."""
     continuous = continuous_controls(config)
@@ -984,6 +1045,7 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
     if (not protected_loss or not all(comparisons)
             or any(check['active_passes'] > check['baseline_passes'] for check in checks)):
         return False
+    receipt = _rollback_receipt(plan, entry)
     entry['regression_action'] = 'rollback_recommended'
     if (not continuous.get('rollback_on_regression') or start['event_id'] != latest['event_id']
             or latest['origin'] == 'manual' or config.get('scope') != 'project'
@@ -1012,7 +1074,7 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
         guard()
         restored = rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
                                       enrolled_source=live, expected_revision=record.get('record_revision', 0),
-                                      require_directory_identity=True)
+                                      require_directory_identity=True, periodic_audit=receipt)
     if restored.get('status') != 'rolled_back' or tree_hash(live) != latest['before_hash']:
         raise ValueError('Periodic rollback did not restore the audited predecessor')
     entry.update(status='rolled_back', regression_action='rolled_back', restored_hash=latest['before_hash'])
@@ -1526,6 +1588,26 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                  'publications': [] if plan.get('description') else plan['events'],
                  'outcomes': plan.get('outcomes') or {},
                  'status': 'checking', 'audit': {}}
+        reported = prior.get('status') == 'rolled_back'
+        if reported or (prior.get('status') == 'audited' and prior.get('regressions')):
+            try:
+                # Legacy reports have the ID in the header only. Never let
+                # that fallback override an explicit ID or apply to new work.
+                if not plan.get('rollback_receipts') and 'review_id' not in prior:
+                    prior = dict(prior, review_id=report.get('review_id'))
+                if report.get('review_id') != review_id or prior.get('review_id') != review_id:
+                    raise ValueError('Saved audit belongs to another review')
+                with input_reader(config, db) as inputs:
+                    completed = _completed_rollback(config, plan, prior, inputs)
+                if reported and not completed:
+                    raise ValueError('Saved rollback requires the completed automatic revision')
+                if completed and not reported:
+                    prior = dict(prior, status='rolled_back', regression_action='rolled_back',
+                                 restored_hash=latest['before_hash'])
+            except (KeyError, TypeError, ValueError, FileNotFoundError) as error:
+                report['items'][index] = dict(prior, status='needs_review', finished=True,
+                                              reason=sanitize(str(error))[:350])
+                continue
         if stale_inputs and prior.get('status') != 'rolled_back':
             if not item_directory.is_dir():
                 continue
@@ -1564,6 +1646,17 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                                    ('name', 'target', 'active_hash', 'previous_hash', 'publications'))):
                         raise ValueError('Saved rollback result does not match the periodic cohort')
                     entry.update(prior)
+                    # The target visit and the outcome rows commit together.
+                    # A later visit alone cannot prove this event was recorded.
+                    if reader.execute(
+                            """SELECT 1 FROM learning_periodic_targets
+                               WHERE target=? AND kind='visit' AND review_id>=?
+                               AND EXISTS (SELECT 1 FROM learning_periodic_seen
+                                           WHERE event_id=? AND completed=1 AND regressed=1
+                                           AND audit_start_event_id=?)""",
+                            (plan['target'], review_id, latest['event_id'], start['event_id'])).fetchone():
+                        entry['finished'] = True
+                        continue
                     retry = False
                 elif static:
                     if plan.get('description'):
@@ -1598,10 +1691,6 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
                             raise ValueError('Active publication changed since selecting the periodic cohort')
                     retry = _review_item(config, db, plan, entry, item_directory, policy,
                                          lambda: _write_report(directory, report), reload_config)
-                    if entry['status'] == 'rolled_back':
-                        # Do not rescan artifacts or issue another checked query
-                        # before recording the completed rollback.
-                        write_json(report_path, report)
         except learning_dispatch.Deferred as pause:
             if pause.reason != 'opencode_unavailable':
                 raise
@@ -1615,6 +1704,10 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         except ERRORS as error:
             entry.update(status='blocked', reason=sanitize(str(error))[:350])
             retry = True
+        if entry['status'] == 'rolled_back':
+            # A write error must leave the audit resumable, never replace it
+            # with a terminal failure. Save before starting journal work.
+            write_json(report_path, report)
         _record_target(reader, plan['target'], 'visit', review_id)
         if not retry and plan.get('evidence_review'):
             _record_target(reader, plan['target'], policy['mode'], review_id, plan['evidence_hash'])

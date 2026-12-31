@@ -535,6 +535,11 @@ flowchart TD
     AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]
     REUSE -->|New evidence| QUEUE
     REUSE -->|Protected regression| MAINTAIN["Recheck approval, hashes and pins before rollback"]
+    MAINTAIN -->|Automatic rollback| RECEIPT["Save the audit receipt with the restored candidate"]
+    RECEIPT -->|Resume after interruption| MATCH{"Same audit, publication and intact unpinned predecessor?"}
+    MATCH -->|Yes| ROLLED_BACK_REPORT["Finish the report and missing journal entry once"]
+    MATCH -->|No| ROLLBACK_CHECK["Preserve the current skill for owner review"]
+    RECEIPT -->|Normal completion| ROLLED_BACK_REPORT
     AUDIT -->|Curator enabled| LIBRARY_CHECK{"Unused automatic publication, checked alternative, no open problem, grants and A/B enabled?"}
     LIBRARY_CHECK -->|No| LIBRARY_REPORT["Report coverage, conflict or recommendation"]
     LIBRARY_CHECK -->|Yes| MERGE["Compare both roles on approved training inputs at least three times"]

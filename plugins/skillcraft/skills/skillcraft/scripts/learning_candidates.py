@@ -1528,11 +1528,14 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
 
 def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
                        expected_revision: int | None = None, require_directory_identity: bool = False,
-                       before_rollback: Callable | None = None, recheck: Callable[[], None] | None = None) -> dict:
+                       before_rollback: Callable | None = None, recheck: Callable[[], None] | None = None,
+                       periodic_audit: str | None = None) -> dict:
     """Restore the prior revision or remove a newly created skill if its hash is intact."""
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir, recheck=recheck)
     parameters = dict(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source, recheck=recheck,
                       expected_revision=expected_revision, require_directory_identity=require_directory_identity)
+    if periodic_audit is not None:
+        parameters["periodic_audit"] = periodic_audit
 
     def restore():
         if before_rollback is not None:
@@ -1550,7 +1553,7 @@ def rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: P
 
 def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: Path | None = None,
                         expected_revision: int | None = None, require_directory_identity: bool = False,
-                        recheck: Callable[[], None] | None = None) -> dict:
+                        recheck: Callable[[], None] | None = None, periodic_audit: str | None = None) -> dict:
     record, _ = load_candidate(candidate_id=candidate_id, state_dir=state_dir, recheck=recheck)
     revision = record.get("record_revision", 0)
     with _candidate_lock(Path(state_dir).absolute()):
@@ -1650,6 +1653,10 @@ def _rollback_candidate(*, candidate_id: str, state_dir: Path, enrolled_source: 
         else:
             result = learning_promotion.rollback(target, promotion, state,
                                                  require_directory_identity=require_directory_identity, recheck=recheck)
+        # Persist the cause in the same candidate update as the completed
+        # rollback. A manual restore of the same bytes has no such receipt.
+        if periodic_audit is not None:
+            result["periodic_audit"] = periodic_audit
         record["rollback"] = result
         record["status"] = "rolled_back"
         publication = record.get("publication")

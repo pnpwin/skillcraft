@@ -1000,9 +1000,11 @@ During automatic planning it rechecks the grant between sources, before
 journal reads and after waiting for SQLite. If approval changes or cannot
 be read, the review stays open with its original deadline. Restoring
 approval lets the next eligible wake resume that ID. It rebuilds an
-unfinished selection or reuses
-the saved list and skips finished items. A completed rollback is recorded
-before updating the journal so resuming does not repeat the change.
+unfinished selection or reuses the saved list and skips finished items.
+A protected automatic rollback saves a receipt with the candidate before
+the worker records it in the report and journal. If the worker stops between
+these writes, it can finish the same review without another comparison,
+publication or rollback. A committed result needs only the final report.
 The preceding Learning result is kept.
 A forced review reports a planning approval error directly.
 
@@ -1022,8 +1024,12 @@ the approved inputs change, or a selection from an older release has no
 digest, the worker closes the review as `stale_inputs` and keeps completed
 items and their results. The next scheduled or forced review selects pending
 work under a new ID. Editing a dataset does not approve it.
-If a rollback already finished on disk, the worker completes its journal
-entry without repeating the change. For an automatic revision interrupted
+If a rollback already finished on disk, the worker can complete its journal
+entry under the original review ID. When the report still says `audited`, it
+checks the candidate receipt, publication, predecessor, directory identity,
+permissions and owner pin. A manual restore or a legacy candidate without
+that receipt cannot establish which review performed the rollback.
+For an automatic revision interrupted
 before catalog confirmation, a stale selection cannot finish publication.
 The worker restores the exact predecessor only if the grant, original
 directory identity and both snapshots still match and the owner has not
