@@ -1028,6 +1028,44 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(tuple(db.execute('SELECT report,receipt FROM outcome_mirror_checks').fetchone()),
                              (None, None))
 
+    def test_hermes_rechecks_late_feedback_after_tracking_resumes(self):
+        profile = self.profile('first')
+        source, _ = self.checked_report('fresh', 'Blocked checks: 2', profile=profile)
+
+        def tracking(value):
+            self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = value
+            self.enable()
+            self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+
+        def check(passed, *, automatic=True):
+            learning.import_hermes(self.project, profile, completed_session='fresh', automatic=automatic)
+            active = self.priority()['active']
+            self.assertEqual((active['measured_tasks'], active['first_pass'], active['corrections']),
+                             (1, passed, 1 - passed))
+            with learning.connection(self.config) as db:
+                self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+
+        check(1)
+        tracking(False)
+        self.turn('later', prompt='Correction: Always include the team.', target='work',
+                  session='fresh', profile=profile, harness='hermes')
+        tracking(True)
+        check(1, automatic=False)
+        for _ in range(2):
+            check(0)
+        check(0, automatic=False)
+        tracking(False)
+        with learning.connection(source) as db:
+            self.assertEqual(db.execute("DELETE FROM observations WHERE kind='correction'").rowcount, 1)
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM outcome_mirror_feedback').fetchone())
+        tracking(True)
+        check(1, automatic=False)
+        check(1)
+        # Retraction of a verdict never destroys the imported experience.
+        self.assertEqual(len(self.imported_corrections()[1]), 1)
+
     def test_priority_uses_only_auto_verified_hermes_receipts(self):
         profile = self.profile('first')
         source = self.checked_profile_turn(profile, 's', 'sample', failed=True)

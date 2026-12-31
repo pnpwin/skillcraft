@@ -313,6 +313,55 @@ def _copy_event(db, event, messages, retained):
                completed=int(event['completed'] == 1), retry_of=_hash(event['retry_of']))
 
 
+def feedback_receipt(row, details):
+    """Match the native review on both sides, independent of the import suffix."""
+    return _digest(row['session'], row['turn'], details['review_turn'], row['kind'], row['skill'], row['version'],
+                   row['excerpt'], details.get('prompt'), details.get('answer'))
+
+
+def mirror_feedback(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_feedback'").fetchone():
+        return set()
+    return {tuple(row) for row in db.execute('SELECT attempt,receipt FROM outcome_mirror_feedback')}
+
+
+def _sync_feedback(db, hermes, attempts, session, *, automatic=False):
+    """A retained correction can outlive its source. Refresh only the verdict link."""
+    from scripts.learning_outcomes import _mapping
+
+    if not attempts:
+        return
+    prior = {pair for pair in mirror_feedback(db) if pair[0] in attempts}
+    if not automatic and not prior:
+        return
+    present = set()
+    if hermes.execute("SELECT 1 FROM sqlite_master WHERE name='observations'").fetchone():
+        for row in hermes.execute("""
+                SELECT a.id AS attempt,o.* FROM observations o
+                JOIN messages m USING(harness,session,turn)
+                JOIN outcome_attempts a ON a.answer_seq=m.seq
+                JOIN messages r ON r.harness=o.harness AND r.session=o.session AND r.role='user'
+                    AND r.turn=CASE WHEN json_valid(o.details) THEN json_extract(o.details,'$.review_turn') END
+                WHERE o.harness='hermes' AND o.kind IN ('failure','correction') AND o.skill IS NOT NULL
+                  AND (? IS NULL OR o.session=?) AND r.turn!=o.turn AND a.origin='live'
+                  AND EXISTS (SELECT 1 FROM outcome_reads b WHERE b.attempt=a.id AND b.skill=o.skill
+                      AND b.version=o.version AND b.basis IN ('bound','snapshot'))
+                  AND NOT EXISTS (SELECT 1 FROM outcome_events e WHERE e.attempt=a.id AND e.kind='verdict'
+                      AND e.origin='feedback' AND e.review_seq=r.seq)""", (session, session)):
+            details = _mapping(row['details'])
+            if (row['attempt'] in attempts and not details.get('ambiguous_use')
+                    and not details.get('history_import') and not details.get('historical_context')):
+                present.add((row['attempt'], feedback_receipt(row, details)))
+    if prior - present:
+        db.executemany("DELETE FROM outcome_mirror_feedback WHERE attempt=? AND receipt=?", prior - present)
+    if automatic and present - prior:
+        db.execute("""CREATE TABLE IF NOT EXISTS outcome_mirror_feedback(
+            attempt TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(attempt,receipt))""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS outcome_feedback_removed AFTER DELETE ON outcome_attempts
+            BEGIN DELETE FROM outcome_mirror_feedback WHERE attempt=OLD.id; END""")
+        db.executemany("INSERT INTO outcome_mirror_feedback VALUES(?,?)", present - prior)
+
+
 def mirror(db, hermes, source, target, session, destination):
     """No new messages, bindings, scheduling, or publication evidence on this path."""
     if not installed(db):
@@ -338,6 +387,7 @@ def mirror(db, hermes, source, target, session, destination):
         # receipts. Compare only the keys already held by this destination.
         mirror_timing(db, hermes, previous, expire_only=True)
         mirror_assessments(db, hermes, source, previous, expire_only=True)
+        _sync_feedback(db, hermes, previous, session)
         for attempt in previous:
             if not hermes.execute("SELECT 1 FROM outcome_attempts WHERE id=? AND origin='live' "
                                   "AND state='completed'", (attempt,)).fetchone():
@@ -416,6 +466,7 @@ def mirror(db, hermes, source, target, session, destination):
     if inputs:
         _save_inputs(db, inputs)
         _sync_checks(db, checks, automatic=bool(destination))
+    _sync_feedback(db, hermes, copied, session, automatic=bool(destination))
     # A later import reflects removal of a source attempt or its proof. A
     # manual import has no shared message rows to supply a deletion trigger.
     db.executemany("DELETE FROM outcome_attempts WHERE id=? AND origin='hermes_mirror'",

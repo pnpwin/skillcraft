@@ -809,8 +809,12 @@ the exact checked output. An ambiguous, missing or changed reply cannot
 confirm the repair. To check a reviewed requirement to preserve duplicate
 rows, the approved whole-array comparison must verify multiplicity on an
 input with duplicates. A dataset of unique rows cannot establish that.
-Automatic Hermes sync copies opaque check references. Manual and paused
-sync can revoke them. There is no additional model call.
+Automatic Hermes sync copies opaque check references. If the user
+corrected a checked result while reuse tracking was paused, the next
+automatic sync after tracking resumes can match that correction to its
+original attempt. A later sync can retract the link when the source
+observation expires. The imported lesson remains available. Manual and
+paused sync can revoke references. There is no additional model call.
 
 On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.
