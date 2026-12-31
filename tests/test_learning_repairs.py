@@ -506,6 +506,46 @@ class RepairTests(FollowupFixture):
         self.review()
         self.assertEqual([r['id'] for r in self.pending()], [jobs[0]['id']])
 
+    def test_scheduled_topics_share_one_problem_even_when_a_fact_is_withdrawn_during_the_first(self):
+        rows = self.repeated()
+        self.db.execute("UPDATE observations SET topic='totals' WHERE id=?", (rows[1]['id'],))
+        self.db.execute("UPDATE learning_automation_schedule SET next_due_at='2000-01-01T00:00:00Z'")
+        self.db.commit()
+        calls = []
+
+        def withdraw():
+            self.db.execute('DELETE FROM observations WHERE id=?', (rows[0]['id'],))
+            self.db.commit()
+
+        with self.respond(calls, draft=False, before_reply=withdraw):
+            learning_batch.run_batch(self.config, self.db, update=self.fail)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('repair', calls[0])
+        self.assertEqual(self.problem()['state'], 'monitoring')
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) FROM learning_batch_items WHERE operation='reflect'").fetchone()[0], 1)
+
+    def test_receipt_consumed_by_an_earlier_review_during_wait_cannot_start(self):
+        rows = self.repeated()
+        self.db.executemany("UPDATE observations SET case_id=? WHERE id=?",
+                            [(r['session'], r['id']) for r in rows])
+        rows = self.db.execute("SELECT * FROM observations WHERE kind='correction' ORDER BY id").fetchall()
+        self.mirror(rows)
+        self.review()
+        self.assertEqual(len(self.pending()), 1)
+        job, = self.pending()
+        row = rows[0]
+        learning_periodic._finish_training(
+            self.db, {'name': 'ledger', 'latest': {'after_hash': row['version']}},
+            {row['case_id']: {'id': f"observation:{row['id']}", 'note': learning_periodic._training_note(row)}})
+        self.db.commit()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM evidence WHERE consumed=1").fetchone()[0], 1)
+        calls = []
+        with self.respond(calls, draft=False):
+            report = self.run_item(job)
+        self.assertFalse(calls, report)
+        self.assertFalse(self.db.execute('SELECT 1 FROM after_turn_attempts').fetchone())
+
     def test_pinned_problem_cannot_start_a_repair(self):
         self.repeated()
         learning_curator.pin(root=self.project, skill='ledger', source='.agents/skills/ledger')

@@ -378,6 +378,7 @@ def scheduled(db, config, item_id, rows, *, reader=None):
         return
     binding = dict(reference(problem), batch_item_id=item_id, inputs=_receipt(journal, _observations(journal, ids)))
     _record(journal, problem, job=binding, owned=primary | ids)
+    return primary | ids
 
 
 def for_batch(db, batch_id, slot, topic):
@@ -441,7 +442,8 @@ def require(db, config, binding, *, rows=None, candidate=None):
         raise ValueError('The repair job is unavailable')
     actual = _observations(db, json.loads(queued['row_ids']))
     allowed = _without_holdout(db, actual, _holdout_cases(config, db), config=config)
-    if (_receipt(db, allowed) != binding['inputs'] or rows is not None and _receipt(db, rows) != binding['inputs']
+    if (_handled(db, allowed) or _receipt(db, allowed) != binding['inputs']
+            or rows is not None and _receipt(db, rows) != binding['inputs']
             or not _primary(db, problem).intersection(r['id'] for r in allowed)):
         raise ValueError('The approved repair observations changed')
     if candidate is not None and (candidate['kind'] != 'revision' or candidate['name'] != binding['name']
