@@ -304,17 +304,21 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     approval = {'basic_review': basic_review} if basic_review is not None else {}
     approval['origin'] = origin or (
         'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
-    if (candidate.get('lesson') or {}).get('experience_hypothesis') is True:
-        from scripts.learning_experience_publish import receipt
-
-        if experience_db is None:
-            raise ValueError('Experience publication requires the current evidence journal')
+    experience = (candidate.get('lesson') or {}).get('experience_hypothesis') is True
+    repair = (candidate.get('lesson') or {}).get('problem')
+    if (experience or repair) and experience_db is None:
+        raise ValueError('Publication requires the current evidence journal')
+    if experience or (repair and promotion_guard is None):
 
         @contextmanager
         def lock_experience_evidence():
             experience_db.commit()
             experience_db.execute('BEGIN IMMEDIATE')
             try:
+                if repair:
+                    from scripts.learning_repairs import require_before_write
+
+                    require_before_write(experience_db, config, repair, candidate)
                 yield
             except BaseException:
                 experience_db.rollback()
@@ -323,6 +327,9 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
                 experience_db.commit()
 
         promotion_guard = lock_experience_evidence
+    if experience:
+        from scripts.learning_experience_publish import receipt
+
         approval['experience_review'] = lambda record: receipt(config, record, harnesses, experience_db)
         approval['origin'] = 'reflect'
     skill_name = candidate['name'] if origin == 'periodic' or candidate.get('lesson') else None
@@ -372,13 +379,18 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     else:
         write_consent = require_publication_policy(config)
         approval['confirmation_guard'] = lambda: confirmation_lock(config)
-    if publication_check is not None:
+    if publication_check is not None or repair:
         original_check = write_consent
 
         def write_consent(record):
             if original_check:
                 original_check(record)
-            publication_check(record)
+            if publication_check is not None:
+                publication_check(record)
+            if repair:
+                from scripts.learning_repairs import require_before_write
+
+                require_before_write(experience_db, config, repair, record)
 
     return apply_candidate(candidate_id=candidate['id'], state_dir=config['state'],
                            project_root=config['root'], collision_roots=collision_roots,
@@ -593,7 +605,8 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
         if status == 'applying':
             try:
                 applied = publish_creation(config, existing_candidate, harnesses, collision_roots,
-                                           **({'experience_db': db} if experience else {}))
+                                           **({'experience_db': db} if experience or
+                                              (existing_candidate.get('lesson') or {}).get('problem') else {}))
             except (OSError, ValueError):
                 if experience:
                     from scripts.learning_candidates import rollback_candidate
@@ -878,7 +891,8 @@ def _create_candidate(config, db, name, settings, observations, batch_id, attemp
             ],
         })
         applied = publish_creation(config, candidate, harnesses, collision_roots,
-                                   **({'experience_db': db} if experience else {}))
+                                   **({'experience_db': db} if experience or
+                                      (candidate.get('lesson') or {}).get('problem') else {}))
         finish_creation_recovery(applied)
         result["applied"] = applied
         result["status"] = "applied"
@@ -983,6 +997,7 @@ def _filter_reflection_holdout(config, db, observations):
 def _improve_groups(config, db, automation):
     from scripts.learning import scheduled_source_allowed, skill_source
     from scripts.learning_curator import pinned_source
+    from scripts.learning_repairs import unreserved_evidence
     from scripts.learning_worker import unique_batch
 
     if automation.get("improve") is not True or not _table_exists(db, "evidence"):
@@ -1004,6 +1019,7 @@ def _improve_groups(config, db, automation):
             "AND kind IN ('success','failure','correction') ORDER BY id",
             (name, version),
         ).fetchall()
+        rows = unreserved_evidence(db, rows)
         if not unique_batch(rows):
             continue
         # There is one revision candidate per skill in a batch. The worker
@@ -1411,7 +1427,7 @@ def _plan(config, db, automation, scope_hash, *, reflect_topic=None, limit=None,
             reflected_plan = []
         else:
             # Explicit feedback and recovery of pending writes take precedence.
-            reflected_plan = plan(db, config, reflection_occupants)
+            reflected_plan = plan(db, config, reflection_occupants, requested_topic=reflect_topic)
         if profile_tasks:
             reflected_plan = [item for item in reflected_plan if item['operation'] == 'reflect-verify'
                               and _profile_task_rows(item['rows'])]
@@ -1556,6 +1572,7 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
     from threading import Event
     from scripts.learning_dispatch import Deferred
     from scripts.learning_retries import WAITING_STATUSES, waiting_status
+    from scripts import learning_repairs
     from scripts.learning_scheduler import RETRY_DELAYS, policy as scheduler_policy
     from scripts.learning_scheduler_registry import InspectionStopped
     from scripts.runtime import ModelLaunchDenied, model_consent
@@ -1622,6 +1639,14 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                 reader.commit()
                 return {'status': 'approval_changed', 'items': []}
         # Recheck after locking because another hook may have completed the run.
+        if not profile_tasks and (after_turn_id is not None or reflect_topic is None):
+            previous = learning_repairs.for_witness(reader, queued['witness']) if after_turn_id is not None else None
+            learning_repairs.pending(db, config, reader=claim_reader, scheduled=reflect_topic is None)
+            if after_turn_id is not None:
+                status = reader.execute("SELECT status FROM after_turn_queue WHERE id=?", (after_turn_id,)).fetchone()
+                if status[0] == 'done' or previous and previous != learning_repairs.for_witness(reader, queued['witness']):
+                    reader.commit()
+                    return {'status': 'no_evidence', 'reason': 'The current repair assignment changed', 'items': []}
         paused = paused_opencode(reader)
         legacy_manual_running = manual_running(paused)
         if reflect_topic is None and not legacy_manual_running and not due(
@@ -1784,6 +1809,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
                      if item.get("skip_reason") else None, stamp),
                 )
                 if not item.get("skip_reason"):
+                    if (not profile_tasks and item.get('repair')
+                            and not learning_repairs.scheduled(db, config, created.lastrowid, item['rows'],
+                                                               item['repair'], reader=claim_reader)):
+                        result = {'status': 'approval_changed', 'reason': 'Planned repair input or source changed'}
+                        db.execute("UPDATE learning_batch_items SET status='done',result=? WHERE id=?",
+                                   (_json(result), created.lastrowid))
+                        continue
                     timing.queued(db, 'item', created.lastrowid)
             if after_turn_id is not None:
                 db.execute("UPDATE after_turn_queue SET status='running',batch_id=?,updated_at=? WHERE id=?",

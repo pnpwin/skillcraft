@@ -638,7 +638,7 @@ def _without_holdout(db, observations, holdout, *, include_case_material=False, 
     return eligible
 
 
-def plan(db, config, existing, *, initialize=True):
+def plan(db, config, existing, *, initialize=True, requested_topic=None):
     """Use the existing batch budget. Keep saved drafts ready for later A/B."""
     from scripts.learning_experience_publish import allowed as experience_publish_allowed, resolved_conflicts
 
@@ -656,6 +656,10 @@ def plan(db, config, existing, *, initialize=True):
     from scripts.learning_retries import interrupted_inputs
     from scripts.learning_tasks import reserved_results
     reserved = reserved_results(db) if automation.get('ab_before_apply') is False else set()
+    from scripts import learning_repairs
+
+    claimed, repairs = learning_repairs.selection(db, config, source_rows)
+    reserved |= claimed
     interrupted = interrupted_inputs(db, config['state'])
     rows = [row for row in source_rows if row['kind'] != 'failure' and row['id'] not in reserved]
     has_lessons = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_lessons'").fetchone()
@@ -685,13 +689,25 @@ def plan(db, config, existing, *, initialize=True):
         pending_topics.add(row['topic'])
         if row['skill']:
             pending_skills.add(row['skill'])
+    repair_topics = {}
     for row in eligible:
+        if requested_topic is not None and row['topic'] != requested_topic:
+            continue
         if row['topic'] in occupied or row['skill'] in occupied or row['id'] in interrupted:
             continue
         key = _key(row)
         if key not in seen and _evidence(row) is not None:
+            # One problem can span topics, and a topic can also contain
+            # ordinary work. Leave unselected rows eligible for the next pass.
+            owner = repairs.get(row['id'], {}).get('problem_id')
+            if owner and repair_topics.get(owner, row['topic']) != row['topic']:
+                continue
             group = groups.setdefault(row['topic'], [])
+            if group and repairs.get(group[0]['id'], {}).get('problem_id') != owner:
+                continue
             if len(group) < MAX_TURNS:
+                if owner:
+                    repair_topics[owner] = row['topic']
                 group.append(row)
                 seen.add(key)
     planned = []
@@ -765,10 +781,12 @@ def plan(db, config, existing, *, initialize=True):
                 row_index[task['id']] = task
         planned.append({'operation': 'reflect-verify', 'name': name, 'topic': lesson['id'], 'source_table': 'observations',
                         'rows': [row_index[row_id] for row_id in ids if row_id in row_index]})
-    planned.extend({'operation': 'reflect', 'name': sha256(f'{POLICY}:{topic}'.encode()).hexdigest()[:20],
-                    'topic': topic,
-                    'source_table': 'observations', 'rows': group}
-                   for topic, group in groups.items())
+    for topic, group in groups.items():
+        item = {'operation': 'reflect', 'name': sha256(f'{POLICY}:{topic}'.encode()).hexdigest()[:20],
+                'topic': topic, 'source_table': 'observations', 'rows': group}
+        if ref := repairs.get(group[0]['id']):
+            item['repair'] = ref
+        planned.append(item)
     return planned
 
 
@@ -1742,6 +1760,15 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     # proposal. Keep separate lessons separate even if their source rows coincide.
     repeated = None
     experience = bool(early_witness and early_witness.startswith(EXPERIENCE_WITNESS_PREFIX))
+    from scripts import learning_repairs
+
+    problem = (learning_repairs.for_witness(db, early_witness) if early_witness
+               else learning_repairs.for_batch(db, batch_id, slot, topic))
+    if problem:
+        try:
+            learning_repairs.guard_inputs(db, config, problem, rows=rows)
+        except (OSError, KeyError, TypeError, ValueError):
+            return {'status': 'needs_review', 'reason': 'Repair inputs, permission or source changed'}
     if early_witness and early_witness.startswith(REPEATED_WITNESS_PREFIX):
         seed_id = early_witness.removeprefix(REPEATED_WITNESS_PREFIX)
         db.execute(SCHEMA)
@@ -2140,6 +2167,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     if repair_check:
         material = {'verified_repair': {key: episodes[0][key] for key in ('failure_id', 'repair_id')},
                     'verified_repair_check': repair_check, 'catalog': material['catalog']}
+    if problem:
+        material['repair'] = {field: problem[field] for field in ('defect', 'name', 'version')}
     if (experience or tasks) and _contains_holdout_text(material, catalog_checks['protect_text']):
         return {'status': 'needs_review', 'reason': 'Reflected material overlaps an approved holdout'}
     prompt = (
@@ -2378,6 +2407,10 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             'bounded rule fills a gap and does not conflict with current instructions. Copy rule and condition '
             'exactly without expanding scope. Cite its source ID. Leave skill_md, old_text, and new_text empty.'
         )
+    if problem:
+        prompt += ('\nFor the first-pass problem in repair, only propose a minimal change to that exact '
+                   'skill and version supported by the cited evidence. Preserve unrelated rules. '
+                   'A failure alone is not a teaching. Skip when no supported repair is available.')
     if not combined_experience and not bound and config['automation']['create']:
         output_schema = {**output_schema, 'required': [*output_schema['required'], 'description'],
                          'properties': {**output_schema['properties'], 'description': {'type': 'string'}}}
@@ -2827,6 +2860,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                           for row in rows if row['id'] in cited],
               'reason': sanitize(proposal['reason'])[:350], 'applies_when': sanitize(proposal['applies_when'])[:350],
               'rule': sanitize(proposal['rule'])[:700], 'targets': sorted(matches), 'topic': topic}
+    if problem:
+        lesson['problem'] = problem
     if retry:
         lesson['retry_of'] = original
         same_target = (matches and matches <= set(retry['targets'])) or (
@@ -3063,8 +3098,13 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
             else:
                 lesson['reason'] = 'An existing draft already covers the proposed skill'
         else:
-            require_model_consent()
+            if not problem:
+                require_model_consent()
             try:
+                if problem:
+                    require_model_consent()
+                    if name != problem['name'] or bound != {name: problem['version']}:
+                        raise ValueError('The repair must address only the confirmed source and version')
                 cited_rows = [row for row in rows if row['id'] in cited] if hypothesis is not None or tasks else rows
                 if script_changes:
                     lesson['script_changes'] = [item['path'] for item in script_changes]
@@ -3321,6 +3361,13 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
         if reason := repeated_change_review_reason(lesson, rows):
             return {**result, 'status': 'awaiting_review', 'reason': reason}
         already_written = _candidate_already_written(config, candidate)
+        problem = lesson.get('problem') or candidate_lesson.get('problem')
+        if problem and not already_written:
+            from scripts import learning_repairs
+
+            if problem != lesson.get('problem') or problem != candidate_lesson.get('problem'):
+                raise ValueError('The candidate and lesson do not identify the same repair')
+            learning_repairs.guard_inputs(db, config, problem, candidate=candidate)
         if not already_written:
             try:
                 require_known_prior_lineage(db, row)
@@ -3435,6 +3482,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
                 try:
+                    if problem and not already_written:
+                        learning_repairs.require(db, config, problem, candidate=candidate)
                     if task_review:
                         learning_task_review.validate(db, config, rows, lesson, candidate)
                     validate_routes(config, rows, check_version=not pending_write)
@@ -3536,6 +3585,8 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                     db.commit()
                     db.execute('BEGIN IMMEDIATE')
                     try:
+                        if problem and not already_written:
+                            learning_repairs.require(db, config, problem, candidate=candidate)
                         validate_routes(config, rows, check_version=not pending_write)
                         if inferred_route:
                             from scripts.learning_home import verify_task_review

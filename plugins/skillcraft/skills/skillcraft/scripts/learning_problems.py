@@ -50,7 +50,7 @@ def evidence(active, previous, linked):
     return sorted(facts, key=lambda x: (x['role'], x['unit_id'], x['attempt_id']))
 
 
-def _enabled(db, config):
+def tracking_enabled(db, config):
     return (not config.get('hermes') and not config.get('task_profile')
             and not config.get('automation_needs_approval') and enabled(config)
             and learning_outcomes.continuous_controls(config).get('detect_regressions') and installed(db))
@@ -63,13 +63,18 @@ def _known(db, scope):
         'SELECT problem_id,record FROM learning_problems WHERE scope_id=?', (scope,))}
 
 
-def _snapshot(config, recheck):
+def _snapshot(config, recheck, pending=None):
     """The sources and exposure windows consulted outside the journal."""
     targets = dict(learning.approved_skill_sources(config, recheck=recheck))
     if not targets:
         return {}, []
     candidates = (learning.staged_candidates(config['state'], limit=None, publication_times=True, recheck=recheck)
                   if config.get('state') else [])
+    if pending:
+        # A writer records its own intent before the exchange. It has not
+        # started a new exposure period while the approved tree is still live.
+        candidates = [row for row in candidates if not (row['status'] == 'applying' and
+                      all(row.get(k) == pending[k] for k in ('id', 'source_hash', 'candidate_hash')))]
     revisions = revision_groups(candidates)
     # Older scheduled promotions have no staged candidate. Read an
     # unambiguous, catalog-verified exchange without recovering files.
@@ -91,7 +96,7 @@ def _snapshot(config, recheck):
     return live, candidates
 
 
-def _current(db, config, scope, known):
+def _current(db, config, scope, known, *, pending=None):
     """Only an enrolled current tree can support a new or changed problem."""
     from scripts.learning_scheduler_registry import Inspection
 
@@ -99,7 +104,7 @@ def _current(db, config, scope, known):
     names = {p['name'] for p in known.values()}
     names.update(r[0] for r in db.execute('SELECT DISTINCT skill FROM outcome_reads'))
     local = dict(config, skills={k: v for k, v in config.get('skills', {}).items() if k in names})
-    live, candidates = _snapshot(local, recheck)
+    live, candidates = _snapshot(local, recheck, pending) if pending else _snapshot(local, recheck)
     if not live:
         return {}, {}
     turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
@@ -125,6 +130,19 @@ def _current(db, config, scope, known):
                              risk=result['risk'], signals=result['signals'], missing=missing,
                              evidence_hash=_digest(before, units), evidence=facts, basis=basis)
     return live, problems
+
+
+def confirmed_problem(db, config, ref, *, pending=None):
+    """Recompute a single approval on its current source, not a stored projection."""
+    if not tracking_enabled(db, config) or ref['name'] not in config.get('skills', {}):
+        return None
+    scope = _digest(config['scope'], str(config['root']))
+    local = dict(config, skills={ref['name']: config['skills'][ref['name']]})
+    _, problems = _current(db, local, scope, {}, pending=pending)
+    problem = problems.get(ref['problem_id'])
+    if problem and problem['state'] == 'confirmed':
+        return problem
+    return None
 
 
 def _projection(db, config, now):
@@ -154,12 +172,15 @@ def _projection(db, config, now):
         if prior != item:
             changes.append((item, change))
         items.append(dict(item, age_seconds=max(0, now - item['opened_at']), persisted=prior == item))
+    from scripts.learning_repairs import describe
+
+    describe(db, items)
     return {'status': 'ok', 'problems': items}, changes, live
 
 
 def status(db, config, *, now=None):
     """A read-only projection, including changes since the last worker pass."""
-    if not _enabled(db, config):
+    if not tracking_enabled(db, config):
         return {'status': 'disabled', 'problems': []}
     return _projection(db, config, int(time.time() if now is None else now))[0]
 
@@ -189,7 +210,7 @@ def reconcile(db, config, *, reader=None, now=None):
     from scripts.learning_automation import permits
     from scripts.learning_scheduler import worker_reader
 
-    if not _enabled(db, config) or not permits(config, 'background'):
+    if not tracking_enabled(db, config) or not permits(config, 'background'):
         return {'status': 'disabled', 'problems': []}
     if reader is None:
         reader = worker_reader(config, db, background=True)
@@ -209,7 +230,10 @@ def reconcile(db, config, *, reader=None, now=None):
             return {'status': 'deferred', 'problems': []}
         db.execute('SAVEPOINT problem_sync')
         try:
+            from scripts.learning_repairs import retire
+
             _save(reader, changes)
+            retire(reader, (problem for problem, _ in changes))
             if _snapshot(local, reader.check)[0] != expected:
                 db.execute('ROLLBACK TO problem_sync')
                 db.execute('RELEASE problem_sync')

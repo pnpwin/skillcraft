@@ -685,6 +685,9 @@ def _plans(config, db, policy):
             seen[row['target']] = row['evidence_hash']
     periods = publication_turns(db, config, recheck=recheck)
     outcomes_for = publication_outcomes(db, config, turns=periods)
+    from scripts import learning_repairs
+
+    problems = learning_repairs.confirmed(db, config) if improve else {}
     publication_seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
     descriptions = opportunities(config, db, publication_seen) if pair else {}
     ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods)
@@ -706,7 +709,12 @@ def _plans(config, db, policy):
                       if improve and config['automation'].get('reflect') else [])
         evidence_hash = fingerprint([name, version, evidence, outcomes, experience, config['fingerprint'],
                                      config.get('activity_v1'), config.get('continuous_disabled')])
-        if seen.get(target) == evidence_hash:
+        if problem := problems.get((name, version)):
+            evidence_hash = fingerprint([evidence_hash, problem['evidence_hash'],
+                                         learning_repairs.blocked(config, problem)])
+        # A retracted fact can return unchanged after its unspent job was retired.
+        resume = problem and problem.get('improve', {}).get('reason') == 'problem_changed'
+        if seen.get(target) == evidence_hash and not resume:
             continue
         ranked.append(((False, True, True, not outcomes.get('risk'), not (evidence or experience), '', target),
                        {'name': name, 'target': target, 'active_hash': version, 'latest': latest,
@@ -728,6 +736,9 @@ def _plans(config, db, policy):
     selected = {}
     candidates = sorted(ranked, key=lambda row: (rank.get(row[1]['target'], -1), row[0]))
     for _, plan in candidates:
+        version = plan.get('active_hash') or plan['latest']['after_hash']
+        if not plan.get('description') and (problem := problems.get((plan['name'], version))):
+            plan['problem'] = learning_repairs.reference(problem)
         selected.setdefault(plan['target'], plan)
         if len(selected) == policy['max_skills_per_batch']:
             break
@@ -846,8 +857,9 @@ def _write_report(directory, report):
         details = ''.join(f'<p>{escape(message)}</p>' for message in messages if message)
         if 'reflect_queue' in entry:
             queue = entry.get('reflect_queue') or {}
+            ab = f"A/B calls {entry['ab_calls']} · " if 'ab_calls' in entry else ''
             details += (f"<p>Evidence review · {entry.get('signal_count', 0)} signals · "
-                        f"A/B calls {entry.get('ab_calls', 0)} · Reflect queue {escape(str(queue.get('status', 'unknown')))} "
+                        f"{ab}Reflect queue {escape(str(queue.get('status', 'unknown')))} "
                         f"({queue.get('enqueued', 0)} enqueued, {queue.get('duplicates', 0)} duplicates)</p>")
         outcomes = entry.get('outcomes') or {}
         if outcomes:
@@ -966,15 +978,31 @@ def _regression_rollback(config, plan, entry, live, repeats, guard):
 
 
 def _review_item(config, db, plan, entry, directory, policy, report_ready, reload_config):
+    from scripts import learning_repairs
+
     name = plan['name']
+    repair = candidate = None
+
+    def check_repair(reader):
+        if not repair:
+            return
+        if candidate:
+            from scripts.learning_reflection import _candidate_already_written
+
+            if _candidate_already_written(config, candidate):
+                return
+        if not learning_repairs.current(reader, config, repair, candidate=candidate):
+            raise ValueError('The confirmed problem changed during periodic improvement')
 
     def guard():
         with input_reader(config, db) as reader:
             _require_current(config, reload_config=reload_config, skill_name=name, reader=reader)
+            check_repair(reader)
 
     def publication_guard():
         with input_reader(config, db) as reader:
             _require_current(config, publish=True, reload_config=reload_config, skill_name=name, reader=reader)
+            check_repair(reader)
 
     guard()
     if not permits(config, 'comparison'):
@@ -1073,6 +1101,20 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
         return False
     if _regression_rollback(config, plan, entry, live, repeats, publication_guard):
         return False
+    # Keep the independent audit and protective rollback. A bound Reflect
+    # delivery already owns the improvement work, even after it was consumed.
+    if plan.get('problem') and live_hash == latest['after_hash']:
+        repair = entry['problem'] = plan['problem']
+        with input_reader(config, db) as reader:
+            problem = learning_repairs.current(reader, config, repair)
+            if not problem:
+                entry['reason'] = 'The confirmed problem changed during the audit'
+                return False
+            delivery = learning_repairs.bind(reader, config, problem)
+        if delivery.get('queue_id') or delivery.get('batch_item_id') or delivery.get('reason') == 'existing_attempt':
+            entry['reflect_queue'] = delivery
+            entry['reason'] = 'Reflect already owns this improvement'
+            return False
     signals = _training_signals(entry['audit'], splits['train'], plan['evidence'], repeats)
     # Do not turn a handled case into another request via the regression fallback.
     for case in plan.get('handled_cases', ()):
@@ -1104,7 +1146,6 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     key = fingerprint([audit_key, signals, basis, policy.get('optimizer'), settings.get('optimizer'),
                        settings.get('editable')])
     candidate_id = f'periodic-{key[:40]}'
-    candidate = None
     try:
         candidate, _ = load_candidate(candidate_id=candidate_id, state_dir=state)
     except ValueError as error:
@@ -1190,6 +1231,23 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
 
     queue = {'status': 'no_eligible_signal', 'eligible': len(observations), 'enqueued': 0,
              'duplicates': 0}
+    problem = None
+    if ref := plan.get('problem'):
+        from scripts import learning_repairs
+
+        entry['problem'] = ref
+        problem = learning_repairs.current(reader, config, ref)
+        reason = learning_repairs.blocked(config, problem) if problem else 'problem_changed'
+        if reason:
+            queue.update(status='deferred', reason=reason)
+            if problem:
+                learning_repairs.bind(reader, config, problem)
+            observations, experience = [], []
+        elif experience:
+            # A checked repair is one lesson. Its successful output is
+            # already an input of the approved experience cohort.
+            observations = [row for row in observations if row['id'] not in experience]
+            queue['eligible'] = len(observations)
     automation = config.get('automation') or {}
     can_queue = improve and automation.get('reflect') is True and settings.get('auto_apply') is not False
     if observations and can_queue and config.get('activity_v1') is True:
@@ -1213,6 +1271,10 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
             queue.update(status='enqueued', enqueued=queue['enqueued'] + 1)
         elif queue['status'] != 'enqueued':
             queue['status'] = 'duplicate'
+    if problem and not queue.get('reason'):
+        result = learning_repairs.bind(reader, config, problem)
+        queue.update(result, enqueued=int(result['status'] == 'enqueued'))
+        queue['duplicates'] = max(0, queue['eligible'] - queue['enqueued'])
     entry.update(
         status='reviewed_evidence',
         review_kind='active_evidence' if latest is None else 'published_evidence',

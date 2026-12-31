@@ -565,6 +565,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_selection_examples.py # Paired session selection examples
 │           ├── learning_assessment.py         # Observed results for exact skill versions
 │           ├── learning_problems.py           # Version-specific first-pass problems in SQLite
+│           ├── learning_repairs.py            # Bind a confirmed problem to one Reflect delivery
 │           ├── learning_controlled.py         # Paired evidence from publication checks
 │           ├── learning_followup.py           # Approved windows for later comparisons
 │           ├── learning_followup_samples.py   # Prospective task selection and checks

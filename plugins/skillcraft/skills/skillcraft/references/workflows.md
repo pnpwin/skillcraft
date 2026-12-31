@@ -787,11 +787,18 @@ flowchart LR
     EMPTY -->|Scheduled worker only| OPTIONAL["Check separate permissions, evidence and budget for the benefit judge and follow-up comparisons"]
     OPTIONAL -->|Reuse and detection enabled| PROBLEM_HISTORY["Reconcile supported first-pass problems in the existing journal"]
     PROBLEM_HISTORY --> HISTORY_STATE["Keep the problem ID and record new evidence, withdrawal or version changes"]
+    HISTORY_STATE --> SUPPORTED{"Confirmed problem and eligible Reflect material?"}
+    SUPPORTED -->|No| WATCH_PROBLEM["Report missing evidence or retire unstarted work"]
+    SUPPORTED -->|Yes| ONE_REPAIR["Bind one existing job and exclude matching optimizer receipts"]
+    ONE_REPAIR --> CURRENT_REPAIR{"Current evidence, target, permission and attempt budget?"}
+    CURRENT_REPAIR -->|Yes| REF
+    CURRENT_REPAIR -->|No| WATCH_PROBLEM
     OPTIONAL -->|Approved follow-up trials| PAIRS["Report pairs and costs separately"]
     PAIRS --> COMPLETE{"Current publication, complete independent trials and consistent wins across groups?"}
     COMPLETE -->|Yes, no observed veto| FOLLOWUP_CHOICE["Report the winning variant for forced use only"]
     COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
+    ST -->|Bound repair| REPAIR_CHECK["Recheck exact inputs and source again before approved publication"]
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST
