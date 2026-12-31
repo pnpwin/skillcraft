@@ -61,6 +61,22 @@ def _original(db, problem, repair):
     return json.loads(basis[0]) if basis else [], link
 
 
+def _periodic_blocked(config, row):
+    """A strict review can draft without Reflect. A pin still blocks automatic changes."""
+    from scripts.learning import skill_source
+    from scripts.learning_curator import pinned_source
+
+    policy = config['automation']
+    review = policy.get('periodic_review') or {}
+    settings = config.get('skills', {}).get(row['name'])
+    if not settings or not policy.get('improve') or not review.get('enabled', True) or review.get('mode') != 'improve':
+        return 'improvement_disabled'
+    if (policy.get('auto_apply') and settings.get('auto_apply') is not False
+            and pinned_source(config['root'], skill_source(config, settings))):
+        return 'pinned'
+    return None
+
+
 def _wait(config, row, latest):
     if row['decision'] == 'awaiting_use':
         return 'data', 'independent_use'
@@ -73,9 +89,11 @@ def _wait(config, row, latest):
     periodic = row.get('decision_source') == 'periodic'
     reason = None if periodic else row['job'].get('reason')
     draft = row['decision'] in ('awaiting_checks', 'awaiting_review', 'needs_review', 'qualified', 'incomplete_candidate')
-    if not periodic and (draft or row['job'].get('status') in ('pending', 'pending_review', 'deferred')):
+    pending = (row['decision'] in ('pinned', 'deferred_budget') if periodic
+               else row['job'].get('status') in ('pending', 'pending_review', 'deferred'))
+    if draft or pending:
         try:
-            blocked = learning_repairs.blocked(config, row)
+            blocked = _periodic_blocked(config, row) if periodic else learning_repairs.blocked(config, row)
         except (OSError, ValueError):
             return 'review', 'policy_unavailable'
         if blocked:
@@ -127,7 +145,7 @@ def summary(db, config, history, *, items=()):
             item = periodic.get(problem['problem_id'], {})
             if (not latest and item.get('finished') and item.get('problem') == learning_repairs.reference(problem)
                     and (item.get('candidate_id') or item.get('ab') == 'incomplete'
-                         or item.get('status') in ('no_change', 'deferred_budget'))):
+                         or item.get('status') in ('no_change', 'pinned', 'deferred_budget'))):
                 latest = item
             if latest:
                 row['decision_source'] = 'periodic' if latest is item else 'reflect'

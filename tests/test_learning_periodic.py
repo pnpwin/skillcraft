@@ -821,8 +821,8 @@ class PeriodicReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'snapshot changed'):
                 periodic._review_evidence(config, db, plan, {'name': 'fixture-skill'}, lambda: config)
 
-    def strict_periodic_repair(self, case, *, reflect=True, expected='applied'):
-        from scripts import learning_problems
+    def strict_periodic_repair(self, case, *, reflect=True, expected='applied', pin=False):
+        from scripts import learning_periodic_schedule, learning_problems
         from scripts.learning_observations import write_observation
         from tests.test_learning_basic import BasicPublicationTests
 
@@ -835,9 +835,19 @@ class PeriodicReviewTest(unittest.TestCase):
         def manual(**kwargs):
             return apply(harness='codex', catalog_probe=BasicPublicationTests.native_probe, **kwargs)
 
+        def scheduled_review():
+            active = learning.config_for(self.project)
+            with learning.connection(active) as db:
+                batch = learning_periodic_schedule.prepare(db, active, force=True)
+                db.commit()
+                report = self.review(batch['id'])
+                learning_periodic_schedule.mark_handled(db, batch['id'], active, report)
+                db.commit()
+                return report
+
         with patch.object(candidates, 'apply_candidate', side_effect=manual):
             self.publish('Use the word correct.')
-            self.review(1)
+            scheduled_review()
             before = self.publish('Use the word incorrect.')
 
         config = learning.config_for(self.project)
@@ -865,13 +875,31 @@ class PeriodicReviewTest(unittest.TestCase):
 
         current = checked('broken', 'failure', 'a' * 64)
         self.assertEqual(current['state'], 'confirmed')
-        result = self.review(2)
+        if pin:
+            from scripts.learning_curator import dispatch
+
+            dispatch('pin', root=self.project, skill=self.live.name,
+                     source=self.live.relative_to(self.project).as_posix())
+        result = scheduled_review()
         item, = result['items']
         self.assertEqual(item['status'], expected, item.get('reason'))
-        self.assertEqual(item['optimizer']['training_case_ids'], ['train'])
+        if not pin:
+            self.assertEqual(item['optimizer']['training_case_ids'], ['train'])
         return before, result, item, checked
 
+    def test_strict_pin_precedes_any_reflect_queue_reason(self):
+        before, report, _, _ = self.strict_periodic_repair('train', reflect=False, expected='pinned', pin=True)
+        self.assertEqual(self.optimizer_calls, [])
+        self.assertEqual(tree_hash(self.live), before['candidate_hash'])
+        self.assertIn('problem_history', report)
+        row, = report['problem_history']['overview']
+        self.assertEqual(row['decision'], 'pinned')
+        wait, = report['problem_history']['waiting']
+        self.assertEqual((wait['kind'], wait['reason']), ('permission', 'pinned'))
+
     def test_strict_comparison_wait_is_independent_of_reflect(self):
+        from scripts import learning_assessment, learning_curator
+
         evaluate = periodic._cached_evaluation
 
         def partial(config, name, current, previous, cases, evals, workspace, *args, **kwargs):
@@ -881,15 +909,28 @@ class PeriodicReviewTest(unittest.TestCase):
             return result
 
         with patch.object(periodic, '_cached_evaluation', side_effect=partial):
-            before, report, item, _ = self.strict_periodic_repair('train', reflect=False,
-                                                                   expected='incomplete_candidate')
+            before, report, item, _ = self.strict_periodic_repair(
+                'train', reflect=False, expected='incomplete_candidate')
         self.assertEqual(len(self.optimizer_calls), 1)
         self.assertEqual(tree_hash(self.live), before['candidate_hash'])
+        self.assertIn('problem_history', report)
         row, = report['problem_history']['overview']
         self.assertEqual(row['candidate_id'], item['candidate_id'])
-        self.assertEqual(row['decision_source'], 'periodic')
         wait, = report['problem_history']['waiting']
         self.assertEqual((wait['kind'], wait['reason']), ('ab', 'incomplete_comparison'))
+        self.assertEqual(row['decision_source'], 'periodic')
+
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning_curator.pin(root=self.project, skill=self.live.name,
+                                 source=self.live.relative_to(self.project).as_posix())
+            before_reads = db.total_changes
+            history = learning_assessment.current_assessment(db, config)['problem_history']
+            self.assertEqual(db.total_changes, before_reads)
+        wait, = history['waiting']
+        self.assertEqual((wait['kind'], wait['reason']), ('permission', 'pinned'))
+        self.assertEqual(self.review(3)['items'][0]['status'], wait['reason'])
+        self.assertEqual(len(self.optimizer_calls), 1)
 
     def test_independent_periodic_fix_does_not_claim_a_different_defect(self):
         _, report, entry, checked = self.strict_periodic_repair('invoice-lines')

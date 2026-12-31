@@ -343,3 +343,12 @@ class ProblemReportTests(unittest.TestCase):
                 result = learning_problem_report.summary(c.db, c.config, history, items=[dict(item, status=status)])
                 self.assertEqual(result['overview'][0]['decision'], status)
                 self.assertEqual([wait['reason'] for wait in result['waiting']], expected)
+
+        c.config['automation']['auto_apply'] = True
+        learning_curator.pin(root=c.project, skill='ledger', source='.agents/skills/ledger')
+        item['status'] = 'qualified'
+        result = learning_problem_report.summary(c.db, c.config, history, items=[item])
+        self.assertEqual(result['waiting'][0]['reason'], 'pinned')
+        c.config['automation']['periodic_review']['mode'] = 'audit'
+        result = learning_problem_report.summary(c.db, c.config, history, items=[item])
+        self.assertEqual(result['waiting'][0]['reason'], 'improvement_disabled')
