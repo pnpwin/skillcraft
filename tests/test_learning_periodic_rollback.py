@@ -142,9 +142,21 @@ class PeriodicRollbackTests(unittest.TestCase):
         self.assert_uncredited()
 
     def test_saved_rollback_requires_the_same_publication(self):
+        self.assert_saved_publication_rejected('event_id', 'another:' + self.record['candidate_hash'])
+
+    def test_saved_rollback_requires_the_same_publication_origin(self):
+        self.assert_saved_publication_rejected('origin', 'manual')
+
+    def test_saved_rollback_requires_the_same_publication_predecessor(self):
+        self.assert_saved_publication_rejected('before_hash', '0' * 64)
+
+    def test_saved_rollback_requires_the_same_publication_revision(self):
+        self.assert_saved_publication_rejected('after_hash', '0' * 64)
+
+    def assert_saved_publication_rejected(self, key, value):
         self.stop_after_report()
         record = read_json(self.path)
-        record['publication']['event_id'] = 'another:' + record['candidate_hash']
+        record['publication'][key] = value
         write_json(self.path, record)
         self.assert_uncredited()
 
@@ -182,6 +194,27 @@ class PeriodicRollbackTests(unittest.TestCase):
     def test_legacy_saved_result_can_still_finish(self):
         self.legacy_report()
         self.finish()
+
+    def test_legacy_recommendation_is_not_a_completed_rollback(self):
+        report = self.legacy_report()
+        report['items'][0]['regression_action'] = 'rollback_recommended'
+        write_json(self.report, report)
+        self.assert_uncredited()
+
+    def test_legacy_report_cannot_claim_a_manual_publication(self):
+        self.legacy_report()
+        cohort = self.folder / 'cohort.json'
+        data = read_json(cohort)
+        for event in ('latest', 'start'):
+            data['plans'][0][event]['origin'] = 'manual'
+        write_json(cohort, data)
+        self.assert_uncredited()
+
+    def test_legacy_rollback_without_a_regression_is_not_credited(self):
+        report = self.legacy_report()
+        report['items'][0]['regressions'] = []
+        write_json(self.report, report)
+        self.assert_uncredited()
 
     def test_legacy_result_from_another_review_is_not_credited(self):
         report = self.legacy_report()

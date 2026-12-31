@@ -981,26 +981,35 @@ def _completed_rollback(config, plan, prior, reader):
 
     latest = plan['latest']
     candidate_id, _, version = latest['event_id'].partition(':')
-    if (version != latest['after_hash'] or latest['origin'] == 'manual' or not plan.get('start')
+    if (version != latest['after_hash'] or latest.get('origin') == 'manual' or not plan.get('start')
             or plan['start']['event_id'] != latest['event_id']):
-        return False
-    record, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'], recheck=reader.check)
-    if record.get('status') != 'rolled_back':
         return False
     reported = prior.get('status') == 'rolled_back'
     if reported:
+        losses = prior.get('regressions')
+        if (prior.get('regression_action') != 'rolled_back' or not isinstance(losses, list)
+                or not any(isinstance(loss, dict) and loss.get('protected') for loss in losses)):
+            raise ValueError('Saved rollback lacks a protected regression or completed action')
+        # A legacy rolled_back item already attested to the exchange.
+        # An audited item alone always needs a candidate receipt.
+        if not plan.get('rollback_receipts'):
+            return True
         # Reconstruct exactly what the worker saved just before rollback.
         prior = dict(prior, status='audited')
-        if prior.pop('regression_action') != 'rolled_back' or prior.pop('restored_hash') != latest['before_hash']:
+        del prior['regression_action']
+        if prior.pop('restored_hash') != latest['before_hash']:
             raise ValueError('Saved rollback result does not match the periodic audit')
+    record, _ = load_candidate(candidate_id=candidate_id, state_dir=config['state'], recheck=reader.check)
+    if record.get('status') != 'rolled_back':
+        return False
     restored = record.get('rollback') or {}
     publication = record.get('publication') or {}
     if not isinstance(restored, dict) or not restored.get('periodic_audit'):
         raise ValueError('No receipt links this rollback to the saved periodic audit')
     if (restored['periodic_audit'] != _rollback_receipt(plan, prior)
-            or not isinstance(publication, dict) or publication.get('event_id') != latest['event_id']
+            or not isinstance(publication, dict) or any(publication.get(k) != v for k, v in latest.items())
             or publication.get('active') is not False or record.get('target_path') != plan['target']
-            or restored.get('source') != plan['target']
+            or restored.get('source') != plan['target'] or record.get('name') != plan['name']
             or record.get('kind') != 'revision' or record.get('candidate_hash') != version
             or record.get('source_hash') != latest['before_hash']
             or restored.get('before_hash') != version or restored.get('after_hash') != latest['before_hash']):
@@ -1584,21 +1593,17 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
             try:
                 # Legacy reports have the ID in the header only. Never let
                 # that fallback override an explicit ID or apply to new work.
-                legacy = not plan.get('rollback_receipts')
-                if legacy and 'review_id' not in prior:
+                if not plan.get('rollback_receipts') and 'review_id' not in prior:
                     prior = dict(prior, review_id=report.get('review_id'))
                 if report.get('review_id') != review_id or prior.get('review_id') != review_id:
                     raise ValueError('Saved audit belongs to another review')
-                # A legacy rolled_back item already attested to the exchange.
-                # An audited item alone always needs a candidate receipt.
-                if not (reported and legacy):
-                    with input_reader(config, db) as inputs:
-                        completed = _completed_rollback(config, plan, prior, inputs)
-                    if reported and not completed:
-                        raise ValueError('Saved rollback requires the completed automatic revision')
-                    if completed and not reported:
-                        prior = dict(prior, status='rolled_back', regression_action='rolled_back',
-                                     restored_hash=latest['before_hash'])
+                with input_reader(config, db) as inputs:
+                    completed = _completed_rollback(config, plan, prior, inputs)
+                if reported and not completed:
+                    raise ValueError('Saved rollback requires the completed automatic revision')
+                if completed and not reported:
+                    prior = dict(prior, status='rolled_back', regression_action='rolled_back',
+                                 restored_hash=latest['before_hash'])
             except (KeyError, TypeError, ValueError, FileNotFoundError) as error:
                 report['items'][index] = dict(prior, status='needs_review', finished=True,
                                               reason=sanitize(str(error))[:350])

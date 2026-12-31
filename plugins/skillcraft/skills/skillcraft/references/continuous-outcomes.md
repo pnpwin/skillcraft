@@ -801,7 +801,9 @@ It preserves owner edits, pins and newer publications. When the report still
 says `audited`, identical restored bytes alone cannot prove an automatic rollback.
 For new selections, the worker also checks the receipt when the saved report
 already says `rolled_back`. Older selections can finish the journal from an
-existing matching `rolled_back` item.
+existing matching `rolled_back` item. This requires the original review ID,
+an automatic publication, a protected regression and a completed rollback.
+An earlier recommendation alone does not count.
 
 ## Library review
 
