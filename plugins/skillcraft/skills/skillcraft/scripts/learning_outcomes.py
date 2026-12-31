@@ -166,12 +166,12 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
             if not eligible:
                 ambiguous.add(task)
                 if eligible is None:
-                    # A copy from before a first repair cannot certify a new use.
-                    # Keep its input identity only, never its verdict.
+                    # A copy from either side of the first exchange cannot
+                    # certify a new use of the repair. Keep only its identity.
                     if window.single and key in window.reads and _bound(row):
                         fact = attempts.get(key) or checked.get((row['id'], row['source_id'], row['version']))
                         if fact and fact['verified'] and fact['family']:
-                            earlier[owner, row['version'], fact['family']].update(
+                            earlier[owner, row['skill'], fact['family']].update(
                                 (fact['input'], fact.get('literal', fact['input'])))
                     continue
             clients[task].add(row['client'])
@@ -215,7 +215,7 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 client = owner[-1] if owner else None
                 known = client in CLIENTS.get(key[0], ()) and client != 'codex'
                 family = current['family']
-                if prior := earlier.get((owner, current['version'], family)):
+                if prior := earlier.get((owner, current['name'], family)):
                     current['earlier_copy'] = current['input'] in prior or current.get('literal') in prior
                 current['matchable'] = known and not mixed and len(clients[task]) == 1
                 # Keep the independent-only pool separate even when its
@@ -482,6 +482,16 @@ class _Period:
         # True for a whole task, False for a single valid read in a split task,
         # None for an out-of-period read. Older evidence may have no read at all.
         self.reads = {}
+        self.mirrors = {}
+
+    def allows(self, row):
+        if self.single and row['harness'] == 'hermes' and 'details' in row.keys():
+            # The automatic import binds this ID to the profile. Two profiles
+            # can use identical session and turn names for different evidence.
+            attempt = _mapping(row['details']).get('hermes_attempt')
+            if isinstance(attempt, str) and attempt in self.mirrors:
+                return self.mirrors[attempt]
+        return self.reads.get(_key(row), self.single)
 
 
 def publication_turns(db, config, *, recheck=None, candidates=None):
@@ -532,21 +542,24 @@ def publication_turns(db, config, *, recheck=None, candidates=None):
         for row in rows:
             name, version = row['skill'], row['version']
             period = windows.get((row['source_id'], name, version))
-            if period:
-                reads = allowed[name, version].reads
-                if not _bound(row) or not in_period((row,), period):
-                    reads[_publication_key(row)] = None
-                    continue
+            if not period:
+                continue
+            window = allowed[name, version]
+            eligible = None
+            if _bound(row) and in_period((row,), period):
                 # Across an exchange only an independent failure on this read
                 # can stand alone. Never borrow the verdict of another attempt.
                 if period not in complete:
                     complete[period] = in_period(rows, period)
-                reads[_publication_key(row)] = complete[period]
+                eligible = complete[period]
+            window.reads[_publication_key(row)] = eligible
+            if window.single and row['origin'] == 'hermes_mirror':
+                window.mirrors[row['id']] = eligible
     return allowed
 
 
 def period_rows(rows, turns):
-    return rows if turns is None else [row for row in rows if turns.reads.get(_key(row), turns.single)]
+    return rows if turns is None else [row for row in rows if turns.allows(row)]
 
 
 def _publication_summary(db, config, *, turns=None, include_evidence=False):

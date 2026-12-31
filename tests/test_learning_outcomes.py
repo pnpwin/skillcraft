@@ -145,7 +145,7 @@ class OutcomesTests(JournalFixture):
                             'failure', 'Comparison found a missing row.', True)
         turns = publication_turns(self.db, self.config)
         evidence = learning_periodic._evidence(self.db, self.config, 'fixture', NEW,
-                                               active_review=True, turns=turns['fixture', NEW])
+                                               active_review=True, turns=turns.get(('fixture', NEW)))
         self.assertCountEqual([row['case_id'] for row in evidence], ['independent', 'legacy'])
 
     def test_returning_version_separates_both_periods_before_counting(self):

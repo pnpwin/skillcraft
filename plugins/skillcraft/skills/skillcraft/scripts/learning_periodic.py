@@ -213,6 +213,13 @@ def _evidence(db, config, name, version, *, active_review=False, handled=None, t
         (name, version),
     ).fetchall()
     cases = period_rows(cases, turns)
+    if turns is not None and turns.mirrors:
+        # A reproduced correction also has a session receipt. Drop only
+        # the matching copy, leaving standalone and other profiles' cases.
+        outside = {key: row for row in observations if row['harness'] == 'hermes' and not turns.allows(row)
+                   for key in evidence_witnesses(row)}
+        cases = [row for row in cases if not (
+            (original := outside.get((row['origin'], row['witness']))) and _same_finding(original, row))]
     accepted = _without_holdout(db, ({**dict(row), 'excerpt': row['note'], 'details': '{}'} for row in cases),
                                 withheld, relation_turns=relation_turns)
     for row in accepted:

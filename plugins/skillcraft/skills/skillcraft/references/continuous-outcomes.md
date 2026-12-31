@@ -619,8 +619,10 @@ time boundaries as the current assessment. Known task times must be
 strictly before the exchange intent or strictly after confirmation on
 the corresponding version. For a single revision, missing times do not
 invalidate other evidence. Standalone comparison results and feedback
-without a journaled attempt remain available. A checked input seen before
-the repair cannot certify a fresh use of that repair.
+without a journaled attempt remain available. An automatic Hermes import
+links a correction and its reproduced example to the specific profile's
+attempt. A checked input seen before or during a repair cannot certify
+a fresh use of that repair.
 
 When the same content returns, periodic priority uses the latest publication
 and its immediate predecessor. After A → B → C → B, only the last B and C

@@ -510,6 +510,17 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
         sample, = self.repair('observed')['evidence']
         self.assertEqual(sample['outcome'], 'success')
 
+    def test_first_repair_does_not_count_a_control_that_ended_during_the_exchange(self):
+        self.only_one_publication()
+        intent, _ = self.published['publication_ms']
+        self.db.execute("""UPDATE outcome_attempts SET started_at_ms=?,finished_at_ms=? WHERE answer_seq=(
+            SELECT seq FROM messages WHERE session='control-before' AND role='assistant')""", (intent - 5, intent))
+        self.db.commit()
+        self.checked('replayed', value='control-before')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+        self.checked('genuinely-fresh')
+        self.assertEqual(len(self.repair('observed')['evidence']), 1)
+
     def test_first_publication_checks_earlier_aliases_only_within_the_same_client(self):
         self.only_one_publication()
         self.checked('before', 'correction', alias='copy', offset=-30)
