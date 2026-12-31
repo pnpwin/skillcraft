@@ -61,17 +61,37 @@ def task_input(facts):
 def input_representatives(checks):
     """Resolve all aliases before counting. A later receipt can connect two earlier copies."""
     aliases = {}
+    renamed, targets = set(), set()
 
-    def representative(key):
+    def root(key):
         while key in aliases:
+            aliases[key] = aliases.get(aliases[key], aliases[key])
             key = aliases[key]
         return key
 
     for family, value, normalized in checks:
-        literal = representative((family, value))
-        renamed = representative((family, normalized))
-        if literal != renamed:
-            aliases[renamed] = literal
+        if value == normalized:
+            continue
+        literal, target = (family, value), (family, normalized)
+        renamed.add(literal)
+        targets.add(target)
+        left, right = root(literal), root(target)
+        if left != right:
+            aliases[left] = right
+
+    # A union root depends on read order. Prefer a terminal normalization
+    # with a stable tie break for branching or circular aliases.
+    labels = {}
+    for key in renamed | targets:
+        group = root(key)
+        rank = (key in renamed, key[1])
+        if group not in labels or rank < labels[group]:
+            labels[group] = rank
+
+    def representative(key):
+        group = root(key)
+        return (group[0], labels[group][1]) if group in labels else group
+
     return representative
 
 
@@ -94,7 +114,7 @@ def _journal_reads(db, *, mirrors=False, scope=None):
                 WHERE u.seq=a.user_seq AND u.harness=m.harness AND u.role='user'
                   AND u.session=m.session AND u.turn=m.turn))"""
     return db.execute("""
-        SELECT m.harness,m.session,m.turn,m.bindings,a.task,a.ordinal,a.reason,a.client,a.origin,a.id,
+        SELECT m.harness,m.session,m.turn,m.bindings,a.task,a.ordinal,a.reason,a.client,a.origin,a.id,a.answer_seq,
                a.started_at_ms,a.finished_at_ms,t.scope_id,t.profile_id,r.skill,r.source_id,r.version,r.basis
         FROM outcome_attempts a JOIN messages m ON m.seq=a.answer_seq
         JOIN outcome_tasks t ON t.id=a.task
@@ -187,6 +207,7 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 if key in attempts:
                     attempts[key]['owner'] = owner
                     attempts[key]['attempt_id'] = row['id']
+                    attempts[key]['answer_seq'] = row['answer_seq']
                     attempts[key]['ordinal'] = row['ordinal']
                     attempts[key]['started_at_ms'] = row['started_at_ms']
                     attempts[key]['finished_at_ms'] = row['finished_at_ms']
@@ -376,8 +397,12 @@ def _family_evidence(row):
     return row['corrected'] or row['failed'], row['bad'], row['repeated']
 
 
-def _summarize(db, config, *, sources=None, turns=None, include_evidence=False):
+def _summarize(db, config, *, sources=None, turns=None, include_evidence=False, history=None):
     attempts, reads, coverage = _attempts(db, config, sources=sources, turns=turns)
+    if history:
+        from scripts.learning_problems import retain_input_labels
+
+        retain_input_labels(history, attempts.values())
     retries = _retry_inputs(attempts) if sources is not None else {}
     versions = defaultdict(_stats)
     families = defaultdict(set)
@@ -568,7 +593,7 @@ def period_rows(rows, turns):
     return rows if turns is None else [row for row in rows if turns.allows(row)]
 
 
-def _publication_summary(db, config, *, turns=None, include_evidence=False):
+def _publication_summary(db, config, *, turns=None, include_evidence=False, history=None):
     """Measure only the enrolled source in the right publication period."""
     from scripts.learning import skill_source
     from scripts.learning_journal import _digest
@@ -584,17 +609,18 @@ def _publication_summary(db, config, *, turns=None, include_evidence=False):
             continue
     if turns is None:
         turns = publication_turns(db, config)
-    return _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence)
+    return _summarize(db, config, sources=sources, turns=turns, include_evidence=include_evidence,
+                      history=history)
 
 
-def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None):
+def publication_outcomes(db, config, *, turns=None, include_evidence=False, repairs=None, history=None):
     """Give each frozen review plan a version comparison drawn from one journal view."""
     policy = continuous_controls(config)
     if not policy or not policy.get('track_reuse_after_patch', True):
         return lambda *_: {}
     from scripts.learning_journal import _digest
 
-    versions, measured, _ = _publication_summary(db, config, turns=turns,
+    versions, measured, _ = _publication_summary(db, config, turns=turns, history=history,
                                                  include_evidence=include_evidence or bool(repairs))
 
     def compare(name, current, previous, *, repair=None):

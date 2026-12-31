@@ -717,7 +717,7 @@ def _plans(config, db, policy):
     repairs = {(p['name'], r['version']): r for p in history
                if (r := p.get('repair')) and r['status'] != 'superseded'}
     withheld = learning_repairs.periodic_withheld(db, repairs.values())
-    outcomes_for = publication_outcomes(db, config, turns=periods, repairs=repairs)
+    outcomes_for = publication_outcomes(db, config, turns=periods, repairs=repairs, history=history)
     publication_seen = {row['event_id']: row for row in db.execute('SELECT * FROM learning_periodic_seen')}
     descriptions = opportunities(config, db, publication_seen) if pair else {}
     ranked = (_comparison_plans(config, db, policy, groups, outcomes_for, publication_seen, descriptions, periods,

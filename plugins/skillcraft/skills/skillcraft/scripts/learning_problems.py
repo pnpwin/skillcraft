@@ -1,5 +1,5 @@
 """First-pass defects in the existing journal. No queue or publication authority."""
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import time
 
@@ -103,6 +103,31 @@ def _snapshot(config, recheck, pending=None):
     return live, candidates
 
 
+def retain_input_labels(known, attempts):
+    """Keep a saved label only within its currently verified alias group."""
+    units = {(p['version'] if f['role'] == 'current' else p['previous_version'], f['unit_id'])
+             for p in known for f in p.get('evidence', ())}
+    witnesses = {f['attempt_id']: f['input_id'] for p in known
+                 for f in p.get('repair', {}).get('evidence', ())}
+    if not units and not witnesses:
+        return
+    copies = defaultdict(list)
+    for a in attempts:
+        if 'normalized' in a:
+            copies[a['version'], a['family'], a['input']].append(a)
+    for (version, family, _), group in copies.items():
+        # A published repair can have only successful observations. Its
+        # original witness and its label can come from different copies.
+        aliases = {a[k] for a in group for k in ('literal', 'normalized')}
+        prior = {witnesses[a['attempt_id']] for a in group if a['attempt_id'] in witnesses}
+        saved = {v for v in aliases if (version, _digest((family, v))) in units or _digest(v) in prior}
+        label = next(iter(saved)) if len(saved) == 1 else None
+        for a in group:
+            a['prior_witness'] = a['attempt_id'] in witnesses
+            if label is not None:
+                a['input'] = label
+
+
 def _current(db, config, scope, known, *, pending=None):
     """Only an enrolled current tree can support a new or changed problem."""
     from scripts.learning_scheduler_registry import Inspection
@@ -115,7 +140,8 @@ def _current(db, config, scope, known, *, pending=None):
     if not live:
         return {}, {}
     turns = learning_outcomes.publication_turns(db, local, recheck=recheck, candidates=candidates)
-    compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True)
+    compare = learning_outcomes.publication_outcomes(db, local, turns=turns, include_evidence=True,
+                                                     history=known.values())
     problems = {}
     for source, (name, version, before, (_, event)) in live.items():
         old = known.get(event['binding']['problem_id']) if event else None

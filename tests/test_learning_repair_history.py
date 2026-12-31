@@ -555,6 +555,114 @@ class MixedRepairHistoryTests(RepairHistoryFixture):
             row for row in original(*a, **k) if row['id'] == self.published['id']]))
 
 
+class RepairInputTests(RepairHistoryFixture):
+    def queue(self, value='pear', alias='sorted'):
+        self.checked('a', 'correction', value=value, alias=alias)
+        self.checked('b', 'correction', value='filtered')
+        self.outcomes = self.fixture.review(2)['items'][0]['outcomes']
+        job, = self.fixture.pending()
+        self.before = self.rows()
+        return job
+
+    def assert_replay(self):
+        after = self.rows()
+        for version, before in self.before.items():
+            for field in ('state', 'evidence_hash', 'revision', 'updated_at'):
+                self.assertEqual(after[version][field], before[field])
+        current = after[self.version]['evidence']
+        self.assertEqual(len(current), 3)
+        self.assertEqual({r['unit_id'] for r in current},
+                         {r['unit_id'] for r in self.before[self.version]['evidence']})
+        self.assertEqual(len({r['attempt_id'] for r in current}), 3)
+
+    def test_normalized_copy_preserves_pending_repair_and_original_witness(self):
+        job = self.queue()
+        self.checked('renamed', 'correction', value='kiwi', alias='sorted')
+        self.db.execute('PRAGMA reverse_unordered_selects=ON')
+        self.assert_replay()
+        self.db.execute('PRAGMA reverse_unordered_selects=OFF')
+        self.fixture.review(3)
+        self.assert_replay()
+        pending, = self.fixture.pending()
+        self.assertEqual((pending['id'], pending['witness']), (job['id'], job['witness']))
+
+    def test_renamed_copy_after_skip_does_not_spend_a_second_attempt(self):
+        job = self.queue(value='sorted', alias=None)
+        used = learning_after_turn.status(self.db)['attempts_24h']
+        calls = []
+        with self.fixture.respond(calls, draft=False):
+            self.fixture.run_item(job)
+            self.checked('copy', 'correction', value='new-name', alias='sorted')
+            self.fixture.review(3)
+            for pending in self.fixture.pending():
+                self.fixture.run_item(pending)
+        self.assertEqual(len(calls), 1)
+        self.assert_replay()
+        self.assertEqual(learning_after_turn.status(self.db)['attempts_24h'] - used, 1)
+
+    def test_added_normalization_of_a_known_literal_preserves_its_evidence(self):
+        self.queue(alias=None)
+        self.checked('copy', 'correction', value='pear', alias='sorted')
+        self.assert_replay()
+        after = self.fixture.review(3)['items'][0]['outcomes']
+        self.assertEqual(after['signal_hash'], self.outcomes['signal_hash'])
+        self.assertEqual(after['active']['loaded_turns'], 3)
+        self.assertEqual(after['active']['measured_tasks'], 2)
+
+    def test_previously_observed_literal_keeps_its_witness_after_normalization(self):
+        self.checked('first', value='pear')
+        before = self.repair('observed', write=True)
+        self.checked('renamed', value='pear', alias='sorted')
+        self.checked('copy', value='kiwi', alias='sorted')
+        self.assertEqual(self.repair('observed'), before)
+
+    def test_follow_up_label_can_belong_to_another_checked_copy(self):
+        self.checked('first', value='a', alias='b')
+        self.checked('second', value='b', alias='c')
+        before = self.repair('observed', write=True)
+        self.checked('third', value='c', alias='d')
+        self.assertEqual(self.repair('observed'), before)
+
+    def test_late_check_on_earlier_copy_keeps_the_verified_witness(self):
+        self.checked('earlier', value='kiwi', alias='sorted')
+        self.db.execute("UPDATE task_checks SET status='pending' WHERE session='earlier'")
+        self.db.commit()
+        self.checked('verified', value='pear', alias='sorted')
+        before = self.repair('observed', write=True)
+        self.db.execute("UPDATE task_checks SET status='verified' WHERE session='earlier'")
+        self.db.commit()
+        self.assertEqual(self.repair('observed'), before)
+
+    def test_input_labels_are_stable_across_order_and_scoped_to_the_family(self):
+        from scripts.learning_outcomes import input_representatives
+
+        checks = [('one', 'a', 'b'), ('one', 'b', 'c'), ('one', 'd', 'c'), ('two', 'd', 'x')]
+        for order in (checks, reversed(checks)):
+            representative = input_representatives(order)
+            self.assertEqual({representative(('one', k)) for k in 'abcd'}, {('one', 'c')})
+            self.assertEqual(representative(('two', 'd')), ('two', 'x'))
+
+    def test_late_bridge_retracts_independent_support_and_job(self):
+        self.queue()
+        self.checked('bridge', 'correction', value='filtered', alias='sorted')
+        self.fixture.review(3)
+        item = self.rows()[self.version]
+        self.assertEqual(item['state'], 'monitoring')
+        self.assertEqual(len({f['unit_id'] for f in item['evidence']}), 1)
+        self.assertFalse(self.fixture.pending())
+
+    def test_distinct_evidence_and_changed_verdict_revise_the_problem(self):
+        self.queue()
+        self.checked('different', 'correction', value='new-case')
+        fresh = self.rows(write=True)[self.version]
+        self.assertNotEqual(fresh['evidence_hash'], self.before[self.version]['evidence_hash'])
+        self.checked('copy', 'success', value='kiwi', alias='sorted')
+        revised = self.rows()[self.version]
+        self.assertNotEqual(revised['evidence_hash'], fresh['evidence_hash'])
+        self.assertEqual({f['unit_id'] for f in revised['evidence']}, {f['unit_id'] for f in fresh['evidence']})
+        self.assertEqual(revised['state'], 'confirmed')
+
+
 class RepairHistoryTests(RepairHistoryFixture):
     def test_receipt_without_use_remains_pending_and_read_only(self):
         before = self.db.total_changes
