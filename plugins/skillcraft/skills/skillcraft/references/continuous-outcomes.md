@@ -794,6 +794,11 @@ advantage in those comparisons. The candidate must still match the approved
 revision, preserve the saved rollback snapshot, and have no owner pin.
 The report records a recommended rollback when the evidence qualifies and the
 automatic route is unavailable. A completed rollback verifies the restored tree hash.
+The candidate records a digest of the frozen selection and audit with the
+rollback result. On restart, the worker can use this receipt to finish the
+original report and journal even if the approved examples have since changed.
+It preserves owner edits, pins and newer publications. When the report still
+says `audited`, identical restored bytes alone cannot prove an automatic rollback.
 
 ## Library review
 
