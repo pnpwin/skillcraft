@@ -894,6 +894,8 @@ def _write_report(directory, report):
             details += (f"<p>Evidence review · {entry.get('signal_count', 0)} signals · "
                         f"{ab}Reflect queue {escape(str(queue.get('status', 'unknown')))} "
                         f"({queue.get('enqueued', 0)} enqueued, {queue.get('duplicates', 0)} duplicates)</p>")
+            if queue.get('repair_status') == 'deferred' and queue.get('reason'):
+                details += f"<p>Repair deferred · {escape(str(queue['reason']))}</p>"
         outcomes = entry.get('outcomes') or {}
         if outcomes:
             active = outcomes['active']
@@ -1298,6 +1300,30 @@ def _review_item(config, db, plan, entry, directory, policy, report_ready, reloa
     return retry
 
 
+def _report_repair_deliveries(reader, queue, deliveries, result):
+    """Count surviving jobs after a repair has adopted or combined its inputs."""
+    queue.update(result, repair_status=result['status'], enqueued=0, duplicates=0)
+    if result.get('queue_id'):
+        # A previous delivery can be adopted even without a fresh observation.
+        deliveries.setdefault(result['queue_id'], 'pending')
+    if not deliveries:
+        return
+    for job in reader.execute("""SELECT id,status FROM after_turn_queue
+            WHERE id IN (SELECT value FROM json_each(?))""", (json.dumps(list(deliveries)),)):
+        prior = deliveries[job['id']]
+        if job['status'] == 'done':
+            # Binding can retire a singleton and keep its evidence in another job.
+            continue
+        if job['status'] == 'pending' and prior in (None, 'done'):
+            queue['enqueued'] += 1
+        else:
+            queue['duplicates'] += 1
+    if queue['enqueued']:
+        queue['status'] = 'enqueued'
+    elif queue['duplicates']:
+        queue['status'] = 'duplicate'
+
+
 def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
     """Inspect the active version and hand appropriate evidence to scheduled Reflect."""
     if reader is None:
@@ -1370,7 +1396,7 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
         problem = learning_repairs.current(reader, config, ref)
         reason = learning_repairs.blocked(config, problem) if problem else 'problem_changed'
         if reason:
-            queue.update(status='deferred', reason=reason)
+            queue.update(status='deferred', repair_status='deferred', reason=reason)
             if problem:
                 learning_repairs.bind(reader, config, problem)
             observations, experience = [], []
@@ -1381,10 +1407,11 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
             queue['eligible'] = len(observations)
     automation = config.get('automation') or {}
     can_queue = improve and automation.get('reflect') is True and settings.get('auto_apply') is not False
+    deliveries = {} if problem else None
     if observations and can_queue and config.get('activity_v1') is True:
         from scripts.learning_after_turn import enqueue_observations
 
-        queued = enqueue_observations(db, observations, reader=reader)
+        queued = enqueue_observations(db, observations, reader=reader, deliveries=deliveries)
         queue.update(status='enqueued' if queued else 'duplicate', enqueued=len(queued),
                      duplicates=len(observations) - len(queued))
     elif observations:
@@ -1398,14 +1425,13 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
     if can_queue and experience:
         from scripts.learning_experience import enqueue
 
-        if enqueue(db, config, after_id=0, source_ids=experience, reader=reader):
+        if enqueue(db, config, after_id=0, source_ids=experience, reader=reader, deliveries=deliveries):
             queue.update(status='enqueued', enqueued=queue['enqueued'] + 1)
         elif queue['status'] != 'enqueued':
             queue['status'] = 'duplicate'
     if problem and not queue.get('reason'):
         result = learning_repairs.bind(reader, config, problem)
-        queue.update(result, enqueued=int(result['status'] == 'enqueued'))
-        queue['duplicates'] = max(0, queue['eligible'] - queue['enqueued'])
+        _report_repair_deliveries(reader, queue, deliveries, result)
     entry.update(
         status='reviewed_evidence',
         review_kind='active_evidence' if latest is None else 'published_evidence',
