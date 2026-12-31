@@ -243,12 +243,83 @@ class ProblemReportTests(unittest.TestCase):
         self.assertEqual(successor['decision'], 'confirmed')
 
     def test_history_html_quotes_labels_and_excludes_lesson_prose(self):
-        from scripts import learning_problem_report
-
         c = self.lesson()
         c.db.execute("""UPDATE learning_lessons SET lesson=json_set(lesson, '$.verification_reason', 'private note')""")
         result = self.status()
+        from scripts import learning_problem_report
+
         result['overview'][0]['name'] = 'report <v2> & notes'
         html = learning_problem_report.html(result)
         self.assertIn('report &lt;v2&gt; &amp; notes', html)
         self.assertNotIn('private note', html + json.dumps(result))
+
+    def late_failure(self, *, during_curator):
+        from unittest.mock import patch
+
+        from scripts import learning_library, learning_periodic
+
+        c = self.fixture()
+        module, name = (learning_library, 'maintain') if during_curator else (learning_periodic, '_review_evidence')
+        original = getattr(module, name)
+
+        def deliver(*args, **kwargs):
+            c.fact('checked-late', 'failure')
+            return original(*args, **kwargs)
+
+        with patch.object(module, name, side_effect=deliver):
+            result, _ = self.periodic()
+        self.assertEqual(len(result['overview']), 1)
+        row, = result['overview']
+        self.assertEqual(row['decision'], 'confirmed')
+        self.assertEqual(row['basis'], ['independently_checked_failure'])
+        self.assertEqual(row['job'], {'status': 'pending_review'})
+        self.assertFalse(row['persisted'])
+        self.assertEqual(row['problem_id'], self.status()['overview'][0]['problem_id'])
+        self.assertFalse(c.pending())
+
+    def test_first_signal_arrives_during_the_review(self):
+        self.late_failure(during_curator=False)
+
+    def test_first_signal_arrives_during_curator(self):
+        self.late_failure(during_curator=True)
+
+    def test_reopening_with_changed_rules_drops_the_old_overview(self):
+        c = self.fixture()
+        c.fact('first', 'failure')
+        original = c.review()
+        c.rules['continuous_learning']['detect_regressions'] = False
+        c.enable()
+        report = c.review()
+        self.assertEqual(report['status'], 'stale_policy')
+        self.assertEqual(original['items'], report['items'])
+        self.assertNotIn('problem_history', report)
+        page = Path(report['report_html'])
+        self.assertNotIn('Problem history', page.read_text())
+        self.assertNotIn('problem_history', json.loads(page.with_suffix('.json').read_bytes()))
+        self.assertEqual(self.status()['status'], 'disabled')
+
+    def test_pin_after_delivery_blocks_an_unpublished_draft(self):
+        c = self.lesson()
+        c.rules['auto_apply'] = True
+        c.enable()
+        learning_curator.pin(root=c.project, skill='ledger', source='.agents/skills/ledger')
+        result = self.status()
+        self.assertEqual(result['overview'][0]['job']['status'], 'done')
+        self.assertEqual(result['waiting'][0]['reason'], 'pinned')
+
+    def test_incomplete_periodic_comparison_is_reported_as_such(self):
+        from scripts import learning_problem_report, learning_problems, learning_repairs
+
+        c = self.fixture()
+        c.fact('first', 'failure')
+        c.review()
+        problem = c.problem()
+        item = {'problem': learning_repairs.reference(problem), 'status': 'awaiting_checks', 'ab': 'incomplete',
+                'candidate_id': 'periodic-example', 'finished': True}
+        history = learning_problems.status(c.db, c.config)
+        for status in ('awaiting_checks', 'incomplete_candidate'):
+            item['status'] = status
+            result = learning_problem_report.summary(c.db, c.config, history, items=[item])
+            self.assertEqual(result['waiting'][0]['kind'], 'ab')
+            self.assertEqual(result['waiting'][0]['reason'], 'incomplete_comparison')
+            item.pop('ab', None)

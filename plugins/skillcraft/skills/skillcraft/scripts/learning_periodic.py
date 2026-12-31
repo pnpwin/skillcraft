@@ -947,11 +947,13 @@ def _write_report(directory, report):
              f"{tokens if tokens is not None else 'unknown'} tokens</p>")
     if report.get('status') == 'stale_inputs':
         sections.insert(0, '<p>Approved inputs changed or were not recorded. The next review selects again.</p>')
-    if history := report.get('problem_history'):
+    if report.get('status') == 'stale_policy':
+        sections.insert(0, '<p>Review policy changed. Completed items are historical.</p>')
+    elif history := report.get('problem_history'):
         from scripts import learning_problem_report
 
         sections.append(learning_problem_report.html(history))
-    else:
+    elif report.get('status') != 'stale_inputs':
         for repair in report.get('repairs', ()):
             sections.append(f"<p>Repair · {escape(repair['name'])} · {escape(repair['status'])}</p>")
     curator = report.get('curator') or {}
@@ -1468,6 +1470,8 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         'review_id': review_id, 'mode': policy['mode'], 'items': [],
         'report_html': str(directory / 'report.html'),
     }
+    # A previous projection is no longer current, particularly after a policy or input change.
+    report.pop('problem_history', None)
     _check_reader(reader)
     # The owner's switch can change independently of the authored policy hash.
     if (frozen.get('policy_hash') != config['fingerprint']
@@ -1487,7 +1491,8 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         with input_reader(config, db) as inputs:
             history = (learning_problems.status(inputs, config) if refresh
                        else learning_problems.reconcile(db, config, reader=inputs))
-            report['problem_history'] = learning_problem_report.summary(inputs, config, history, items=report['items'])
+            if refresh:
+                report['problem_history'] = learning_problem_report.summary(inputs, config, history, items=report['items'])
         report['repairs'] = [dict(p['repair'], name=p['name']) for p in history['problems'] if p.get('repair')]
 
     if not stale_inputs:
@@ -1619,9 +1624,6 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
     if any(item.get('status') == 'applied' for item in report['items']):
         # A strict optimizer may have just published in this same window.
         report_repairs()
-    elif plans and report['problem_history']['overview']:
-        # A delivery, late correction or rollback can change the decision during this review.
-        report_repairs(refresh=True)
     continuous = continuous_controls(config)
     if continuous.get('curator') and 'curator' not in report:
         from scripts.learning_library import maintain
@@ -1635,6 +1637,8 @@ def run_review(config, db, review_id, *, reload_config=None, reader=None):
         except ERRORS as error:
             report['curator'] = {'status': 'blocked', 'reason': sanitize(str(error))[:350]}
     _check_reader(reader)
+    # Even the first problem may arrive during a review. Summarize without claiming new work.
+    report_repairs(refresh=True)
     report['status'] = 'opencode_unavailable' if waiting_for_node else 'done' if plans else 'empty'
     _write_report(directory, report)
     return report

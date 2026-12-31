@@ -16,7 +16,7 @@ def _lessons(db):
             json_extract(l.lesson, '$.problem') AS binding,
             coalesce(json_extract(l.lesson, '$.verification_status'), json_extract(l.lesson, '$.status')) AS decision,
             json_extract(l.lesson, '$.experience_hypothesis') AS inferred,
-            json_extract(l.lesson, '$.ab') AS comparison
+            json_extract(l.lesson, '$.ab') AS ab
         FROM learning_lessons l JOIN learning_repair_jobs j
             ON j.problem_id=json_extract(l.lesson, '$.problem.problem_id')
             AND j.evidence_hash=json_extract(l.lesson, '$.problem.evidence_hash')
@@ -61,7 +61,7 @@ def _original(db, problem, repair):
     return json.loads(basis[0]) if basis else [], link
 
 
-def _wait(config, row, lesson):
+def _wait(config, row, latest):
     if row['decision'] == 'awaiting_use':
         return 'data', 'independent_use'
     if row['state'] == 'monitoring':
@@ -69,7 +69,8 @@ def _wait(config, row, lesson):
     if row['state'] != 'confirmed':
         return None
     reason = row['job'].get('reason')
-    if row['job'].get('status') in ('pending', 'pending_review', 'deferred'):
+    draft = row['decision'] in ('awaiting_checks', 'awaiting_review', 'needs_review', 'qualified', 'incomplete_candidate')
+    if draft or row['job'].get('status') in ('pending', 'pending_review', 'deferred'):
         try:
             blocked = learning_repairs.blocked(config, row)
         except (OSError, ValueError):
@@ -78,13 +79,13 @@ def _wait(config, row, lesson):
             return 'permission', blocked
     if reason == 'attempt_budget' or row['decision'] == 'deferred_budget':
         return 'budget', 'attempt_budget'
-    if row['decision'] in ('awaiting_checks', 'awaiting_review', 'needs_review', 'qualified'):
+    if draft:
         policy = config['automation']
-        if (row.get('candidate_id') and (lesson.get('inferred') or policy.get('ab_before_apply'))
+        if latest.get('ab') == 'incomplete' or row['decision'] == 'incomplete_candidate':
+            return 'ab', 'incomplete_comparison'
+        if (row.get('candidate_id') and (latest.get('inferred') or policy.get('ab_before_apply'))
                 and not permits(config, 'comparison')):
             return 'ab', 'independent_comparison_required'
-        if lesson.get('comparison') == 'incomplete':
-            return 'ab', 'incomplete_comparison'
         if row.get('candidate_id') and not policy.get('auto_apply'):
             return 'permission', 'publication_disabled'
         return 'review', row['decision']
@@ -108,7 +109,7 @@ def summary(db, config, history, *, items=()):
         row.update(decision=problem['state'], job=problem.get('improve', {}))
         if parent := problem.get('recurrence'):
             row['previous_problem_id'] = parent['problem_id']
-        lesson = {}
+        latest = {}
         if repair := problem.get('repair'):
             row['basis'], row['job'] = _original(db, problem, repair)
             counts = Counter(f['outcome'] for f in repair['evidence'])
@@ -118,8 +119,7 @@ def summary(db, config, history, *, items=()):
                        results=dict(results, total=len(repair['evidence'])),
                        incremental_benefit=repair['incremental_benefit'])
         elif problem['state'] == 'confirmed':
-            lesson = lessons.get((problem['problem_id'], problem['evidence_hash']), {})
-            latest = lesson
+            latest = lessons.get((problem['problem_id'], problem['evidence_hash']), {})
             item = periodic.get(problem['problem_id'], {})
             if (not latest and item.get('finished') and item.get('problem') == learning_repairs.reference(problem)
                     and (item.get('candidate_id') or item.get('status') in ('no_change', 'deferred_budget'))):
@@ -129,7 +129,7 @@ def summary(db, config, history, *, items=()):
                 if latest.get('candidate_id'):
                     row['candidate_id'] = latest['candidate_id']
         overview.append(row)
-        if need := _wait(config, row, lesson):
+        if need := _wait(config, row, latest):
             waiting.append({'problem_id': row['problem_id'], 'name': row['name'], 'kind': need[0], 'reason': need[1]})
     return result
 
