@@ -596,9 +596,10 @@ def _recover_selection(config, plan, entry, directory, reader, reload_config, op
         if (record['promotion'].get('pending') is not False or catalog.get('harness') != expected[0]
                 or catalog.get('target_path') != str(live) or catalog.get('loaded_path') != str(live)
                 or catalog.get('target_hash') != version or catalog.get('loaded_hash') != version
-                or len(probes) != len(expected) or any(
-                    p.get('path') != str(live) or p.get('hash') != version or p.get('enabled') is False
-                    for p in probes)):
+                or not isinstance(probes, list) or len(probes) != len(expected) or any(
+                    not isinstance(p, dict) or p.get('harness') != client or p.get('path') != str(live)
+                    or p.get('hash') != version or p.get('enabled') is False
+                    for client, p in zip(expected, probes))):
             raise ValueError('Saved catalog confirmation does not match the installed description')
     if record['status'] == 'applied_verified':
         event = record.get('publication') or {}

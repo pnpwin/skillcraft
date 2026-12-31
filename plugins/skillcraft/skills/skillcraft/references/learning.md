@@ -1124,7 +1124,8 @@ marker gets a fresh text-only review before the swap.
 If a wake ends after the description was installed, the same periodic review
 checks the candidate, approved inputs, saved results and installed revision.
 It finishes the catalog check without repeating selection, optimization,
-quality evaluation or installation. A saved catalog confirmation is reused.
+quality evaluation or installation. A saved catalog confirmation must
+match the installed path and version for each approved catalog client.
 If the check ended before its result was saved, the worker checks the
 catalog again. A saved confirmation needs no OpenCode runner. If that
 runner is unavailable, an outstanding OpenCode catalog check waits.

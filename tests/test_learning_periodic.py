@@ -147,7 +147,8 @@ class PeriodicReviewTest(unittest.TestCase):
                 staged = Path(os.environ['SKILLCRAFT_CODEX'])
                 self.assertNotEqual(staged, approved_binary)
                 self.assertEqual(staged.read_bytes(), approved_binary.read_bytes())
-            return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
+            return lambda source, *, harness: {
+                'harness': harness, 'path': str(source), 'hash': tree_hash(source), 'enabled': True}
 
         def revision_review(prompt, output, *_args, **_kwargs):
             self.assertIs(_kwargs.get('text_only'), True, 'Automated revision review must use only the supplied diff')

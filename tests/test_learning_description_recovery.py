@@ -227,6 +227,22 @@ class DescriptionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.exchange.call_count, 2)
         self.assertEqual(self.probe.call_count, 1)
 
+    def test_saved_catalog_needs_one_result_from_each_approved_client(self):
+        self.enable_opencode()
+        record = self.interrupt('receipt')
+        for probe in record['catalog']['native_probes']:
+            probe['harness'] = 'codex'
+        write_json(self.path, record)
+        self.probe.reset_mock()
+        self.assert_preserved()
+
+    def test_saved_catalog_does_not_count_an_unidentified_result(self):
+        record = self.interrupt('receipt')
+        record['catalog']['native_probes'][0].pop('harness', None)
+        write_json(self.path, record)
+        self.probe.reset_mock()
+        self.assert_preserved()
+
     def test_saved_catalog_must_confirm_the_same_version(self):
         record = self.interrupt('receipt')
         record['catalog']['loaded_hash'] = self.selection.before
@@ -352,7 +368,8 @@ class DescriptionRecoveryTests(unittest.TestCase):
         record = read_json(self.path)
         item, = self.fx.review(1)['items']
         self.assertEqual(item['status'], 'blocked')
-        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        clients = len(self.selection.auto['harnesses'])
+        self.assertEqual(self.calls(), (1, 4 * clients, 18 * clients, 1))
         self.assertEqual(tree_hash(self.live), current)
         self.assertEqual(read_json(self.path), record)
         self.probe.assert_not_called()
