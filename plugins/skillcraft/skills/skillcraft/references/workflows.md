@@ -739,7 +739,14 @@ flowchart TD
     INPUTS -->|Changed or missing digest| RECOVER["Record completed rollback or restore an unconfirmed swap if still authorized and unchanged"]
     RECOVER --> STALE["Keep finished work, flag conflicts for review, close as stale_inputs and select again next review"]
     INPUTS -->|Yes| P["Select targets or resume unfinished items"]
-    INPUTS -->|Yes, eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
+    INPUTS -->|Eligible selection signal| INSTALLED{"Same review already exchanged the description?"}
+    INSTALLED -->|No| VISIBLE{"Codex descriptions visible if required?"}
+    INSTALLED -->|Yes| MATCH{"Current approval, recorded evidence and installed tree still match?"}
+    MATCH -->|No| BLOCK
+    MATCH -->|Yes| RECEIPT["Use the saved catalog result or finish the missing check"]
+    RECEIPT -->|Confirmed| END
+    RECEIPT -->|Failed| RESTORE["Restore the original if still owned by automation"]
+    RESTORE --> BLOCK
     VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
     VISIBLE -->|Yes| PREP{"Approval and inputs available before the next read, copy or SQLite retry?"}
     PREP -->|No, automatic| PAUSE

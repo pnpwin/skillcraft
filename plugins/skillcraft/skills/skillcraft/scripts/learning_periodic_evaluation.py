@@ -139,22 +139,32 @@ def evaluate_static(config, name, versions, cases, workspace, harness, models, *
     workspace = Path(workspace)
     manifest = workspace / 'review-result.json'
     if workspace.exists():
-        if not manifest.is_file():
-            raise ValueError('Prior static evaluation was interrupted; retry in the next window')
-        saved = read_json(manifest)
-        report = Path(saved['report']).resolve(strict=True)
-        if (not report.is_relative_to(config['state'] / 'periodic-reviews')
-                or digest(report) != saved['report_hash']):
-            raise ValueError('Saved static evaluation report changed')
-        raw = read_json(report)
-        result = {'complete': raw.get('complete'), 'comparisons': raw.get('comparisons', {}),
-                  'report': str(report), 'report_hash': saved['report_hash'],
-                  'harness': harness, 'model': models['model']}
-    else:
-        with validation_workspace(workspace, audit=True):
-            result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
-                                          repeats=repeats, timeout=timeout, fixture_base=fixture_base,
-                                          before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)
+        return saved_static(config, workspace, harness, models)
+    with validation_workspace(workspace, audit=True):
+        result = evaluate_static_pair(config, name, versions, cases, workspace, harness, models,
+                                      repeats=repeats, timeout=timeout, fixture_base=fixture_base,
+                                      before_model=before_model, expected_fixture_hashes=expected_fixture_hashes)
+    return _static_result(config, workspace, harness, models, result, manifest)
+
+
+def saved_static(config, workspace, harness, models):
+    """Read an existing result without opening a new evaluation workspace."""
+    manifest = workspace / 'review-result.json'
+    if not manifest.is_file():
+        raise ValueError('Prior static evaluation was interrupted; retry in the next window')
+    saved = read_json(manifest)
+    report = Path(saved['report']).resolve(strict=True)
+    if (not report.is_relative_to(config['state'] / 'periodic-reviews')
+            or digest(report) != saved['report_hash']):
+        raise ValueError('Saved static evaluation report changed')
+    raw = read_json(report)
+    result = {'complete': raw.get('complete'), 'comparisons': raw.get('comparisons', {}),
+              'report': str(report), 'report_hash': saved['report_hash'],
+              'harness': harness, 'model': models['model']}
+    return _static_result(config, workspace, harness, models, result, None)
+
+
+def _static_result(config, workspace, harness, models, result, manifest):
     report = Path(result.get('report') or (workspace / 'report.json'))
     if not report.is_file():
         report = workspace / 'report.json'
@@ -164,7 +174,7 @@ def evaluate_static(config, name, versions, cases, workspace, harness, models, *
         for marker in runs.rglob('run.json'):
             samples.extend(_attempts(marker.parent, config['state'], 'main_ab', harness))
     report_hash = digest(report) if report.is_file() else None
-    if report_hash and not manifest.is_file():
+    if report_hash and manifest is not None and not manifest.is_file():
         write_json(manifest, {'report': str(report), 'report_hash': report_hash})
     return {'harness': result.get('harness', harness), 'model': result.get('model', models['model']),
             'judge_model': None, 'complete': bool(result.get('complete')), 'html': None,

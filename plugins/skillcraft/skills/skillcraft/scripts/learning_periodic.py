@@ -1355,8 +1355,8 @@ def _review_evidence(config, db, plan, entry, reload_config, *, reader=None):
     return False
 
 
-def _interrupted_revision(config, plan, directory, reader):
-    """Find only an unfinished publication belonging to this review item."""
+def _interrupted_revision(config, plan, directory, reader, *, include_finished=False):
+    """Find the exact revision and snapshot belonging to this review item."""
     from scripts.learning import staged_candidates
 
     state = config['state']
@@ -1365,36 +1365,29 @@ def _interrupted_revision(config, plan, directory, reader):
         # Older selection receipts link back from the candidate, not vice versa.
         if not any(directory.glob('selection-*/selection.json')):
             return None
+        statuses = {'applying', 'applied_verified', 'rolled_back'} if include_finished else {'applying'}
         for item in staged_candidates(state, limit=None, recheck=recheck):
             _check_reader(reader)
-            if (item['status'] != 'applying' or item['name'] != plan['name']
+            if (item['status'] not in statuses or item['name'] != plan['name']
+                    or item['source_hash'] != plan['latest']['after_hash']
                     or item['verification']['reason'] != 'native_selection_gain'):
                 continue
-            record, _ = load_candidate(candidate_id=item['id'], state_dir=state, recheck=recheck)
+            record, snapshot = load_candidate(candidate_id=item['id'], state_dir=state, recheck=recheck)
             path = Path(record['verification']['report'])
             if path.name == 'selection.json' and path.parent.parent == directory:
-                return record
+                return record, snapshot
     else:
         receipt = directory / 'qualification.json'
         if receipt.is_file() and not receipt.is_symlink():
             candidate_id = read_json(receipt)['candidate_id']
             if isinstance(candidate_id, str) and candidate_id.startswith('periodic-'):
-                record, _ = load_candidate(candidate_id=candidate_id, state_dir=state, recheck=recheck)
+                record, snapshot = load_candidate(candidate_id=candidate_id, state_dir=state, recheck=recheck)
                 if record['status'] == 'applying':
-                    return record
+                    return record, snapshot
     return None
 
 
-def _retire_exchange(config, plan, directory, reader, reload_config):
-    """A changed approval cannot finish a publication on the old evidence."""
-    from scripts.learning_candidates import rollback_candidate
-    from scripts.learning_curator import _mutation_lock, pinned_source
-    from scripts.learning_promotion import checking_rollback
-
-    record = _interrupted_revision(config, plan, directory, reader)
-    _check_reader(reader)
-    if not record:
-        return None
+def _exchange_source(config, plan, record):
     name = plan['name']
     promotion = record.get('promotion') or {}
     settings = config['skills'][name]
@@ -1406,6 +1399,22 @@ def _retire_exchange(config, plan, directory, reader, reload_config):
             or promotion.get('source') != str(live) or promotion.get('before_hash') != record['source_hash']
             or promotion.get('after_hash') != record['candidate_hash']):
         raise ValueError('Interrupted publication requires owner review')
+    return live
+
+
+def _retire_exchange(config, plan, directory, reader, reload_config):
+    """A changed approval cannot finish a publication on the old evidence."""
+    from scripts.learning_candidates import rollback_candidate
+    from scripts.learning_curator import _mutation_lock, pinned_source
+    from scripts.learning_promotion import checking_rollback
+
+    match = _interrupted_revision(config, plan, directory, reader)
+    _check_reader(reader)
+    if not match:
+        return None
+    record, _ = match
+    name = plan['name']
+    live = _exchange_source(config, plan, record)
 
     def guard():
         _require_current(config, publish=True, skill_name=name, reader=reader, reload_config=reload_config)

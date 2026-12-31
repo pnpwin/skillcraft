@@ -1119,8 +1119,16 @@ shared or omitted group.
 
 When resuming a pending write, SkillCraft verifies the saved review against
 the same policy and snapshots. A valid older review without a text-only
-marker gets a fresh text-only review before the swap. Recovery of a swap
-that already happened verifies its existing evidence.
+marker gets a fresh text-only review before the swap.
+
+If a wake ends after the description was installed, the same periodic review
+checks the candidate, approved inputs, saved results and installed revision.
+It finishes the catalog check without repeating selection, optimization,
+quality evaluation or installation. A saved catalog confirmation is reused.
+If the check ended before its result was saved, the worker checks the
+catalog again. A failed check restores the original revision when the usual
+ownership checks allow it. Owner edits, pins and manual adoption prevent
+automatic recovery. A finished publication can still need its report entry.
 
 The periodic report includes per-arm counts and resource usage. Publishing
 requires current write approval, an independent text-only review of the diff and native

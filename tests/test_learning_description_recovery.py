@@ -1,0 +1,256 @@
+"""Only finish a description exchange that already took place in this review."""
+import shutil
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts import learning, learning_candidates as candidates, learning_curator, learning_promotion as promotion
+from scripts.utils import read_json, tree_hash, write_json
+from tests import test_learning_description as fixtures
+
+
+class DescriptionRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.selection = s = fixtures.SelectionTests()
+        self.addCleanup(s.doCleanups)
+        s.setUp()
+        s.approved_cases()
+        self.fx, self.live = s.fx, s.live
+        self.config = learning.config_for(self.fx.project)
+        self.state = self.config['state']
+        self.verify = candidates.verify_catalog
+        self.probe = self.enterContext(patch.object(candidates, 'verify_catalog', wraps=self.verify))
+        self.exchange = self.enterContext(patch.object(promotion, '_atomic_exchange', wraps=promotion._atomic_exchange))
+
+    def calls(self):
+        s = self.selection
+        return s.optimizer.call_count, s.runner.call_count, s.quality_model.call_count, len(self.fx.review_evidence)
+
+    def holdout(self):
+        with learning.connection(self.config) as db:
+            return [tuple(row) for row in db.execute('SELECT * FROM protected_session_cases')]
+
+    def interrupt(self, stage='before_probe'):
+        save = candidates._save_candidate
+        exchange = promotion._atomic_exchange
+        probe = candidates.verify_catalog
+
+        def write(*args, **kwargs):
+            record = save(*args, **kwargs)
+            catalog = record.get('catalog') or {}
+            if ((stage == 'receipt' and catalog.get('verified')) or
+                    (stage == 'rejected' and 'catalog_probe_error' in catalog.get('reason', '')) or
+                    (stage == 'published' and record.get('status') == 'applied_verified')):
+                raise KeyboardInterrupt
+            return record
+
+        def move(*args, **kwargs):
+            result = exchange(*args, **kwargs)
+            if stage == 'swap':
+                raise KeyboardInterrupt
+            return result
+
+        def inspect(*args, **kwargs):
+            if stage == 'before_probe':
+                raise KeyboardInterrupt
+            if stage == 'rejected':
+                raise ValueError('catalog unavailable')
+            result = probe(*args, **kwargs)
+            if stage == 'after_probe':
+                raise KeyboardInterrupt
+            return result
+
+        with (patch.object(candidates, '_save_candidate', side_effect=write),
+              patch.object(promotion, '_atomic_exchange', side_effect=move),
+              patch.object(candidates, 'verify_catalog', side_effect=inspect), self.assertRaises(KeyboardInterrupt)):
+            self.fx.review(1)
+        self.path, = (self.state / 'candidates').glob('*/candidate.json')
+        record = read_json(self.path)
+        self.assertEqual(self.exchange.call_count, 1)
+        self.assertEqual(tree_hash(self.live), record['candidate_hash'])
+        self.assertNotEqual(tree_hash(self.live), self.selection.before)
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        self.protected = self.holdout()
+        self.assertEqual(len(self.protected), 1)
+        return record
+
+    def finish(self, stage, probes=1):
+        staged = self.interrupt(stage)
+        item, = self.fx.review(1)['items']
+        self.assertEqual(item['status'], 'description_applied', item.get('reason'))
+        self.assertEqual(item['candidate_id'], staged['id'])
+        self.assertEqual(item['published_hash'], tree_hash(self.live))
+        self.assertEqual(item['selection'], read_json(Path(staged['verification']['report'])))
+        self.assertTrue(item['verification']['codex']['complete'])
+        final = read_json(self.path)
+        self.assertEqual(final['status'], 'applied_verified')
+        self.assertTrue(final['catalog']['verified'])
+        self.assertEqual(final['publication']['origin'], 'periodic')
+        self.assertEqual(final['publication']['before_hash'], self.selection.before)
+        self.assertEqual(final['publication']['after_hash'], staged['candidate_hash'])
+        self.assertEqual(self.fx.review(1)['items'], [item])
+        self.assertEqual(read_json(self.path), final)
+        self.assertEqual(self.probe.call_count, probes)
+        self.assertEqual(self.exchange.call_count, 1)
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        self.assertEqual(self.holdout(), self.protected)
+        with learning.connection(self.config) as db:
+            seen = list(db.execute("SELECT completed FROM learning_periodic_seen WHERE event_id LIKE 'description:%'"))
+            self.assertEqual([r[0] for r in seen], [1])
+
+    def test_interruption_after_exchange_before_candidate_update(self):
+        self.finish('swap')
+
+    def test_interruption_before_native_confirmation(self):
+        self.finish('before_probe')
+
+    def test_unrecorded_catalog_result_requires_one_fresh_check(self):
+        self.finish('after_probe', probes=2)
+
+    def test_saved_result_needs_no_second_probe(self):
+        self.finish('receipt')
+
+    def test_completed_publication_only_needs_bookkeeping(self):
+        self.finish('published')
+
+    def test_check_failure_restores_original_once(self):
+        self.interrupt()
+        self.probe.side_effect = ValueError('unavailable')
+        for _ in range(2):
+            self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
+            self.assertEqual(tree_hash(self.live), self.selection.before)
+            self.assertEqual(read_json(self.path)['status'], 'rolled_back')
+        self.assertEqual(self.exchange.call_count, 2)
+        self.assertEqual(self.probe.call_count, 1)
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+
+    def test_saved_rejection_cannot_be_retried_as_pending(self):
+        self.interrupt('rejected')
+        self.fx.review(1)
+        self.assertEqual(tree_hash(self.live), self.selection.before)
+        self.assertEqual(read_json(self.path)['status'], 'rolled_back')
+        self.assertEqual(self.exchange.call_count, 2)
+        self.probe.assert_not_called()
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+
+    def test_interruption_after_restore_never_restarts_selection(self):
+        rollback = candidates._rollback_candidate
+
+        def stop(*args, **kwargs):
+            rollback(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        self.probe.side_effect = ValueError('catalog unavailable')
+        with patch.object(candidates, '_rollback_candidate', side_effect=stop), self.assertRaises(KeyboardInterrupt):
+            self.fx.review(1)
+        self.probe.side_effect = None
+        for _ in range(2):
+            self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
+            self.assertEqual(tree_hash(self.live), self.selection.before)
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        self.assertEqual(self.exchange.call_count, 2)
+        self.assertEqual(self.probe.call_count, 1)
+
+    def test_saved_catalog_must_confirm_the_same_version(self):
+        record = self.interrupt('receipt')
+        record['catalog']['loaded_hash'] = self.selection.before
+        write_json(self.path, record)
+        self.probe.reset_mock()
+        self.assert_preserved()
+
+    def test_owner_restore_before_confirmation_is_not_an_invitation_to_publish(self):
+        record = self.interrupt('swap')
+        source = Path(record['verification']['report']).parent / 'source' / self.live.name
+        (self.live / 'SKILL.md').write_bytes((source / 'SKILL.md').read_bytes())
+        self.assertEqual(tree_hash(self.live), self.selection.before)
+        self.assert_preserved()
+
+    def test_mode_change_is_preserved(self):
+        self.interrupt()
+        skill = self.live / 'SKILL.md'
+        skill.chmod(skill.stat().st_mode ^ 0o100)
+        changed = skill.stat().st_mode
+        self.assert_preserved()
+        self.assertEqual(skill.stat().st_mode, changed)
+
+    def test_revoked_auto_apply_cannot_resume_the_publication(self):
+        self.interrupt()
+        self.selection.auto['auto_apply'] = False
+        self.fx.enroll()
+        for _ in range(2):
+            self.assertEqual(self.fx.review(1)['status'], 'stale_policy')
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        self.assertEqual(self.exchange.call_count, 1)
+        self.probe.assert_not_called()
+        self.assertNotIn('publication', read_json(self.path))
+
+    def pin_during_confirmation(self, *, resuming):
+        if resuming:
+            self.interrupt()
+        check = self.verify
+
+        def pin(*args, **kwargs):
+            result = check(*args, **kwargs)
+            learning_curator.pin(root=self.fx.project, skill=self.live.name,
+                                 source=self.live.relative_to(self.fx.project).as_posix())
+            return result
+
+        self.probe.side_effect = pin
+        for _ in range(2):
+            self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
+        path, = (self.state / 'candidates').glob('*/candidate.json')
+        record = read_json(path)
+        self.assertTrue(learning_curator.pinned_source(self.fx.project, self.live))
+        self.assertEqual(tree_hash(self.live), record['candidate_hash'])
+        self.assertNotIn('publication', record)
+        self.assertEqual(self.exchange.call_count, 1)
+        self.assertEqual(self.probe.call_count, 1)
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+
+    def test_owner_pin_during_the_first_native_check(self):
+        self.pin_during_confirmation(resuming=False)
+
+    def test_owner_pin_during_resumed_native_check(self):
+        self.pin_during_confirmation(resuming=True)
+
+    def assert_preserved(self):
+        current = tree_hash(self.live)
+        record = read_json(self.path)
+        item, = self.fx.review(1)['items']
+        self.assertEqual(item['status'], 'blocked')
+        self.assertEqual(self.calls(), (1, 4, 18, 1))
+        self.assertEqual(tree_hash(self.live), current)
+        self.assertEqual(read_json(self.path), record)
+        self.probe.assert_not_called()
+        self.assertEqual(self.exchange.call_count, 1)
+        self.assertEqual(self.holdout(), self.protected)
+
+    def test_pin_after_exchange_is_respected(self):
+        self.interrupt()
+        learning_curator.pin(root=self.fx.project, skill=self.live.name,
+                             source=self.live.relative_to(self.fx.project).as_posix())
+        self.assert_preserved()
+
+    def test_owner_edit_is_preserved(self):
+        self.interrupt()
+        (self.live / 'SKILL.md').write_text('Owner edit')
+        self.assert_preserved()
+
+    def test_owner_replacement_with_identical_bytes_is_preserved(self):
+        self.interrupt()
+        other = self.live.with_name('before-replacement')
+        self.live.rename(other)
+        shutil.copytree(other, self.live)
+        self.assert_preserved()
+
+    def test_manual_adoption_is_preserved(self):
+        record = self.interrupt()
+        record['promotion']['manual_adoption'] = True
+        write_json(self.path, record)
+        self.assert_preserved()
+
+    def test_edited_validation_result_cannot_complete(self):
+        record = self.interrupt()
+        data = Path(record['verification']['report']).parent / 'probes.json'
+        data.write_text('{}')
+        self.assert_preserved()

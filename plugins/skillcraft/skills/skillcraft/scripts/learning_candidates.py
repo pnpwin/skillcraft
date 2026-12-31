@@ -1118,7 +1118,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                     static_script_review: bool = False, new_script_review: bool = False,
                     experience_review: Callable | None = None,
                     write_consent: Callable | None = None,
-                    confirmation_guard: Callable | None = None) -> dict:
+                    confirmation_guard: Callable | None = None, confirm_revision: int | None = None) -> dict:
     """Publish after a trusted evaluation, an authorized basic review, or explicit manual action."""
     record, candidate = load_candidate(candidate_id=candidate_id, state_dir=state_dir)
     lesson = record.get("lesson")
@@ -1136,6 +1136,11 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
     if record.get("requires_manual_apply") and not (manual or static_script_review or new_script_review):
         raise ValueError("manual_apply_required: script drafts need explicit apply with isolated tests")
     prior_publication = record.get("publication") or {}
+    if confirm_revision is not None and (
+            record["record_revision"] != confirm_revision or record["kind"] != "revision" or manual
+            or record["status"] not in {"applying", "applied_verified"} or origin != "periodic"
+            or (record.get("verification") or {}).get("reason") != "native_selection_gain"):
+        raise ValueError("candidate_state_conflict: interrupted publication changed")
     if (str(record.get("status", "")).startswith("applied_")
             and prior_publication.get("active") is True
             and prior_publication.get("after_hash") == record.get("candidate_hash")
@@ -1191,6 +1196,8 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
         source_modes = record.get("source_modes")
         source_written = bool(source is not None and pending and learning_promotion._matches_tree(
             source, record["candidate_hash"], record["candidate_modes"]))
+        if confirm_revision is not None and not source_written:
+            raise ValueError("candidate_state_conflict: recovery cannot install a revision")
         curator_root = None
         if source is not None and not manual and not source_written:
             from scripts.learning_curator import pinned_source
@@ -1444,12 +1451,17 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             promotion.pop("directory_identity", None)
             if pending:
                 promotion["manual_adoption"] = True
-        record["promotion"] = promotion
-        record["catalog"] = {"verified": False, "reason": "pending_native_probe",
-                             "harness": harness}
-        record["status"] = "applying"
-        record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
-        record_revision = record["record_revision"]
+        # A description may have its exact catalog receipt but no final
+        # publication yet. Never overwrite that proof with a pending probe.
+        saved_catalog = record.get("catalog") if confirm_revision is not None else None
+        if not (saved_catalog and saved_catalog.get("verified") is True):
+            saved_catalog = None
+            record["promotion"] = promotion
+            record["catalog"] = {"verified": False, "reason": "pending_native_probe",
+                                 "harness": harness}
+            record["status"] = "applying"
+            record = _save_candidate_unlocked(state_dir, candidate_id, record, record_revision)
+            record_revision = record["record_revision"]
 
     def rollback_failed_publication():
         _rollback_candidate(candidate_id=candidate_id, state_dir=state_dir, enrolled_source=enrolled_source,
@@ -1460,7 +1472,7 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
             try:
                 if write_consent is not None:
                     write_consent(record)
-                catalog = verify_catalog(target, harness=harness, catalog_probe=catalog_probe)
+                catalog = saved_catalog or verify_catalog(target, harness=harness, catalog_probe=catalog_probe)
                 # Do not keep enrollments locked during a slow probe. Reacquire them
                 # before the final policy check and keep them through durable confirmation.
                 if confirmation_guard is not None:
@@ -1476,9 +1488,10 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 raise ValueError("catalog_verification_failed: promotion rolled back") from exc
             if catalog["target_hash"] != record["candidate_hash"]:
                 catalog.update(verified=False, reason="published_candidate_hash_mismatch")
-            record["catalog"] = catalog
-            record = _save_candidate(state_dir, candidate_id, record, record_revision)
-            record_revision = record["record_revision"]
+            if not saved_catalog:
+                record["catalog"] = catalog
+                record = _save_candidate(state_dir, candidate_id, record, record_revision)
+                record_revision = record["record_revision"]
             if not catalog["verified"]:
                 rollback_failed_publication()
                 raise ValueError("catalog_verification_failed: promotion rolled back")
