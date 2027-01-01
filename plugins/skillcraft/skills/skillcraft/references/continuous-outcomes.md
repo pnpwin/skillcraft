@@ -775,7 +775,7 @@ supply that link. The periodic report includes the same repair states.
 | `repair.status` | Meaning |
 |---|---|
 | `awaiting_use` | Still waiting for independent results on the repaired version |
-| `observed` | A fresh checked task in each affected family passed on the first attempt |
+| `observed` | A fresh first attempt in each affected family passed a check covering the repaired requirement |
 | `recurring` | A later result in an affected family required correction or retry, or failed |
 | `superseded` | The published snapshot is no longer the current target |
 
@@ -789,6 +789,32 @@ result. The record keeps opaque references and re-evaluates the underlying
 observations. A successful use alone cannot
 measure the incremental benefit of the change. See the separate version
 comparison for that question.
+
+If the earlier file passed validation but the user still had to correct
+the answer, another valid file alone cannot prove the repair. Look for
+`repair_result_unverified` in the waiting list. The file keeps its own
+result. The repair stays at `awaiting_use` until a check covers the defect.
+An independent check that detected the original failure can establish
+recovery on the same kind of work. Learning compares the declared checks
+and their targets. A case ID or a list of files alone is insufficient.
+A separate user correction still needs its own
+evidence, even if an earlier command or file check failed.
+
+For a reviewed instruction to add a count to a report, Learning can
+also check a single labelled count against the verified JSON operation.
+For example, two matching rows with the same name produce one distinct
+name. The check for “matching rows” expects two, even when the file
+contains one name. Learning accepts the labelled line on its own or after
+the exact checked output. An ambiguous, missing or changed reply cannot
+confirm the repair. To check a reviewed requirement to preserve duplicate
+rows, the approved whole-array comparison must verify multiplicity on an
+input with duplicates. A dataset of unique rows cannot establish that.
+Automatic Hermes sync copies opaque check references. If the user
+corrected a checked result while reuse tracking was paused, the next
+automatic sync after tracking resumes can match that correction to its
+original attempt. A later sync can retract the link when the source
+observation expires. The imported lesson remains available. Manual and
+paused sync can revoke references. There is no additional model call.
 
 On recurrence, a new problem links back through `recurrence`. The usual
 confirmation rule still applies. One weak correction stays under observation.

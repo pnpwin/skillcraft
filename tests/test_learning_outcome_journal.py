@@ -959,6 +959,113 @@ class JournalTest(unittest.TestCase):
             compare = publication_outcomes(db, config or self.config, turns=turns)
             return compare('one', self.loaded[0]['snapshot_hash'], previous)
 
+    def checked_report(self, label, answer, *, profile=None):
+        source, dest = f'evals/{label}.json', f'outputs/{label}.json'
+        write_json(self.project / source, [dict(name='one', status='blocked')] * 2 + [dict(name='two', status='ok')])
+        prompt = (f'List blocked check names for {label}. Input {source} is a JSON array with name and status fields. '
+                  f'Write a JSON array of distinct names with status exactly blocked to {dest}.')
+        key = ('hermes' if profile else 'codex', label, 'work')
+        learning.observe(self.project, *key, 'user', prompt, [], hermes_home=profile)
+        write_json(self.project / dest, ['one'])
+        command = f"""jq '[.[] | select(.status == "blocked") | .name] | unique' {source} > {dest}"""
+        event = dict(tool='command', status='unknown', completed=True, id='run',
+                     native_command=dict(command=command, output='', cwd=str(self.project), exit_code=0, start=2, end=3))
+        journal = dict(client='hermes' if profile else 'codex_cli', reads=self.loaded[:1])
+        learning.observe(self.project, *key, 'assistant', answer, self.loaded[:1], hermes_home=profile,
+                         tool_events=[event], capture_facts={'journal': journal})
+        config = learning.config_for(self.project, hermes_home=profile)
+        with learning.connection(config) as db:
+            row = db.execute("SELECT status,receipt FROM task_checks WHERE session=?", (label,)).fetchone()
+            self.assertEqual(row['status'], 'verified')
+            return config, json.loads(row['receipt'])
+
+    def test_count_proof_is_separate_from_successful_distinct_file(self):
+        for label, answer in [('missing', '["one"]'), ('wrong', 'Blocked checks: 1'),
+                              ('quote', 'Example: Blocked checks: 2'), ('good', 'Blocked checks: 2')]:
+            with self.subTest(label=label):
+                _, receipt = self.checked_report(label, answer)
+                self.assertEqual('report' in receipt, label == 'good')
+                self.assertNotIn('report', receipt['result'])
+                self.assertNotIn('Blocked checks:', json.dumps(receipt))
+
+    def test_only_automatic_hermes_sync_can_supply_and_refresh_a_checked_report(self):
+        profile = self.profile('first')
+        source, receipt = self.checked_report('fresh', 'Blocked checks: 2', profile=profile)
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_checks'").fetchone())
+        self.assertEqual(self.priority()['active']['loaded_turns'], 0)
+        learning.import_hermes(self.project, profile, completed_session='fresh', automatic=True)
+        with learning.connection(self.config) as db:
+            # The previous importer writes these seven columns positionally.
+            db.execute('INSERT OR IGNORE INTO outcome_mirror_inputs SELECT ?,?,?,?,?,?,?',
+                       tuple(db.execute('SELECT * FROM outcome_mirror_inputs').fetchone()))
+            report, = db.execute('SELECT report FROM outcome_mirror_checks').fetchone()
+            self.assertEqual(report, receipt['report']['target'])
+            self.assertRegex(report, r'^[0-9a-f]{64}$')
+        with learning.connection(source) as db:
+            db.execute("UPDATE observed_turns SET answer='Changed' WHERE session='fresh'")
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(tuple(db.execute('SELECT automatic,report FROM outcome_mirror_inputs '
+                                              'JOIN outcome_mirror_checks USING(event_seq)').fetchone()),
+                             (1, None))
+            db.execute("DELETE FROM outcome_events WHERE kind='verdict'")
+            self.assertFalse(db.execute('SELECT * FROM outcome_mirror_checks').fetchall())
+        self.assertEqual(self.priority()['active']['loaded_turns'], 1)
+
+    def test_paused_import_retracts_a_changed_reply_without_granting_a_new_one(self):
+        profile = self.profile('first')
+        source, _ = self.checked_report('fresh', 'Blocked checks: 2', profile=profile)
+        learning.import_hermes(self.project, profile, completed_session='fresh', automatic=True)
+        with learning.connection(source) as db:
+            db.execute("UPDATE observed_turns SET answer='Changed' WHERE session='fresh'")
+        self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = False
+        self.enable()
+        self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(tuple(db.execute('SELECT report,receipt FROM outcome_mirror_checks').fetchone()),
+                             (None, None))
+
+    def test_hermes_rechecks_late_feedback_after_tracking_resumes(self):
+        profile = self.profile('first')
+        source, _ = self.checked_report('fresh', 'Blocked checks: 2', profile=profile)
+
+        def tracking(value):
+            self.policy['automation']['continuous_learning']['track_reuse_after_patch'] = value
+            self.enable()
+            self.cli('--hermes-home', str(profile), 'enable', str(self.project), '--auto-import')
+
+        def check(passed, *, automatic=True):
+            learning.import_hermes(self.project, profile, completed_session='fresh', automatic=automatic)
+            active = self.priority()['active']
+            self.assertEqual((active['measured_tasks'], active['first_pass'], active['corrections']),
+                             (1, passed, 1 - passed))
+            with learning.connection(self.config) as db:
+                self.assertFalse(db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+
+        check(1)
+        tracking(False)
+        self.turn('later', prompt='Correction: Always include the team.', target='work',
+                  session='fresh', profile=profile, harness='hermes')
+        tracking(True)
+        check(1, automatic=False)
+        for _ in range(2):
+            check(0)
+        check(0, automatic=False)
+        tracking(False)
+        with learning.connection(source) as db:
+            self.assertEqual(db.execute("DELETE FROM observations WHERE kind='correction'").rowcount, 1)
+        learning.import_hermes(self.project, profile)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM outcome_mirror_feedback').fetchone())
+        tracking(True)
+        check(1, automatic=False)
+        check(1)
+        # Retraction of a verdict never destroys the imported experience.
+        self.assertEqual(len(self.imported_corrections()[1]), 1)
+
     def test_priority_uses_only_auto_verified_hermes_receipts(self):
         profile = self.profile('first')
         source = self.checked_profile_turn(profile, 's', 'sample', failed=True)

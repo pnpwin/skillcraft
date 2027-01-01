@@ -817,7 +817,10 @@ flowchart LR
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     ST -->|Bound repair| REPAIR_CHECK["Recheck exact inputs and source again before approved publication"]
     REPAIR_CHECK -->|Catalog confirms the exact successor| WAIT_USE["Wait for independent checked use in the same family, client and profile"]
-    WAIT_USE -->|First pass, no later correction| OBSERVED_REPAIR["Record observed reuse separately from measured benefit"]
+    WAIT_USE -->|First pass, no later correction| REPAIR_PROOF{"Did the check cover the original defect?"}
+    REPAIR_PROOF -->|Yes| OBSERVED_REPAIR["Record observed reuse separately from measured benefit"]
+    REPAIR_PROOF -->|No| NEED_PROOF["Keep the task result and explain the missing repair check"]
+    NEED_PROOF --> WAIT_USE
     WAIT_USE -->|New defect| RETURNED_REPAIR["Link recurrence and check the existing confirmation rule and budget"]
     OBSERVED_REPAIR -->|Late correction| RETURNED_REPAIR
     RETURNED_REPAIR --> SUPPORTED

@@ -211,6 +211,36 @@ def _direct_file_writer(events, snapshot, root):
     return writer
 
 
+def report_evidence(db, key, receipt, *, counts=None):
+    """Bind the check to the exact retained reply. Never retain the count or the label."""
+    from scripts.learning_journal import DIGEST, _digest as fingerprint
+    from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+    from scripts.learning_task_files import reported_count
+
+    stored = receipt.get('report')
+    if not counts and not isinstance(stored, dict):
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_turns'").fetchone():
+        return None
+    turn = db.execute("""SELECT t.prompt,t.answer FROM observed_turns t
+        JOIN messages u USING(harness,session,turn) JOIN messages m USING(harness,session,turn)
+        WHERE t.harness=? AND t.session=? AND t.turn=? AND u.role='user' AND m.role='assistant'
+          AND t.prompt=u.excerpt AND t.answer=m.excerpt""", key).fetchone()
+    if not turn or not all(isinstance(s, str) and 0 < len(s) < LEGACY_EXCERPT_LIMIT for s in turn):
+        return None
+    if counts:
+        target = reported_count(*turn, counts, receipt['result']['output'])
+    else:
+        target = stored.get('target')
+    if not isinstance(target, str) or not DIGEST.fullmatch(target):
+        return None
+    check = fingerprint(target, key, *turn, {k: v for k, v in receipt.items() if k != 'report'})
+    if counts:
+        receipt['report'] = {'target': target, 'check': check}
+    elif stored.get('check') == check:
+        return target
+
+
 def finish(db, config, key, turn_key, bindings, events, complete, *, joint=None):
     from scripts import learning_task_files as files, learning_task_tests as tests
     from scripts.learning_artifact_windows import (close_window, proof_epoch_is_current, read_epoch,
@@ -229,6 +259,7 @@ def finish(db, config, key, turn_key, bindings, events, complete, *, joint=None)
         if (complete and _eligible(config) and pending['policy'] == config['fingerprint']
                 and (len(bindings) <= 1 or joint is not None and not observing)):
             corrected = False
+            counts = {}
             if observing:
                 from scripts import learning_task_validation as validation
 
@@ -240,13 +271,13 @@ def finish(db, config, key, turn_key, bindings, events, complete, *, joint=None)
                 if direct := _direct_file_writer(events, snapshot, config['root']):
                     writer, expected = direct
                     status = 'result_mismatch'
-                    facts = files.verify(config, snapshot)
+                    facts = files.verify(config, snapshot, counts=counts)
                     if facts['output'] == expected:
                         outcome = facts, writer
             elif completed := _writer(events, snapshot, config['root'], turn_key[0]):
                 writer, corrected = completed
                 status = 'result_mismatch'
-                outcome = files.verify(config, snapshot), writer
+                outcome = files.verify(config, snapshot, counts=counts), writer
             else:
                 outcome = None
             if outcome:
@@ -258,6 +289,8 @@ def finish(db, config, key, turn_key, bindings, events, complete, *, joint=None)
                     receipt = dict(result=facts, writer=witness, events=ids, bindings=bindings, tools=_digest(tools))
                     if corrected:
                         receipt['corrected'] = True
+                    if counts and len(bindings) == 1 and not corrected:
+                        report_evidence(db, turn_key, receipt, counts=counts)
                     status = 'diagnostic' if facts.get('draft_only') is True else 'verified'
     except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
         receipt = None

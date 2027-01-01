@@ -128,12 +128,33 @@ def _bound(row):
             and (row['origin'] == 'hermes_mirror' or _mapping(row['bindings']).get(row['skill']) == row['version']))
 
 
+def artifact_checks(details):
+    """Identify the declared checks even if a required output was missing."""
+    from scripts.grade import FIXTURE_MULTISET_CHECK
+    from scripts.learning_journal import _digest
+
+    proof = details['proof']
+    case = details.get('case')
+    checks = case.get('checks') if isinstance(case, dict) else None
+    if isinstance(checks, list) and checks and all(isinstance(c, dict) and c.get('type') for c in checks):
+        target = None
+        if (len(checks) == 1 and checks[0]['type'] == FIXTURE_MULTISET_CHECK
+                and not checks[0].get('row_fields') and not checks[0].get('path')
+                and isinstance(checks[0].get('input'), dict) and not checks[0]['input'].get('path')
+                and details.get('repeated_rows') is True):
+            target = _digest('preserve', 'repeated_rows')
+        return _digest('artifact', checks), target
+    dataset = proof.get('dataset_sha256')
+    return (dataset if isinstance(dataset, str) and VERSION.fullmatch(dataset) else None), None
+
+
 def _mirror_facts(db):
-    from scripts.learning_journal_hermes import has_automatic_inputs
+    from scripts.learning_journal_hermes import has_automatic_inputs, mirror_checks
 
     checked = {}
     if not has_automatic_inputs(db):
         return checked
+    criteria = mirror_checks(db)
     for row in db.execute("""
             SELECT e.seq,e.attempt,e.origin,e.status,i.source_id,i.version,i.family,i.literal,i.normalized
             FROM outcome_mirror_inputs i JOIN outcome_events e ON i.event_seq=e.seq
@@ -147,6 +168,10 @@ def _mirror_facts(db):
         fact.setdefault('event_seqs', set()).add(row['seq'])
         fact.setdefault('inputs', set()).add((row['family'], row['literal'], row['normalized']))
         fact['native_failure'] |= row['origin'] == 'artifact' and row['status'] == 'failure'
+        if row['status'] in ('failure', 'correction'):
+            fact['checked_defect'] = True
+        if row['seq'] in criteria:
+            fact['criterion'], fact['report'] = criteria[row['seq']]
     for fact in checked.values():
         identities = fact.pop('inputs')
         if len(identities) == 1:
@@ -157,7 +182,7 @@ def _mirror_facts(db):
     return checked
 
 
-def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False):
+def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False, corrections=None):
     """Late feedback may invalidate an old pass. It never grants new positive evidence."""
     from scripts.learning_journal import CLIENTS
 
@@ -170,6 +195,7 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
     retried = set()
     checked = _mirror_facts(db) if mirrors else {}
     automatic = set()
+    revisions = defaultdict(set)
     earlier = defaultdict(set)
     for row in _journal_reads(db, mirrors=mirrors):
         task, key = row['task'], _publication_key(row)
@@ -201,6 +227,8 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 if row['origin'] == 'hermes_mirror' and key not in attempts:
                     automatic.add(row['id'])
                     check = checked.get((row['id'], row['source_id'], row['version']))
+                    if check and corrections:
+                        revisions[task].update(corrections.get((row['id'], row['skill'], row['version']), ()))
                     attempts[key] = dict(name=row['skill'], version=row['version'], **(check or {
                         'family': None, 'input': None, 'verified': False, 'native_failure': False, 'verdicts': set(),
                     }))
@@ -217,7 +245,6 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 disputed.add(key)
         if key in attempts and (not links[task] or key != links[task][-1]):
             links[task].append(key)
-    revisions = defaultdict(set)
     feedback = defaultdict(set)
     for task, kind, origin, attempt, seq in db.execute("""
         SELECT a.task,e.status,a.origin,a.id,e.seq FROM outcome_events e JOIN outcome_attempts a ON a.id=e.attempt
@@ -258,6 +285,10 @@ def _reconcile_attempts(db, attempts, *, sources=None, turns=None, mirrors=False
                 current['first_attempt'] = group[0]
             if current['verdicts'] or key == group[0]:
                 current['verdicts'].update(revisions[task])
+                if revisions.get(task):
+                    # A failed check cannot certify a separate user
+                    # instruction without evidence covering that instruction.
+                    current['checked_defect'] = False
                 if feedback.get(task):
                     current.setdefault('event_seqs', set()).update(feedback[task])
     return Counter((name, version) for _, name, version in loads)
@@ -291,13 +322,18 @@ def _attempts(db, config, *, sources=None, turns=None):
             'name': name, 'version': version, 'family': row['case_key'], 'input': row['case_key'],
             'verdicts': set(), 'verified': False, 'native_failure': False,
         }
+    from scripts.learning_journal_hermes import feedback_receipt, mirror_feedback
+
+    retained = mirror_feedback(db) if sources is not None else set()
+    corrections = defaultdict(set)
     for row in db.execute("""
-        SELECT id,harness,session,turn,kind,skill,version,topic,case_id,details,excerpt
+        SELECT id,harness,session,turn,kind,skill,version,topic,case_id,details,excerpt,witness
         FROM observations WHERE kind IN ('success','failure','correction')
         ORDER BY id
         """):
         attempt = attempts.get(_key(row))
-        if not attempt or (attempt['name'], attempt['version']) != (row['skill'], row['version']):
+        matched = attempt and (attempt['name'], attempt['version']) == (row['skill'], row['version'])
+        if not matched and not (sources is not None and row['harness'] == 'hermes' and row['kind'] != 'success'):
             continue
         details = _mapping(row['details'])
         proof = native_proof(row, details)
@@ -305,15 +341,39 @@ def _attempts(db, config, *, sources=None, turns=None):
                     and bool(row['excerpt'].strip()) and not details.get('ambiguous_use'))
         if not (proof or feedback) or details.get('historical_context') or details.get('history_import'):
             continue
+        if feedback and row['kind'] != 'success' and sources is not None:
+            # A correction captured during a pause may have no outcome event.
+            # Require its own review turn, not an annotation on the check.
+            try:
+                witness = json.loads(row['witness'])
+            except (TypeError, ValueError):
+                witness = None
+            if isinstance(witness, list) and witness[:5] == [*_key(row), details['review_turn'], row['kind']]:
+                if matched:
+                    attempt['separate_feedback'] = True
+                if retained and row['harness'] == 'hermes':
+                    from scripts.learning_observations import hermes_attempts
+
+                    receipt = feedback_receipt(row, details)
+                    for k in hermes_attempts(details):
+                        if (k, receipt) in retained:
+                            corrections[k, row['skill'], row['version']].add(row['kind'])
+        if not matched:
+            continue
         attempt['verdicts'].add(row['kind'])
         attempt.setdefault('observation_ids', []).append(row['id'])
         if proof:
             attempt['family'] = ('approved_case', row['topic'], row['case_id'])
+            attempt['criterion'], attempt['report'] = artifact_checks(details)
             attempt['input'] = proof['input_hash']
             attempt['verified'] = True
+            attempt['checked_defect'] = row['kind'] in ('failure', 'correction')
             if row['kind'] == 'failure':
                 attempt['native_failure'] = True
     if 'task_checks' in tables:
+        from scripts.learning_journal import _digest
+        from scripts.learning_task_receipts import report_evidence
+
         for row in db.execute("""
             SELECT harness,session,turn,receipt FROM task_checks WHERE status='verified'
             """):
@@ -327,6 +387,10 @@ def _attempts(db, config, *, sources=None, turns=None):
             attempt['task_check'] = True
             if not attempt['verified']:
                 attempt['family'] = ('checked_task', facts['family'])
+                attempt['criterion'] = _digest('task', facts['checks'])
+                attempt['checked_defect'] = receipt.get('corrected') is True
+                if sources is not None and receipt.get('report'):
+                    attempt['report'] = report_evidence(db, _key(row), receipt)
                 attempt['literal'] = facts['input']
                 alias = facts.get('normalized_body')
                 attempt['input'] = alias if isinstance(alias, str) and alias else facts['input']
@@ -335,7 +399,7 @@ def _attempts(db, config, *, sources=None, turns=None):
     if (attempts or sources) and {'outcome_attempts', 'outcome_reads', 'outcome_events', 'outcome_tasks'} <= tables:
         from scripts.learning_journal_schema import enabled
 
-        bound = _reconcile_attempts(db, attempts, sources=sources, turns=turns,
+        bound = _reconcile_attempts(db, attempts, sources=sources, turns=turns, corrections=corrections,
                                     mirrors=sources is not None and enabled(config))
     else:
         bound = Counter()
@@ -343,6 +407,9 @@ def _attempts(db, config, *, sources=None, turns=None):
         loaded = bound
         attempts = {key: a for key, a in attempts.items()
                     if a.get('owner') and attempts[a.get('first_attempt', key)].get('owner')}
+        for a in attempts.values():
+            if a.get('separate_feedback'):
+                a['checked_defect'] = False
         checked = [a for a in attempts.values() if 'literal' in a and a['verdicts']]
         representative = input_representatives(
             ((a['version'], a['family']), a['literal'], a['input']) for a in checked)

@@ -325,7 +325,7 @@ class RepairTests(FollowupFixture):
         self.assertEqual([r['id'] for r in learning.staged_candidates(self.state, limit=None)], ['fixture'])
         self.assertEqual(tree_hash(self.skill), before)
 
-    def publication(self, *, retract=False):
+    def publication(self, *, retract=False, instruction='Always also include every invoice in the selected report.'):
         from scripts.learning_basic import review
         from tests.test_learning_basic import BasicPublicationTests
 
@@ -335,7 +335,6 @@ class RepairTests(FollowupFixture):
         self.publish()
         self.fact('owner')
         self.fact('support', teach=False)
-        instruction = 'Always also include every invoice in the selected report.'
         self.db.execute("UPDATE observations SET excerpt=? WHERE session='owner'", (instruction,))
         self.db.commit()
         self.review()

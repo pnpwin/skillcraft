@@ -55,6 +55,45 @@ class FileTaskTests(unittest.TestCase):
         self.assertIsNotNone(captured)
         return json.loads(json.dumps(captured))
 
+    def test_count_requires_an_exact_measure_and_a_single_unambiguous_reply(self):
+        snapshot = self.begin()
+        self.write('result.json', list(dict.fromkeys(r['name'] for r in FILTER_ROWS if r['status'] == 'failed')))
+        counts = {}
+        proof = files.verify(self.config, snapshot, counts=counts)
+        self.assertEqual(files.verify(self.config, snapshot), proof)
+        rule = 'Always also include the number of matching rows in the report.'
+        target = files.report_requirement(rule)
+        self.assertIsNotNone(target)
+        self.assertIsNone(files.report_requirement(rule + ' Also group by owner.'))
+        selected = sum(r['status'] == 'failed' for r in FILTER_ROWS)
+        self.assertNotEqual(selected, counts['output rows'])
+        line = f'Matching rows: {selected}'
+        self.assertEqual(files.reported_count(DISTINCT, line, counts, proof['output']), target)
+        body = (self.root / 'result.json').read_text() + '\n'
+        self.assertEqual(files.reported_count(DISTINCT, body + line, counts, sha256(body.encode()).hexdigest()), target)
+        for answer in ('', '97', 'Matching rows: 97', line + ' or 97', 'Not ' + line, line + '\n' + line,
+                       '[]\n' + line, f'Failed checks: {selected}', f'Output rows: {selected}'):
+            with self.subTest(answer=answer):
+                self.assertIsNone(files.reported_count(DISTINCT, answer, counts, proof['output']))
+        rule = 'Всегда также добавляй количество входных строк в отчёт.'
+        self.assertEqual(files.reported_count(DISTINCT, f'Входных строк: {len(FILTER_ROWS)}', counts, proof['output']),
+                         files.report_requirement(rule))
+
+    def test_preservation_requires_a_check_with_repeated_inputs_and_no_separate_obligation(self):
+        from scripts.learning_outcomes import artifact_checks
+
+        check = {'type': 'json_multiset_matches_input', 'file': 'out.json', 'input': {'file': 'in.json'}}
+        details = dict(proof={'artifacts': {'out.json': 'a' * 64}}, case={'checks': [check]})
+        rule = 'Always also preserve duplicate rows in the JSON report.'
+        self.assertIsNone(artifact_checks(details)[1])
+        target = files.report_requirement(rule)
+        self.assertIsNotNone(target)
+        self.assertEqual(artifact_checks(dict(details, repeated_rows=True))[1], target)
+        self.assertIsNone(files.report_requirement(rule + ' Explain each omission.'))
+        self.assertIsNone(files.report_requirement('Also explain each output file in the answer.'))
+        check['row_fields'] = ['name']
+        self.assertIsNone(artifact_checks(dict(details, repeated_rows=True))[1])
+
     def test_old_request_forms_with_new_topics_and_data(self):
         labels = ('ember', 'forage', 'lily', 'olive', 'birch', 'aspen')
         for index, label in enumerate(labels):

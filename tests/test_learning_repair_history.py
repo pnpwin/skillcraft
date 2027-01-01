@@ -12,6 +12,7 @@ from tests import test_learning_repairs as fixtures
 
 class RepairHistoryFixture(unittest.TestCase):
     passing_control = False
+    publication_options = {}
 
     def setUp(self):
         c = self.fixture = fixtures.RepairTests()
@@ -26,7 +27,7 @@ class RepairHistoryFixture(unittest.TestCase):
             return self.checked(session, kind, **kwargs)
 
         with patch.object(c, 'fact', side_effect=fact):
-            c.publication()
+            c.publication(**self.publication_options)
         self.config = c.config
         self.known = json.loads(self.db.execute("SELECT record FROM learning_problems").fetchone()[0])
         self.assertEqual(self.known['state'], 'confirmed')
@@ -663,7 +664,91 @@ class RepairInputTests(RepairHistoryFixture):
         self.assertEqual(revised['state'], 'confirmed')
 
 
+class ReportRepairTests(RepairHistoryFixture):
+    publication_options = {'instruction': 'Always also include the number of input rows in the report.'}
+
+    def report(self, answer):
+        from scripts.learning_task_receipts import report_evidence
+
+        self.checked('later')
+        self.db.execute("UPDATE observed_turns SET answer=? WHERE session='later'", (answer,))
+        self.db.execute("UPDATE messages SET excerpt=? WHERE session='later' AND role='assistant'", (answer,))
+        receipt = json.loads(self.db.execute("SELECT receipt FROM task_checks WHERE session='later'").fetchone()[0])
+        receipt['result']['output'] = 'f' * 64
+        report_evidence(self.db, ('codex', 'later', 'first'), receipt, counts={'input rows': 3, 'output rows': 3})
+        self.db.execute("UPDATE task_checks SET receipt=? WHERE session='later'", (json.dumps(receipt),))
+        self.db.commit()
+
+    def test_equal_number_for_a_different_measure_cannot_verify_a_repair(self):
+        self.report('Output rows: 3')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_valid_count_on_a_replaced_check_cannot_prove_the_previous_requirement(self):
+        self.db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.result.checks[0]','other file') "
+                        "WHERE session IN ('owner','support')")
+        self.db.commit()
+        self.report('Input rows: 3')
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_lost_lesson_rule_cannot_turn_a_file_only_check_into_a_repair(self):
+        self.checked('later')
+        self.repair('awaiting_use', write=True)
+        self.db.execute("UPDATE learning_lessons SET lesson=json_remove(lesson,'$.rule')")
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+        self.db.execute("UPDATE learning_lessons SET lesson=json_set(lesson,'$.rule','Use new formatting.')")
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+
+    def test_recheck_reply_and_publication_without_reusing_an_old_success(self):
+        self.report('Input rows: 3')
+        result = self.repair('observed', write=True)
+        self.assertEqual(result['incremental_benefit'], 'not_established')
+        self.assertNotIn('Input rows', json.dumps(result))
+        candidate = json.loads(self.candidate.read_text())
+        write_json(self.candidate, dict(candidate, basic_checks={}))
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+        write_json(self.candidate, candidate)
+        self.repair('observed', write=True)
+        self.db.execute("UPDATE observed_turns SET answer='Input rows: 4' WHERE session='later'")
+        self.db.execute("UPDATE messages SET excerpt='Input rows: 4' WHERE session='later' AND role='assistant'")
+        self.assertEqual(self.repair('awaiting_use', write=True)['evidence'], [])
+
+
 class RepairHistoryTests(RepairHistoryFixture):
+    def test_retrying_a_command_does_not_check_the_users_separate_correction(self):
+        self.checked('new')
+        pair = ('codex', 'owner', 'review')
+        learning.observe(self.fixture.project, *pair, 'user', 'Fix the missing invoice in the answer.', [],
+                         target_turn='first', defer_feedback=True)
+        learning.observe(self.fixture.project, *pair, 'assistant', 'I received the correction.', [],
+                         capture_facts={'journal': {'client': 'codex_cli', 'reads': {}}})
+        self.assertTrue(self.db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_weaker_check_in_the_same_family_cannot_verify_the_repair(self):
+        self.checked('new')
+        self.repair('observed')
+        self.db.execute("UPDATE task_checks SET receipt=json_set(receipt,'$.result.checks[0]','exists') "
+                        "WHERE session='new'")
+        self.assertEqual(self.repair('awaiting_use')['evidence'], [])
+
+    def test_a_passing_file_check_that_missed_the_correction_still_needs_proof(self):
+        from scripts import learning_problem_report
+
+        self.checked('new')
+        self.repair('observed', write=True)
+        self.db.execute("UPDATE task_checks SET receipt=json_remove(receipt,'$.corrected') WHERE session='owner'")
+        pending = self.repair('awaiting_use', write=True)
+        self.assertEqual(pending['evidence'], [])
+        history = learning_problems.status(self.db, self.config)
+        summary = learning_problem_report.summary(self.db, self.config, history)
+        self.assertIn('repair_result_unverified', [w['reason'] for w in summary['waiting']])
+        self.assertIn('did not verify the repaired requirement', learning_problem_report.html(summary))
+        self.assertFalse(self.fixture.pending())
+        self.db.commit()
+        self.checked('later', 'correction')
+        outcome, = self.repair('recurring', write=True)['evidence']
+        self.assertEqual(outcome['outcome'], 'correction')
+
     def test_receipt_without_use_remains_pending_and_read_only(self):
         before = self.db.total_changes
         repair = self.repair('awaiting_use')

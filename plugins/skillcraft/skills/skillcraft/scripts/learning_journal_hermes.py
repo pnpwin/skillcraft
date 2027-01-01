@@ -155,7 +155,8 @@ def _individual(event):
 
 def _input_receipt(hermes, event, read):
     """Match the original checked turn, not an output, message stub or session name."""
-    from scripts.learning_outcomes import _mapping, native_proof, task_input, verified_receipt
+    from scripts.learning_outcomes import _mapping, artifact_checks, native_proof, task_input, verified_receipt
+    from scripts.learning_task_receipts import report_evidence
 
     if not read:
         return None
@@ -172,14 +173,19 @@ def _input_receipt(hermes, event, read):
         if not proof or not proof['input_hash'] or details.get('history_import') or details.get('historical_context'):
             return None
         identity = _digest(proof['input_hash'])
-        return source, version, _digest('approved_case', row['topic'], row['case_id']), identity, identity
+        inputs = source, version, _digest('approved_case', row['topic'], row['case_id']), identity, identity
+        return inputs, (*artifact_checks(details), None)
 
     row = hermes.execute("""SELECT receipt FROM task_checks WHERE harness='hermes'
                             AND session=? AND turn=? AND status='verified'""", key).fetchone()
     receipt = _mapping(row[0]) if row else {}
     if (verified_receipt(receipt, {skill: version}) and event['event_id'] == _digest('task_check', receipt['writer'])
             and event['status'] == ('correction' if receipt.get('corrected') else 'success')):
-        return source, version, *task_input(receipt['result'])
+        report = None
+        if receipt.get('report') and event['artifact'] == receipt['result'].get('output'):
+            report = _hash(report_evidence(hermes, ('hermes', *key), receipt))
+        inputs = source, version, *task_input(receipt['result'])
+        return inputs, (_digest('task', receipt['result']['checks']), report, receipt['report']['check'] if report else None)
     return None
 
 
@@ -203,6 +209,40 @@ def _save_inputs(db, inputs):
                OR automatic < excluded.automatic)""", inputs)
 
 
+def mirror_checks(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_checks'").fetchone():
+        return {}
+    return {seq: (criterion, _hash(report)) for seq, criterion, report in db.execute(
+        'SELECT event_seq,criterion,report FROM outcome_mirror_checks') if _hash(criterion)}
+
+
+def _sync_checks(db, checks, *, automatic=False):
+    """Keep older positional input writers compatible. Only automatic sync can grant proof."""
+    if not checks:
+        return
+    if automatic:
+        db.execute("""CREATE TABLE IF NOT EXISTS outcome_mirror_checks(
+            event_seq INTEGER PRIMARY KEY, criterion TEXT NOT NULL, report TEXT, receipt TEXT)""")
+        for action in ('DELETE', 'UPDATE'):
+            db.execute(f"""CREATE TRIGGER IF NOT EXISTS outcome_check_on_{action} AFTER {action} ON outcome_mirror_inputs
+                BEGIN DELETE FROM outcome_mirror_checks WHERE event_seq=OLD.event_seq; END""")
+    elif not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_checks'").fetchone():
+        return
+    if not automatic:
+        db.executemany("""UPDATE outcome_mirror_checks SET report=NULL,receipt=NULL
+            WHERE criterion=? AND report IS NOT NULL AND (report,receipt) IS NOT (?,?) AND event_seq IN
+                (SELECT seq FROM outcome_events WHERE attempt=? AND event_id=? AND kind='verdict')""", checks)
+    db.executemany("""DELETE FROM outcome_mirror_checks WHERE criterion IS NOT ? AND event_seq IN
+        (SELECT seq FROM outcome_events WHERE attempt=? AND event_id=? AND kind='verdict')""",
+                   ((c, attempt, event) for c, _, _, attempt, event in checks))
+    if automatic:
+        db.executemany("""INSERT INTO outcome_mirror_checks
+            SELECT e.seq,?,?,? FROM outcome_events e JOIN outcome_mirror_inputs i ON i.event_seq=e.seq
+            WHERE e.attempt=? AND e.event_id=? AND e.kind='verdict' AND i.automatic=1
+            ON CONFLICT(event_seq) DO UPDATE SET report=excluded.report, receipt=excluded.receipt
+            WHERE (report,receipt) IS NOT (excluded.report,excluded.receipt)""", (c for c in checks if c[0]))
+
+
 def has_automatic_inputs(db):
     return any(row[1] == 'automatic' for row in db.execute('PRAGMA table_info(outcome_mirror_inputs)'))
 
@@ -219,6 +259,7 @@ def mirror_inputs(db, focus):
 
 def _expire_verdicts(db, hermes, source, target, attempt):
     identities = mirror_inputs(db, attempt)
+    checks = []
     for row in db.execute("SELECT * FROM outcome_events WHERE attempt=? AND kind='verdict'", (attempt,)).fetchall():
         event = hermes.execute("""
             SELECT e.*,a.reason,u.session AS native_session,u.turn AS native_turn,v.bindings
@@ -232,9 +273,11 @@ def _expire_verdicts(db, hermes, source, target, attempt):
         if event:
             read = _bound_read(_approved_reads(hermes, attempt, source, target), event)
             identity = _input_receipt(hermes, event, read)
-            if identity and identities.get(row['seq'], identity) == identity:
+            if identity and identities.get(row['seq'], identity[0]) == identity[0]:
+                checks.append((*identity[1], attempt, row['event_id']))
                 continue
         db.execute("DELETE FROM outcome_events WHERE seq=?", (row['seq'],))
+    _sync_checks(db, checks)
 
 
 def _copy_event(db, event, messages, retained):
@@ -270,6 +313,55 @@ def _copy_event(db, event, messages, retained):
                completed=int(event['completed'] == 1), retry_of=_hash(event['retry_of']))
 
 
+def feedback_receipt(row, details):
+    """Match the native review on both sides, independent of the import suffix."""
+    return _digest(row['session'], row['turn'], details['review_turn'], row['kind'], row['skill'], row['version'],
+                   row['excerpt'], details.get('prompt'), details.get('answer'))
+
+
+def mirror_feedback(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='outcome_mirror_feedback'").fetchone():
+        return set()
+    return {tuple(row) for row in db.execute('SELECT attempt,receipt FROM outcome_mirror_feedback')}
+
+
+def _sync_feedback(db, hermes, attempts, session, *, automatic=False):
+    """A retained correction can outlive its source. Refresh only the verdict link."""
+    from scripts.learning_outcomes import _mapping
+
+    if not attempts:
+        return
+    prior = {pair for pair in mirror_feedback(db) if pair[0] in attempts}
+    if not automatic and not prior:
+        return
+    present = set()
+    if hermes.execute("SELECT 1 FROM sqlite_master WHERE name='observations'").fetchone():
+        for row in hermes.execute("""
+                SELECT a.id AS attempt,o.* FROM observations o
+                JOIN messages m USING(harness,session,turn)
+                JOIN outcome_attempts a ON a.answer_seq=m.seq
+                JOIN messages r ON r.harness=o.harness AND r.session=o.session AND r.role='user'
+                    AND r.turn=CASE WHEN json_valid(o.details) THEN json_extract(o.details,'$.review_turn') END
+                WHERE o.harness='hermes' AND o.kind IN ('failure','correction') AND o.skill IS NOT NULL
+                  AND (? IS NULL OR o.session=?) AND r.turn!=o.turn AND a.origin='live'
+                  AND EXISTS (SELECT 1 FROM outcome_reads b WHERE b.attempt=a.id AND b.skill=o.skill
+                      AND b.version=o.version AND b.basis IN ('bound','snapshot'))
+                  AND NOT EXISTS (SELECT 1 FROM outcome_events e WHERE e.attempt=a.id AND e.kind='verdict'
+                      AND e.origin='feedback' AND e.review_seq=r.seq)""", (session, session)):
+            details = _mapping(row['details'])
+            if (row['attempt'] in attempts and not details.get('ambiguous_use')
+                    and not details.get('history_import') and not details.get('historical_context')):
+                present.add((row['attempt'], feedback_receipt(row, details)))
+    if prior - present:
+        db.executemany("DELETE FROM outcome_mirror_feedback WHERE attempt=? AND receipt=?", prior - present)
+    if automatic and present - prior:
+        db.execute("""CREATE TABLE IF NOT EXISTS outcome_mirror_feedback(
+            attempt TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(attempt,receipt))""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS outcome_feedback_removed AFTER DELETE ON outcome_attempts
+            BEGIN DELETE FROM outcome_mirror_feedback WHERE attempt=OLD.id; END""")
+        db.executemany("INSERT INTO outcome_mirror_feedback VALUES(?,?)", present - prior)
+
+
 def mirror(db, hermes, source, target, session, destination):
     """No new messages, bindings, scheduling, or publication evidence on this path."""
     if not installed(db):
@@ -295,6 +387,7 @@ def mirror(db, hermes, source, target, session, destination):
         # receipts. Compare only the keys already held by this destination.
         mirror_timing(db, hermes, previous, expire_only=True)
         mirror_assessments(db, hermes, source, previous, expire_only=True)
+        _sync_feedback(db, hermes, previous, session)
         for attempt in previous:
             if not hermes.execute("SELECT 1 FROM outcome_attempts WHERE id=? AND origin='live' "
                                   "AND state='completed'", (attempt,)).fetchone():
@@ -303,7 +396,7 @@ def mirror(db, hermes, source, target, session, destination):
             _expire_verdicts(db, hermes, source, target, attempt)
         return
     copied, messages, retained = set(), {}, set()
-    bound, inputs = {}, []
+    bound, inputs, checks = {}, [], []
     pairs = hermes.execute("""
         SELECT a.*,t.native_id,t.session_id,u.session,u.turn,v.bindings
         FROM outcome_attempts a JOIN outcome_tasks t ON t.id=a.task
@@ -367,10 +460,13 @@ def mirror(db, hermes, source, target, session, destination):
                               AND (origin!=? OR status!=? OR artifact IS NOT ?)""",
                            (event['attempt'], event['event_id'], event['origin'], event['status'],
                             _hash(event['artifact'])))
-                inputs.append((*identity, int(bool(destination)), event['attempt'], event['event_id']))
+                inputs.append((*identity[0], int(bool(destination)), event['attempt'], event['event_id']))
+                checks.append((*identity[1], event['attempt'], event['event_id']))
             _copy_event(db, event, messages, retained)
     if inputs:
         _save_inputs(db, inputs)
+        _sync_checks(db, checks, automatic=bool(destination))
+    _sync_feedback(db, hermes, copied, session, automatic=bool(destination))
     # A later import reflects removal of a source attempt or its proof. A
     # manual import has no shared message rows to supply a deletion trigger.
     db.executemany("DELETE FROM outcome_attempts WHERE id=? AND origin='hermes_mirror'",
