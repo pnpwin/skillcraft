@@ -583,6 +583,8 @@ No enrolled setting needs to change to keep comparisons off.
 
 The [choice report](continuous-outcomes.md#choosing-an-outcome) uses the
 same permission and the existing results. Reading it makes no model calls.
+To check independence it can reread selected requests in their approved
+Hermes profiles. Unverifiable inputs prevent a recommendation.
 It cannot change the skill or authorize a rollback.
 
 ### Optional benefit judge

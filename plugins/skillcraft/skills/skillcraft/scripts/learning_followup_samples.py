@@ -11,6 +11,12 @@ from scripts.learning_journal import _digest, _metadata
 from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, observation_kind
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped, WorkerInspection
 
+_TRANSFORM = re.compile(
+    r'\b(?:sort|format|convert|rewrite|categorize|classify|group|count|list|extract|summarize|translate|'
+    r'compute|calculate|total|normalize|reorder|return|render|transform|arrange|'
+    r'отсортируй|упорядочь|преобразуй|переведи|сгруппируй|посчитай|подсчитай|'
+    r'перепиши|выдели|извлеки|оформи|отформатируй|верни|классифицируй)\b', re.I)
+
 
 def _exists(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
@@ -56,11 +62,7 @@ def _standalone(prompt):
             r'\b\w+\.[a-z]+\b|\b(?:chat|conversation|discussion|dialogue|message|reply|session|last|'
             r'чат\w*|разговор\w*|бесед\w*|диалог\w*|сообщени\w*|прошл\w*|последн\w*)\b', instruction, re.I)):
         return False
-    return (re.search(
-        r'\b(?:sort|format|convert|rewrite|categorize|classify|group|count|list|extract|summarize|translate|'
-        r'compute|calculate|total|normalize|reorder|return|render|transform|arrange|'
-        r'отсортируй|упорядочь|преобразуй|переведи|сгруппируй|посчитай|подсчитай|'
-        r'перепиши|выдели|извлеки|оформи|отформатируй|верни|классифицируй)\b', instruction, re.I)
+    return (_TRANSFORM.search(instruction)
         and not re.search(
             r'\b(?:send|post|publish|upload|email|call|execute|deploy|run|update|delete|save|open|'
             r'file|attachment|previous|earlier|above|website|database|'
@@ -213,7 +215,178 @@ def _request(db, config, sample, row, held):
     return row['prompt']
 
 
-def request(db, config, sample, held=None):
+# Strip conversational framing only. An instruction before a verb, a
+# closing sentence or punctuation inside the supplied text can be data.
+_INTRO = re.compile(
+    r'^(?:(?:hi|hello|hey|please|kindly|now|also|just|quickly|(?:can|could|would) you|'
+    r'привет|здравствуйте|пожалуйста|также|теперь|прошу|будь добр)[,!\s]+)+', re.I)
+_ANSWER_WRAPPER = re.compile(
+    r'(?:(?:return|render|format)\s+(?:(?:the|an?|this|following)\s+)*(?:answer|response|result|output)'
+    r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'
+    r'(?:do|perform)\s+the following (?:sort|task)|'
+    r'(?:верни|оформи)\s+(?:ответ|результат)(?:\s+(?:на|для|этот|запрос|вопрос|задачу))*)\b', re.I)
+_SORT = re.compile(r'(?:sort|reorder|arrange|отсортируй|упорядочь)\b', re.I)
+# A comma in a sentence is not evidence that the sentence is a list.
+_TEXT_INPUT = re.compile(
+    r'\b(?:text|prose|sentences?|paragraphs?|passages?|phrases?|strings?|literal|verbatim|'
+    r'(?:words|letters|characters|tokens|lines)\s+(?:in|of|from|within)|'
+    r'текст\w*|предложени\w*|абзац\w*|фраз\w*|буквально|дословно|(?:слова|буквы|символы|строки)\s+(?:в|из))\b', re.I)
+_QUOTES = dict(zip("«“‘\"'`", "»”’\"'`"))
+_CLOSING = re.compile(
+    r'(?<=[\w.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
+    r'(?:much\s+)?appreciated|cheers|please(?: help)?|all good|take care|'
+    r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z', re.I)
+
+
+def _quoted(text):
+    """Recognize a closing outside a pair of quotes, preserving everything inside."""
+    value = _CLOSING.sub('', text).rstrip(' .!?')
+    if len(value) > 1 and _QUOTES.get(value[0]) == value[-1]:
+        return value
+
+
+def _sort_data(data):
+    items = _CLOSING.sub('', data)
+    numbers = items.rstrip('.!?')
+    # Only numeric lists have unambiguous interchangeable separators.
+    if re.fullmatch(r'[\d.,;+\s-]+', numbers):
+        return tuple(re.split(r'[,;\s]+', numbers))
+    if ',' not in items and ';' not in items:
+        return data
+    # In a last item like "no thanks", the last word is data. Without
+    # a sentence boundary, only remove a separate exclamation.
+    if items != data and items[-1].isalpha():
+        closing = data[len(items):].strip()
+        if not (closing[0].isupper() and closing.endswith('!')):
+            return data
+    return items.removesuffix('.')
+
+
+# Only the delimiter outside a quoted selector starts the data. A field
+# name can include spaces, escaped quotes or a colon (e.g. "urn:key").
+_EXTRACT_TOKEN = re.compile(
+    r'"(?:[^"\\\n]++|\\.)*+"|'
+    + '|'.join(f'{left}[^{right}\\n]*{right}' for left, right in _QUOTES.items() if left != '"')
+    + r'|[:\n]|[^\s:]+')
+
+
+def _json_request(task):
+    """Recognize only a simple value request or a named top-level field."""
+    from scripts.learning_history_patterns import JSON_STRING
+
+    words = []
+    for token in _EXTRACT_TOKEN.finditer(task):
+        if token[0] in (':', '\n'):
+            instruction, data = ' '.join(words), task[token.end():]
+            break
+        words.append(token[0])
+    else:
+        return None
+    request = re.fullmatch(
+        r'(?:extract|извлеки|выдели) (?:the )?(?:json (.+)|(.+) (?:from|as|из) '
+        r'(?:(?:the|the following|this|этого|следующего) )?json(?: object| array)?)', instruction, re.I)
+    if not request:
+        return None
+    target = request[1] or request[2]
+    field = re.fullmatch(r'(?:keys and values|fields?|keys?|values?|поле|поля|ключи?|значени[ея])'
+                         r'(?: (?:of )?(.+))?', target, re.I)
+    name = field[1] if field else target
+    try:
+        document = json.loads(data)
+        # Match the entire selector against a real key. Names can themselves
+        # be words like "literal". Extra requirements keep the input verbatim.
+        if name is not None:
+            if name.startswith('"'):
+                name = json.loads(name)
+            elif len(name) > 1 and _QUOTES.get(name[0]) == name[-1]:
+                name = name[1:-1]
+            elif not re.fullmatch(r'[\w.-]+', name):
+                return None
+            if not isinstance(document, dict) or name not in document:
+                return None
+        # Keep boundaries, repeated keys, ordering and the exact spelling of numbers.
+        tokens = tuple(json.loads(f'"{token}"') if i % 2 else ''.join(token.split())
+                       for i, token in enumerate(JSON_STRING.split(data)))
+        return instruction, tokens
+    except (ValueError, RecursionError):
+        return None
+
+
+def _request_key(text):
+    """Compare complete requests. Unwrap only an explicit request for the answer."""
+    task = _INTRO.sub('', text.strip())
+    while wrapper := _ANSWER_WRAPPER.match(task):
+        value = task[wrapper.end():].lstrip(" \t\r\n:")
+        inner = _quoted(value)
+        nested = _INTRO.sub('', inner[1:-1].strip() if inner else value)
+        if not _standalone(nested):
+            break
+        task = nested
+    parts = re.split(r'[:\n]', task, maxsplit=1)
+    if len(parts) != 2:
+        return None
+    # Preserve the payload verbatim by default. Even the space after a
+    # colon can be the character the user asked the worker to count.
+    instruction, data = parts
+    operation = _TRANSFORM.search(instruction)
+    if operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
+        data = _sort_data(data.strip())
+    elif operation and operation[0].lower() in ('translate', 'переведи'):
+        data = _quoted(data.strip()) or data
+    elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели'):
+        instruction, data = _json_request(task) or (instruction, data)
+    # A courtesy can change the capitalization of an opening verb or
+    # preposition. Preserve literal arguments, including those before the verb.
+    if operation and not operation.start():
+        instruction = operation[0].lower() + instruction[operation.end():]
+    else:
+        instruction = re.sub(r'^(?:in|by|в|по)\b', lambda m: m[0].lower(), instruction, flags=re.I)
+    return instruction, data
+
+
+def independent_requests(db, config, attempts, *, candidate=None):
+    """Recheck the original input of each trial, including receipts from older workers."""
+    from scripts.learning_followup_hermes import mirrored_prompts
+
+    if not attempts:
+        return True
+    records = db.execute("""
+        SELECT s.attempt,s.prompt_key,s.profile_stamp,s.dialogue_hash,t.profile_id,t.harness,
+               u.excerpt AS prompt,v.excerpt AS answer,m.owner FROM followup_samples s
+        JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
+        LEFT JOIN messages u ON u.seq=a.user_seq AND u.role='user'
+        LEFT JOIN messages v ON v.seq=a.answer_seq AND v.role='assistant'
+        LEFT JOIN outcome_mirrors m USING(scope_id,profile_id)
+        WHERE s.attempt IN (SELECT value FROM json_each(?))""", (json.dumps(attempts),)).fetchall()
+    if len(records) != len(attempts):
+        return False
+    checks = []
+    originals = mirrored_prompts(db, config, records, checks)
+    seen = {_request_key(candidate)} if candidate is not None else set()
+    if None in seen:
+        return False
+    for row in records:
+        if row['harness'] == 'hermes':
+            text = originals.get(row['attempt'])
+        else:
+            text = row['prompt']
+            if not text or not row['answer'] or _digest(text, row['answer']) != row['dialogue_hash']:
+                return False
+        if not text or learning.prompt_key(text) != row['prompt_key']:
+            return False
+        key = _request_key(text)
+        if key is None or key in seen:
+            return False
+        # Admission checks only the incoming request. Reporting checks every pair.
+        if candidate is None:
+            seen.add(key)
+    # A previous profile can change during the read of a later profile.
+    for check in checks:
+        check()
+    return True
+
+
+def request(db, config, sample, held=None, *, rejected=()):
     """Rebuild from the approved original. Never reconstruct from mirrored message stubs."""
     from scripts.learning_followup_hermes import independent_of_mirrors, original_request
 
@@ -222,7 +395,18 @@ def request(db, config, sample, held=None):
         text = original_request(db, config, sample, held)
     else:
         text = _request(db, config, sample, _turn(db, sample['attempt']), held)
-    if text and learning.prompt_key(text) == sample['prompt_key'] and independent_of_mirrors(db, config, sample):
+    if not text or learning.prompt_key(text) != sample['prompt_key']:
+        return None
+    # A delayed answer can belong to a prompt that predates a completed comparison.
+    # Earlier provisional entries count only if they survived this selection pass.
+    previous = [r[0] for r in db.execute("""
+        SELECT s.attempt FROM followup_samples s JOIN outcome_attempts a ON s.attempt=a.id
+        WHERE s.grant_id=? AND s.source_id=? AND s.publication_id=?
+          AND (s.status='consumed' OR (s.status IN ('reserved','ready') AND a.user_seq<?))""",
+        (sample['grant_id'], sample['source_id'], sample['publication_id'], sample['user_seq']))
+        if r[0] not in rejected]
+    if (independent_requests(db, config, previous, candidate=text)
+            and independent_of_mirrors(db, config, sample)):
         return text
     return None
 
@@ -245,6 +429,7 @@ def _decisions(reader, config, identity):
     held = _protected_examples(config, reader)
     updates = []
     selected = set()
+    rejected = set()
     for sample in samples:
         reader.check()
         # A burst before the first worker pass must not consume every later
@@ -252,11 +437,13 @@ def _decisions(reader, config, identity):
         key = sample['source_id'], sample['client'], sample['profile_id']
         if key in selected:
             status, reason = 'excluded', 'already_selected'
-        elif request(reader, config, sample, held):
+        elif request(reader, config, sample, held, rejected=rejected):
             selected.add(key)
             status, reason = 'ready', None
         else:
             status, reason = 'excluded', 'unavailable_or_protected'
+        if status == 'excluded':
+            rejected.add(sample['attempt'])
         if status != sample['status']:
             updates.append((status, reason, sample))
     return updates

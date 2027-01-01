@@ -305,6 +305,22 @@ class SampleTests(SampleFixture):
         self.send('new', 'Sort the following fruit: peach, pear, apple.', answer='apple, peach, pear')
         self.assertEqual(self.assess().get('ready'), 1)
 
+    def test_rejected_reservation_does_not_hide_an_independent_task_in_the_same_batch(self):
+        self.open_window()
+        self.send('edited')
+        self.send('other', 'Sort these colors: white, red.', answer='red, white')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Other task' WHERE role='user' AND session='edited'")
+        report = self.assess()
+        self.assertEqual(report['ready'], 1)
+        self.assertEqual(report['exclusions'], {'unavailable_or_protected': 1})
+
+    def test_quoted_request_inside_another_instruction_is_not_independent(self):
+        self.open_window()
+        self.send('original')
+        self.send('copy', f'Return the answer to this request: “{REQUEST}”', client='opencode')
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_tampered_or_stale_inputs_never_become_ready(self):
         self.open_window()
         self.send('changed')
@@ -682,6 +698,28 @@ class ProfileSampleTests(SampleFixture):
         self.enroll()
         self.sync(profile)
         self.assertEqual(self.assess()['ready'], 0)
+
+    def test_cross_profile_prompt_copy_is_not_a_second_trial(self):
+        first, second = self.enroll(), self.enroll('second')
+        self.open_window()
+        for profile, prefix in ((first, 'Please '), (second, 'Kindly ')):
+            self.send('same', prefix + REQUEST, client='hermes', profile=profile)
+            self.sync(profile)
+        report = self.assess()
+        self.assertEqual(report['ready'], 1)
+        self.assertEqual(sum(report['exclusions'].values()), 1)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT count(excerpt) FROM messages').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM outcome_attempts').fetchone()[0], 2)
+
+    def test_wrapped_prompt_across_clients_is_kept_out_of_training_and_replay(self):
+        self.open_window()
+        self.send('a', client='opencode')
+        self.send('b', 'Please ' + REQUEST + ' Thanks!', client='codex_desktop')
+        self.send('c', 'Sort these invoice labels and return one line: willow, ash, beech.', answer=ANSWER)
+        self.assertEqual(self.assess()['ready'], 2)
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(len(self.entered(assessment=True)), 3)
 
     def test_profile_collision_and_return_to_regular_reflect(self):
         from scripts.learning_profile import profile_context, profile_policy

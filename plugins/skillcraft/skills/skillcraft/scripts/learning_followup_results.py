@@ -125,7 +125,7 @@ def _mapping(raw):
     return value if isinstance(value, dict) else {}
 
 
-def status(db, identity, active):
+def status(db, identity, active, config):
     result = {'calls_24h': 0, 'input_bytes_24h': 0, 'controlled_comparison': 'not_measured',
               'matched_tasks': 0, 'states': {}, 'comparisons': [], 'decisions': []}
     if not _exists(db, 'followup_runs'):
@@ -165,7 +165,7 @@ def status(db, identity, active):
                      states=dict(Counter(r['state'] for r in rows)),
                      usage={arm: _resources(values) for arm, values in resources.items()})
         result['comparisons'].append(group)
-    result['decisions'] = decisions(db, identity, groups, active)
+    result['decisions'] = decisions(db, identity, groups, active, config)
     if result['matched_tasks']:
         result['controlled_comparison'] = 'measured'
     return result

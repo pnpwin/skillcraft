@@ -179,6 +179,306 @@ class ChoiceTests(ReplayFixture):
             db.execute("UPDATE followup_samples SET prompt_key=(SELECT min(prompt_key) FROM followup_samples)")
         self.choice('abstain', 'dependent_inputs')
 
+    def check_inputs(self, prompts, *, copies=False, answer='Completed'):
+        """One synthetic budget window per arrival. Check the cumulative cost after every task."""
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prompt in enumerate(prompts):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prompt, answer=answer)
+                report = self.scheduled()
+                expected = 1 if copies else i + 1
+                self.assertEqual(report['matched_tasks'], expected, prompt)
+                self.assertEqual(len(self.calls), 4 * expected, prompt)
+        return report
+
+    def test_wrapped_requests_do_not_earn_extra_wins_or_spend_calls(self):
+        prefixes = ('Please ', 'Now ', '', 'Please just ', 'Также ', 'Kindly ', 'Also ')
+        report = self.check_inputs([p + 'Sort these values: 42, 16, 8.' for p in prefixes],
+                                   copies=True, answer='8, 16, 42')
+        self.assertEqual(sum(report['exclusions'].values()), 6)
+        self.assertEqual(self.choice('abstain', 'insufficient_evidence')['groups'][0]['weakest_wins'], 1)
+        self.assertEqual(self.entered(), [])
+
+    def test_wrappers_and_trailing_comments_are_not_new_inputs(self):
+        request = 'Sort numbers: 3, 1, 2'
+        texts = [f"Format the answer to this request: '{request}'",
+                 f'Return the answer to: “{request}”', f'Return the answer to: {request}. Thanks!',
+                 request + '. Thank you!', request + '. Much appreciated!']
+        self.check_inputs(texts, copies=True, answer='1, 2, 3')
+
+    def test_two_different_comments_cannot_supply_a_second_win(self):
+        self.check_inputs(['Sort these values: 42, 16, 8. Thanks!', 'Sort these values: 42, 16, 8. Much appreciated!'],
+                          copies=True, answer='8, 16, 42')
+
+    def test_punctuation_in_the_data_can_change_the_task(self):
+        self.check_inputs(['Sort values: -42, 16, 8.', 'Please sort values: 42, 16, 8.',
+                           'Sort values: 8.5, 16, 42.', 'Kindly sort values: 8, 5, 16, 42.',
+                           'Sort a list. Use these values: 2, 3.', 'Sort a list. Use these values: 2, 4.'])
+
+    def test_one_unavailable_original_has_no_bound(self):
+        self.series(['+--'])
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt=NULL WHERE role='user'")
+        group, = self.choice('abstain', 'dependent_inputs')['groups']
+        self.assertNotIn('error_bound', group)
+        self.assertEqual(self.status()['matched_tasks'], 1)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_same_word_key_does_not_replace_the_original_data(self):
+        self.series(['+--', '+--'])
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Sort these values: -500, 11, 165.' "
+                       "WHERE role='user' AND session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(len(self.calls), 8)
+
+    def test_status_rechecks_earlier_profile_after_reading_another(self):
+        from scripts import learning_followup_hermes as hermes
+        from tests.test_learning_followup_samples import ProfileSampleTests
+
+        self.rules['harnesses'] = {'hermes': {'model': 'synthetic:test'}}
+        self.enable()
+        profiles = [ProfileSampleTests.enroll(self, name) for name in ('first', 'second')]
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, profile in enumerate(profiles):
+                clock.time.return_value += 90000
+                self.send('same', f'Sort these values: {42 + i}, 8.', answer=f'8, {42 + i}',
+                          client='hermes', profile=profile)
+                ProfileSampleTests.sync(self, profile)
+                self.scheduled()
+        self.choice('abstain', 'insufficient_evidence')
+        stamp, seen = hermes._stamp, []
+
+        def withdraw(scope, config):
+            seen.append(scope['task_profile'])
+            if len(set(seen)) == 2 and seen[-1] == seen[0]:
+                return None
+            return stamp(scope, config)
+
+        with patch.object(hermes, '_stamp', side_effect=withdraw):
+            self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(set(seen), set(profiles))
+        self.assertEqual(len(self.calls), 8)
+
+    def test_shared_sentence_or_json_field_is_not_a_complete_copy(self):
+        self.check_inputs(['Translate: Hello. Today is Friday.', 'Translate: Hello. Today is Monday.',
+                           'Sort these items: 1. Apple 2. Book', 'Sort these items: 1. Orange 2. Book',
+                           'Count fields: {"a":1, "list":[3,4]}', 'Count fields: {"a":2, "list":[3,4]}'])
+
+    def test_one_text_task_with_different_closings_cannot_choose_a_winner(self):
+        endings = ('Thanks!', 'Much appreciated!', 'Cheers!', 'Please help!', 'All good!', 'Many thanks!', 'Take care!')
+        self.check_inputs(['Sort fruits: pear, apple. ' + s for s in endings], copies=True, answer='apple, pear')
+        self.assertEqual(self.choice('abstain', 'insufficient_evidence')['complete_tasks'], 1)
+
+    def test_wrapper_does_not_need_an_extra_colon_before_a_quoted_task(self):
+        self.check_inputs(['Sort numbers: 3, 1, 2', 'Return the answer to “Sort numbers: 3, 1, 2”',
+                           'Please return the answer to this task: “Sort numbers: 3, 1, 2”',
+                           'Please do the following sort: "Sort numbers: 3, 1, 2." Thanks.'],
+                          copies=True, answer='1, 2, 3')
+
+    def test_literal_text_and_word_counts_keep_their_data(self):
+        self.check_inputs(['Count question marks: Are you coming?', 'Please count question marks: Are you coming.',
+                           'Count words: Hello.', 'Count words: Hello. Please help!',
+                           'Count values > 5: 1, 5, 6, 8', 'Please count values < 5: 1, 5, 6, 8',
+                           'Sort the words in this text: Hello.', 'Please sort the words in this text: Hello. Please help!',
+                           'Count commas: first second', 'Please count commas: first, second',
+                           'Return the exact text: Title', 'Please return the exact text: TITLE',
+                           'Return the exact text: Hello. Thanks!', 'Please return the exact text: Hello. Cheers!'])
+
+    def test_returning_a_task_is_different_from_answering_it(self):
+        self.check_inputs(['Sort numbers: 3, 1, 2', 'Return the task: Sort numbers: 3, 1, 2',
+                           'Please return this task: “Sort numbers: 3, 1, 2”'])
+
+    def test_qualifier_before_the_action_changes_the_task(self):
+        self.check_inputs(['В порядке возрастания отсортируй: 3, 1, 2', 'В порядке убывания отсортируй: 3, 1, 2',
+                           'In descending order, sort numbers: 3, 1, 2', 'In ascending order, sort numbers: 3, 1, 2'])
+
+    def test_quoted_request_can_itself_start_with_a_courtesy(self):
+        self.check_inputs(['Please sort numbers: 3, 1, 2', 'Return the answer to “Please sort numbers: 3, 1, 2”',
+                           'Hello, please sort numbers: 3, 1, 2!',
+                           'Format the answer to this request: “Kindly sort numbers: 3, 1, 2”',
+                           'Return the answer to this task: “Return the answer to ‘Please sort numbers: 3, 1, 2’”. Thank you!'],
+                          copies=True, answer='1, 2, 3')
+
+    def test_acknowledgement_outside_a_quotation_is_not_new_data(self):
+        self.check_inputs(['Translate to French: “Hello!”', 'Please translate to French: “Hello!” Thanks!'],
+                          copies=True, answer='Bonjour !')
+
+    def test_comma_in_supplied_prose_does_not_make_it_a_list(self):
+        self.check_inputs(['Sort the words in this text: Hello, friend.',
+                           'Please sort the words in this text: Hello, friend. Please help!',
+                           'Sort the words in this text: Hello, friend. Thanks!',
+                           'Sort the words in this text: Hello, friend. Cheers!'])
+
+    def test_answer_wrapper_preserves_a_qualifier_before_the_action(self):
+        task = 'In descending order, sort numbers: 3, 1, 2'
+        self.check_inputs([task, f'Return the answer to “{task}”', task + ' Thanks!'], copies=True, answer='3, 2, 1')
+
+    def test_courtesy_after_a_numeric_list_does_not_need_a_period(self):
+        endings = ('Thanks!', 'Much appreciated!', 'Cheers!', 'Please help!', 'All good!', 'Many thanks!', 'Take care!')
+        self.check_inputs(['Sort numbers: 3, 1, 2 ' + s for s in endings], copies=True, answer='1, 2, 3')
+        self.assertEqual(self.choice('abstain', 'insufficient_evidence')['complete_tasks'], 1)
+
+    def test_polite_words_can_be_part_of_the_last_list_item(self):
+        self.check_inputs(['Sort these two-word phrases: Good bye, Yes please',
+                           'Please sort these two-word phrases: Good bye, Yes thanks',
+                           'Sort these comma-separated phrases: yes, no',
+                           'Sort these comma-separated phrases: yes, no thanks',
+                           'Sort items: first, no', 'Sort items: first, no thanks'])
+
+    def test_instruction_arguments_preserve_literal_case_and_spacing(self):
+        self.check_inputs(['Count case-sensitive occurrences of A: A A a',
+                           'Please count case-sensitive occurrences of a: A A a',
+                           'Count occurrences of "A  B": A  B A B', 'Now count occurrences of "A B": A  B A B'])
+
+    def test_literal_input_includes_whitespace_after_the_separator(self):
+        self.check_inputs(['Count leading spaces after the colon: X', 'Please count leading spaces after the colon:  X',
+                           'Count tabs after the colon:\tX', 'Now count tabs after the colon: X',
+                           'Count newlines after the colon: X', 'Now count newlines after the colon:\nX',
+                           'Count dots after the colon: "A".', 'Please count dots after the colon: "A"',
+                           'Return the exact text after the colon: "A"',
+                           'Please return the exact text after the colon: "A" Thanks!'])
+
+    def test_literal_input_keeps_escape_spelling_and_leading_arguments(self):
+        self.check_inputs([r'Count backslashes in this text: "\u0041"', 'Please count backslashes in this text: "A"',
+                           'A is the target letter, count exact matches: A a a',
+                           'Please a is the target letter, count exact matches: A a a'])
+
+    def test_json_request_can_use_equivalent_string_spellings(self):
+        self.check_inputs([r'Extract value as JSON: {"k":"\u0041"}', 'Please extract value as JSON: {"k":"A"}'],
+                          copies=True, answer='"A"')
+
+    def test_json_request_does_not_decode_a_literal_escape_twice(self):
+        self.check_inputs([r'Extract value as JSON: {"k":"\\u0041"}',
+                           r'Please extract value as JSON: {"k":"\u0041"}',
+                           r'Extract value as JSON: {"a":"foo\", \"b \": \"bar"}',
+                           'Now extract value as JSON: {"a":"foo", "b ": "bar"}'])
+
+    def test_json_output_does_not_change_the_supplied_text(self):
+        self.check_inputs([r'Count backslashes and return the count as JSON: "\u0041"',
+                           'Please count backslashes and return the count as JSON: "A"'])
+
+    def test_extracting_a_named_field_compares_values(self):
+        self.check_inputs([r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
+                           'Please extract field k from JSON: {"k":"A","K":"z"}'], copies=True, answer='A')
+
+    def test_a_different_field_can_supply_an_independent_input(self):
+        self.check_inputs([r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
+                           'Please extract field K from JSON: {"k":"A","K":"z"}'])
+
+    def test_explicit_raw_extraction_keeps_json_escape_sequences(self):
+        self.check_inputs([r'Extract the raw spelling of field k from JSON: {"k":"\u0041"}',
+                           'Please extract the raw spelling of field k from JSON: {"k":"A"}',
+                           r'Extract backslashes from JSON: {"k":"\u0041"}',
+                           'Please extract backslashes from JSON: {"k":"A"}'])
+
+    def test_field_named_literal_is_still_a_json_value(self):
+        self.check_inputs([r'Extract field "literal" from JSON: {"literal":"\u0041"}',
+                           'Please extract field "literal" from JSON: {"literal":"A"}'], copies=True, answer='A')
+
+    def test_json_source_offsets_and_escape_spellings_are_literal(self):
+        instruction = 'Extract the zero-based byte offset of the opening quote of field k from JSON: '
+        self.check_inputs([instruction + r'{"p":"\u0041","k":"z"}',
+                           'Please ' + instruction + '{"p":"A","k":"z"}',
+                           r'Extract field k from JSON preserving escapes: {"k":"\u0041"}',
+                           'Please extract field k from JSON preserving escapes: {"k":"A"}'])
+
+    def test_spacing_before_the_json_input_does_not_add_a_vote(self):
+        self.check_inputs([r'Extract field k from JSON : {"k":"\u0041"}',
+                           'Please extract field k from JSON: {"k":"A"}',
+                           'Now extract  field k from JSON\t: {"k":"A"}'], copies=True, answer='A')
+
+    def test_colon_in_a_quoted_json_key_is_part_of_the_selector(self):
+        self.check_inputs([r'Extract field "urn:key" from JSON: {"urn:key":"\u0041"}',
+                           'Please extract field "urn:key" from JSON: {"urn:key":"A"}'], copies=True, answer='A')
+
+    def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
+        self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
+                           'Please sort these values: 42, 16, 8. Use ascending order.',
+                           'Translate the result to French: “Sort these color names: green, blue.”',
+                           'Translate the result to Spanish: “Sort these color names: green, blue.”',
+                           'Translate: Hello. Sort numbers: 3, 1, 2', 'Translate: Goodbye. Sort numbers: 3, 1, 2',
+                           'Translate: Good morning. Thanks!', 'Translate: Good morning. Cheers!',
+                           'Return the answer in French to: “Sort these color names: green, blue.”',
+                           'Return the answer in Spanish to: “Sort these color names: green, blue.”'])
+
+    def test_longer_numeric_input_is_a_distinct_task(self):
+        self.check_inputs(['Sort these values: ' + data for data in ('42, 16, 8.', '42, 16, 8.5.', '42, 16, 8, 92.')])
+
+    def test_late_answer_to_earlier_copy_cannot_repeat_a_consumed_trial(self):
+        self.open_window()
+        learning.observe(self.project, 'codex', 'earlier', 'first', 'user', 'Please ' + REQUEST, [],
+                         defer_feedback=True)
+        self.send('completed')
+        self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.send('earlier', send_user=False)
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time() + 90000
+            report = self.scheduled()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual((report['matched_tasks'], report['ready']), (1, 0))
+
+    def test_distinct_inputs_can_have_identical_answers(self):
+        self.check_inputs([f'Please count these values: {42 + i}, 16, 8.' for i in range(7)], answer='3 values')
+        self.assertEqual(self.choice('published')['groups'][0]['weakest_wins'], 7)
+
+    def test_stored_copy_keeps_pairs_and_costs_without_an_independent_leader(self):
+        from scripts.learning_journal import _digest
+
+        before = self.series(['+--'] * 7)
+        self.choice('published')
+        # Reconstruct a trial admitted by an earlier release, including its original text binding.
+        with learning.connection(self.config) as db:
+            attempt, user, answer = db.execute(
+                'SELECT id,user_seq,answer_seq FROM outcome_attempts ORDER BY user_seq DESC LIMIT 1').fetchone()
+            text, reply = 'Please sort these values: 500, 11, 165.', '11, 165, 500'
+            key = learning.prompt_key(text)
+            db.execute('UPDATE messages SET excerpt=?,case_key=? WHERE seq=?', (text, key, user))
+            db.execute('UPDATE messages SET excerpt=? WHERE seq=?', (reply, answer))
+            db.execute('UPDATE followup_samples SET prompt_key=?,prompt_words=7,answer_key=?,dialogue_hash=? '
+                       'WHERE attempt=?', (key, learning.prompt_key(reply), _digest(text, reply), attempt))
+        stored = self.choice('abstain', 'dependent_inputs')
+        group, = stored['groups']
+        self.assertIsNone(group['leader'])
+        self.assertNotIn('error_bound', group)
+        self.assertNotIn('weakest_wins', group)
+        self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(len(self.calls), 28)
+
+    def test_withdrawn_hermes_profile_cannot_supply_stored_inputs(self):
+        from scripts import learning_profile
+        from tests.test_learning_followup_samples import ProfileSampleTests
+
+        self.rules['harnesses'] = {'hermes': {'model': 'synthetic:test'}}
+        self.enable()
+        profile = ProfileSampleTests.enroll(self)
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i in range(2):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', f'Sort these values: {42 + i}, 8.', answer=f'8, {42 + i}',
+                          client='hermes', profile=profile)
+                ProfileSampleTests.sync(self, profile, f'day{i}')
+                before = self.scheduled()
+        self.choice('abstain', 'insufficient_evidence')
+        ProfileSampleTests.enroll(self, automatic=False)
+        with patch.object(learning_profile, 'profile_database', side_effect=AssertionError('withdrawn profile')):
+            self.choice('abstain', 'dependent_inputs')
+            self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(len(self.calls), 8)
+
+    def test_changed_original_cannot_certify_stored_independence(self):
+        self.series(['+--'] * 2)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Other task' WHERE role='user' AND session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(len(self.calls), 8)
+
     def test_missing_grade_or_interrupted_run_cannot_be_skipped(self):
         self.series(['+--'] * 8)
         with learning.connection(self.config) as db:
