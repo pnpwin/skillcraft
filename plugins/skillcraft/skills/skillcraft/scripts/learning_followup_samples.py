@@ -73,12 +73,18 @@ def _standalone(prompt):
 
 
 def _overlap(db, seq, key, prompt):
-    # Stop at the first exclusion. A different input can precede a copy.
-    sql = """SELECT CASE WHEN m.excerpt=t.prompt THEN m.excerpt END
-             FROM messages m LEFT JOIN observed_turns t USING(harness,session,turn)
-             WHERE m.seq<? AND m.case_key=?"""
-    return any(not different_input(prompt, earlier, key)
-               for earlier, in db.execute(sql, (seq, key)))
+    # Keep LIMIT 1 so the SQLite cursor cannot scan ahead past a known
+    # copy on the hook path. Only different inputs need another lookup.
+    after = 0
+    while row := db.execute("""
+            SELECT m.seq,CASE WHEN m.excerpt=t.prompt THEN m.excerpt END
+            FROM messages m LEFT JOIN observed_turns t USING(harness,session,turn)
+            WHERE m.seq>? AND m.seq<? AND m.case_key=? ORDER BY m.seq LIMIT 1""",
+            (after, seq, key)).fetchone():
+        after, earlier = row
+        if earlier == prompt or not different_input(prompt, earlier, key):
+            return True
+    return False
 
 
 def _reason(db, config, row, window, started):
@@ -426,12 +432,16 @@ def _collision_input(text, key):
     literal = (_LITERAL_COUNT.match(instruction)
                or re.match(r'(?:return (?:the )?(?:exact|literal|verbatim) (?:text|string)|'
                            r'верни (?:точный текст|текст дословно))\b', instruction, re.I))
-    if re.match(r'(?:translate|переведи)\b', instruction, re.I) or (
-            literal and re.search(r'\b(?:quotes?|quoted|quotation marks?|кавычк\w*)\b', instruction, re.I)):
+    # "Inside the quotes" uses the contents. "Including the quotes"
+    # makes the delimiters themselves part of the literal input.
+    quotes = re.search(r'\b(?:quotes?|quoted|quotation marks?|кавыч\w*)\b', instruction, re.I)
+    if literal and (not quotes or re.search(
+            r'\b(?:(?:including|with) (?:the )?(?:quotes|quotation marks)|(?:включая|вместе с) кавыч\w*)\b',
+            instruction, re.I)):
+        return request
+    if literal or re.match(r'(?:translate|переведи)\b', instruction, re.I):
         value = _quoted(data.strip())
         return (instruction, value[1:-1]) if value else None
-    if literal:
-        return request
     selector = re.fullmatch(r'(count case-sensitive occurrences of )(\w+)( in .+)', instruction, re.I)
     if selector:
         return (selector[1], selector[3]), (selector[2], data)

@@ -542,6 +542,10 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs(['Count characters inside the quotes: "Hello"',
                            'Count characters inside the quotes: “Hello”'], copies=True)
 
+    def test_explicit_inclusion_keeps_the_quote_characters(self):
+        instruction = 'Return the exact text including the quotes: '
+        self.check_inputs([instruction + '"Hello"', instruction + '“Hello”'])
+
     def test_numeric_operators_and_explicit_literal_selectors_are_data(self):
         self.check_inputs(['Calculate: 8 + 5', 'Calculate: 8 - 5', 'Calculate: -42', 'Calculate: 42',
                            'Calculate: 8 × 5', 'Calculate: 8 ÷ 5',
