@@ -364,12 +364,12 @@ def _json_request(task):
         # Keep boundaries, repeated keys, ordering and the exact spelling of numbers.
         tokens = tuple(json.loads(f'"{token}"') if i % 2 else ''.join(token.split())
                        for i, token in enumerate(JSON_STRING.split(data)))
-        return instruction, tokens
+        return instruction, tokens, name
     except (ValueError, RecursionError):
         return None
 
 
-def _request_key(text):
+def _request_parts(text):
     """Compare complete requests. Unwrap only an explicit request for the answer."""
     task = _INTRO.sub('', text.strip())
     while wrapper := _ANSWER_WRAPPER.match(task):
@@ -385,20 +385,27 @@ def _request_key(text):
     # Preserve the payload verbatim by default. Even the space after a
     # colon can be the character the user asked the worker to count.
     instruction, data = parts
+    field = None
     operation = _TRANSFORM.search(instruction)
     if operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
         data = _sort_data(instruction, data.strip())
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
     elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели'):
-        instruction, data = _json_request(task) or (instruction, data)
+        instruction, data, field = _json_request(task) or (instruction, data, None)
     # A courtesy can change the capitalization of an opening verb or
     # preposition. Preserve literal arguments, including those before the verb.
     if operation and not operation.start():
         instruction = operation[0].lower() + instruction[operation.end():]
     else:
         instruction = re.sub(r'^(?:in|by|в|по)\b', lambda m: m[0].lower(), instruction, flags=re.I)
-    return instruction, data
+    return instruction, data, field
+
+
+def _request_key(text):
+    # Preserve the identity used by existing holdouts and stored digests.
+    parts = _request_parts(text)
+    return parts[:2] if parts else None
 
 
 _NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
@@ -414,10 +421,13 @@ def _collision_input(text, key):
     if (not isinstance(text, str) or len(text) >= LEGACY_EXCERPT_LIMIT or '[redacted]' in text
             or learning.prompt_key(text) != key or not _standalone(text)):
         return None
-    request = _request_key(text)
-    if not request:
+    parts = _request_parts(text)
+    if not parts:
         return None
-    instruction, data = request
+    instruction, data, field = parts
+    if field is not None:
+        # A named selector is data only after resolving it in this document.
+        return ('json_field', data), field
     # A request for text output does not make input formatting literal.
     if _SORT.match(instruction):
         if isinstance(data, str):
@@ -438,7 +448,7 @@ def _collision_input(text, key):
     if literal and (not quotes or re.search(
             r'\b(?:(?:including|with) (?:the )?(?:quotes|quotation marks)|(?:включая|вместе с) кавыч\w*)\b',
             instruction, re.I)):
-        return request
+        return instruction, data
     if literal or re.match(r'(?:translate|переведи)\b', instruction, re.I):
         value = _quoted(data.strip())
         return (instruction, value[1:-1]) if value else None

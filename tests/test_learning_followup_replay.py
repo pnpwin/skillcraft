@@ -546,6 +546,20 @@ class ChoiceTests(ReplayFixture):
         instruction = 'Return the exact text including the quotes: '
         self.check_inputs([instruction + '"Hello"', instruction + '“Hello”'])
 
+    def test_existing_json_field_names_can_differ_only_in_case(self):
+        requests = [r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
+                    'Please extract field k from JSON: {"k":"A","K":"z"}',
+                    'Please extract field K from JSON: {"k":"A","K":"z"}',
+                    'Now extract field K from JSON: {"k":"A","K":"z"}']
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prompt in enumerate(requests):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prompt, answer='A' if i < 2 else 'z')
+                self.assertEqual(self.scheduled()['matched_tasks'], 1 if i < 2 else 2)
+        self.assertEqual(len(self.calls), 8)
+
     def test_numeric_operators_and_explicit_literal_selectors_are_data(self):
         self.check_inputs(['Calculate: 8 + 5', 'Calculate: 8 - 5', 'Calculate: -42', 'Calculate: 42',
                            'Calculate: 8 × 5', 'Calculate: 8 ÷ 5',

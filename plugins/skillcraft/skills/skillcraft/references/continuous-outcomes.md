@@ -482,7 +482,8 @@ trials. With the same instruction, sorting `-42, 16, 8` differs from
 sorting `42, 16, 8`. Sorting `+42; 16; 8` repeats the second task.
 The worker also distinguishes simple numeric expressions such as
 `8 + 5` and `8 - 5`, comparisons such as `> 5` and `< 5`, and explicit
-case-sensitive targets. For a literal task, case, spaces and punctuation
+case-sensitive targets. For example, `k` and `K` select different fields
+if both exist in the same JSON document. For a literal task, case, spaces and punctuation
 can be data. For example, counting question marks
 in `Are you coming?` differs from counting them in `Are you coming.`
 The worker checks earlier matches, including retained tasks from an
