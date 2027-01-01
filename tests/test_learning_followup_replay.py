@@ -254,6 +254,20 @@ class ChoiceTests(ReplayFixture):
         task = 'Отсортируй числа без десятичной запятой: '
         self.check_inputs([task + '7,5; 1,2', 'Пожалуйста, ' + task + '7;5;1;2'], copies=True)
 
+    def test_rounding_instruction_does_not_change_the_decimal_mark(self):
+        task = 'Sort numbers using a decimal comma and do not round: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2',
+                           'Отсортируй числа с десятичной запятой без округления: 4,2; 3',
+                           'Пожалуйста, отсортируй числа с десятичной запятой без округления: 4;2;3'])
+
+    def test_an_excluded_format_is_not_a_decimal_declaration(self):
+        task = 'Sort integers using commas instead of decimal commas: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7;5;1;2'], copies=True)
+
+    def test_prohibited_decimal_commas_do_not_enable_decimal_parsing(self):
+        task = 'Sort integers. Decimal commas are prohibited: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:

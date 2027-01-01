@@ -245,12 +245,20 @@ def _quoted(text):
         return value
 
 
+# Look for a local format declaration. Other instructions in the same
+# sentence (such as "without rounding") do not change the decimal mark.
 _DECIMAL_COMMA = re.compile(
-    r'\b(?:decimal(?:\s+(?:separator|mark)(?:\s+is)?(?:\s+a)?)?[\s-]+commas?|'
-    r'commas?\s+(?:(?:as|is)\s+(?:(?:the|a)\s+)?)?decimal\s+(?:separators?|marks?)|'
-    r'десятичн\w*(?:\s+разделител\w*)?[\s—-]+запят\w*|'
-    r'запят\w*[\s—-]+(?:как\s+)?десятичн\w*\s+разделител\w*)\b', re.I)
-_NEGATION = re.compile(r"\b(?:no|not|never|avoid|without|don['’]t|без|не|нет)\b", re.I)
+    r'\b(?:(?:with|using|use) (?:a |the )?(?:decimal[ -]commas?|'
+    r'commas? (?:as (?:the |a )?)?decimal (?:separators?|marks?))|'
+    r'decimal[ -]comma (?:numbers|values|notation)|decimal (?:separator|mark) is (?:a |the )?comma|'
+    r'(?:с|используй|используя) (?:десятичн\w* запят\w*|запят\w* как десятичн\w* разделител\w*)|'
+    r'десятичн\w* разделител\w* ?[—-] ?запят\w*)\b')
+_DECLINED_FORMAT = re.compile(r"\b(?:no|not|never|avoid|without|instead of|don['’]t|без|не|вместо) \Z")
+
+
+def _uses_decimal_comma(instruction):
+    text = ' '.join(instruction.casefold().split())
+    return any(not _DECLINED_FORMAT.search(text, 0, m.start()) for m in _DECIMAL_COMMA.finditer(text))
 
 
 def _sort_data(instruction, data):
@@ -259,9 +267,7 @@ def _sort_data(instruction, data):
     if re.fullmatch(r'[\d.,;+\s-]+', numbers):
         # A decimal comma before a digit belongs to the number. A comma
         # followed by whitespace can still separate two such numbers.
-        decimal_comma = any(_DECIMAL_COMMA.search(part) and not _NEGATION.search(part)
-                            for part in re.split(r'[,;.]', instruction))
-        separators = r'(?:[;\s]|,(?!\d))+' if decimal_comma else r'[,;\s]+'
+        separators = r'(?:[;\s]|,(?!\d))+' if _uses_decimal_comma(instruction) else r'[,;\s]+'
         return tuple(re.split(separators, numbers))
     if ',' not in items and ';' not in items:
         return data
