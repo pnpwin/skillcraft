@@ -457,9 +457,17 @@ the supplied data. Adding “Please” or asking for the answer to the same
 quoted sorting task does not earn another trial. The worker recognizes
 common introductions and acknowledgements outside a quoted translation
 input. For simple sorting requests such as “Sort numbers” it also recognizes
-a closing after a list and equivalent separators between numbers. It keeps
-sort direction and retains the supplied text for literal tasks such as
-counting characters or sorting phrases. For example, “no” and “no thanks”
+a closing after a list and equivalent separators between numbers. It
+recognizes common English and Russian format declarations such as “using a
+decimal comma” and “с десятичной запятой”. In that format, `7,5; 1,2` has
+two numbers and `7;5;1;2` has four. The same list can have spaces after
+semicolons or end with a separator followed by a closing such as “Thanks!”.
+This applies to simple numeric sorting instructions with an explicit
+format. They can include a list, grouping or rounding qualifier. With more
+complex wording or multiple commas in one item, the worker uses the usual
+list separators. It keeps sort direction and
+retains the supplied text for literal tasks such as counting characters
+or sorting phrases. For example, “no” and “no thanks”
 are different phrases. For a direct request to extract JSON values
 or a named top-level field, the worker compares decoded strings and keeps
 field boundaries. For example, in `Extract field "urn:key" from JSON :`

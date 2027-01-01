@@ -219,6 +219,90 @@ class ChoiceTests(ReplayFixture):
                            'Sort values: 8.5, 16, 42.', 'Kindly sort values: 8, 5, 16, 42.',
                            'Sort a list. Use these values: 2, 3.', 'Sort a list. Use these values: 2, 4.'])
 
+    def test_decimal_commas_do_not_merge_independent_trials(self):
+        task = 'Sort numbers using a decimal comma and semicolons between numbers: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2',
+                           *(task + f'{24 + i}; {12 + i}' for i in range(5))])
+        choice = self.choice('published', 'consistent_wins')
+        self.assertEqual(choice['groups'][0]['weakest_wins'], 7)
+        self.assertEqual(self.entered(), [])
+
+    def test_decimal_comma_is_data_in_either_language(self):
+        self.check_inputs(['Sort numbers with commas as decimal separators: -2,5; 1',
+                           'Please sort numbers with commas as decimal separators: -2;5;1',
+                           'Отсортируй числа с десятичной запятой: 7,5; 1,2',
+                           'Пожалуйста, отсортируй числа с десятичной запятой: 7;5;1;2',
+                           'Sort numbers, the decimal separator is a comma: 3,5; 2',
+                           'Kindly sort numbers, the decimal separator is a comma: 3;5;2',
+                           'Отсортируй числа, десятичный разделитель — запятая: 4,1; 0',
+                           'Прошу отсортируй числа, десятичный разделитель — запятая: 4;1;0'])
+
+    def test_reformatting_decimal_numbers_is_still_one_trial(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7,5;1,2.',
+                           'Kindly ' + task + '7,5 1,2', 'Now ' + task + '7,5, 1,2'], copies=True)
+
+    def test_ordinary_numeric_separators_are_still_equivalent(self):
+        self.check_inputs(['Sort numbers: 7,5,1,2', 'Please sort numbers: 7;5;1;2',
+                           'Kindly sort numbers: 7 5 1 2'], copies=True)
+
+    def test_negated_decimal_commas_do_not_create_more_trials(self):
+        task = 'Sort numbers without decimal commas: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_negated_decimal_commas_in_russian_keep_list_separators(self):
+        task = 'Отсортируй числа без десятичной запятой: '
+        self.check_inputs([task + '7,5; 1,2', 'Пожалуйста, ' + task + '7;5;1;2'], copies=True)
+
+    def test_rounding_instruction_does_not_change_the_decimal_mark(self):
+        task = 'Sort numbers using a decimal comma and do not round: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2',
+                           'Отсортируй числа с десятичной запятой без округления: 4,2; 3',
+                           'Пожалуйста, отсортируй числа с десятичной запятой без округления: 4;2;3'])
+
+    def test_an_excluded_format_is_not_a_decimal_declaration(self):
+        task = 'Sort integers using commas instead of decimal commas: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7;5;1;2'], copies=True)
+
+    def test_prohibited_decimal_commas_do_not_enable_decimal_parsing(self):
+        task = 'Sort integers. Decimal commas are prohibited: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_a_withdrawn_format_cannot_give_a_copy_another_vote(self):
+        task = 'Sort numbers using a decimal comma, but use a decimal point instead: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2'], copies=True)
+
+    def test_a_ban_after_the_format_name_is_not_a_declaration(self):
+        task = 'Sort integers. Using a decimal comma is prohibited: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_repeated_commas_in_one_item_are_list_separators(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_a_rejected_alternative_does_not_declare_a_decimal_mark(self):
+        task = 'Sort numbers rather than using decimal commas: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2'], copies=True)
+
+    def test_a_final_separator_does_not_split_decimals(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2;', 'Please ' + task + '7;5;1;2;'])
+
+    def test_a_final_separator_does_not_add_a_vote(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2;', 'Please ' + task + '7,5; 1,2',
+                           'Kindly ' + task + '7,5, 1,2,'], copies=True)
+
+    def test_a_thank_you_after_a_separator_does_not_add_a_vote(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7,5; 1,2; Thanks!',
+                           'Kindly ' + task + '7,5, 1,2, спасибо.'], copies=True)
+
+    def test_nonbreaking_spaces_after_a_separator_do_not_add_a_vote(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2; !', 'Please ' + task + '7,5; 1,2;\u00a0!',
+                           'Kindly ' + task + '7,5;\u202f1,2;'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:

@@ -232,10 +232,12 @@ _TEXT_INPUT = re.compile(
     r'(?:words|letters|characters|tokens|lines)\s+(?:in|of|from|within)|'
     r'текст\w*|предложени\w*|абзац\w*|фраз\w*|буквально|дословно|(?:слова|буквы|символы|строки)\s+(?:в|из))\b', re.I)
 _QUOTES = dict(zip("«“‘\"'`", "»”’\"'`"))
-_CLOSING = re.compile(
-    r'(?<=[\w.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
+_CLOSING_TEXT = (
+    r'\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
     r'(?:much\s+)?appreciated|cheers|please(?: help)?|all good|take care|'
-    r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z', re.I)
+    r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z')
+_CLOSING = re.compile(r'(?<=[\w.!?"»”’\'`])' + _CLOSING_TEXT, re.I)
+_NUMERIC_CLOSING = re.compile(r'(?<=[\d,;.!?])' + _CLOSING_TEXT, re.I)
 
 
 def _quoted(text):
@@ -245,10 +247,46 @@ def _quoted(text):
         return value
 
 
-def _sort_data(data):
+# Match the entire instruction, including the numeric subject and optional
+# qualifier. A mention, prohibition or change of format is not a declaration.
+_NUMERIC_SORT = re.compile(
+    r'(?:(?:sort|arrange|reorder)(?: (?:these|the(?: following)?))?(?: (?:numbers|values|decimals))?'
+    r'(?: in (?:ascending|descending) order| without (?:rounding|units))?|'
+    r'(?:отсортируй|упорядочь)(?: (?:эти|следующие))?(?: (?:числа|значения))?'
+    r'(?: по (?:возрастанию|убыванию)| без округления)?)')
+_DECIMAL_COMMA = re.compile(
+    r'\b(?:(?:with|using|use) (?:a |the )?(?:decimal[ -]commas?|'
+    r'commas? (?:as (?:the |a )?)?decimal (?:separators?|marks?))|'
+    r'decimal[ -]comma (?:numbers|values|notation)|(?:the )?decimal (?:separator|mark) is (?:a |the )?comma|'
+    r'(?:с|используй|используя) (?:десятичн\w* запят\w*|запят\w* как десятичн\w* разделител\w*)|'
+    r'десятичн\w* разделител\w* ?[—-] ?запят\w*)\b')
+_LIST_QUALIFIER = re.compile(
+    r'(?:and |и )?(?:(?:semicolons?|spaces?)(?: between (?:the )?(?:numbers|values|items)|'
+    r' as (?:separators?|delimiters?))?|'
+    r'(?:instead of|not) (?:a )?decimal points?|no (?:thousands|grouping) (?:marks?|separators?)|'
+    r'without rounding|do not round|без (?:округления|единиц))')
+
+
+def _uses_decimal_comma(instruction):
+    text = ' '.join(instruction.casefold().split())
+    mark = _DECIMAL_COMMA.search(text)
+    if not mark or not _NUMERIC_SORT.fullmatch(text[:mark.start()].rstrip(' ,;.')):
+        return False
+    tail = text[mark.end():].strip(' ,;.')
+    return not tail or _LIST_QUALIFIER.fullmatch(tail) is not None
+
+
+def _sort_data(instruction, data):
+    if _uses_decimal_comma(instruction):
+        # A comma before a digit belongs to the number. Treat a final
+        # separator and a closing as formatting only for a numeric list.
+        numbers = _NUMERIC_CLOSING.sub('', data).rstrip('.!?')
+        fields = re.split(r'(?:[;\s]|,(?!\d))+', numbers)
+        values = tuple(value for value in fields if value)
+        if values and all(re.fullmatch(r'[+-]?\d+(?:,\d+)?', value) for value in values):
+            return values
     items = _CLOSING.sub('', data)
     numbers = items.rstrip('.!?')
-    # Only numeric lists have unambiguous interchangeable separators.
     if re.fullmatch(r'[\d.,;+\s-]+', numbers):
         return tuple(re.split(r'[,;\s]+', numbers))
     if ',' not in items and ';' not in items:
@@ -330,7 +368,7 @@ def _request_key(text):
     instruction, data = parts
     operation = _TRANSFORM.search(instruction)
     if operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
-        data = _sort_data(data.strip())
+        data = _sort_data(instruction, data.strip())
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
     elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели'):
