@@ -460,7 +460,10 @@ input. For simple sorting requests such as “Sort numbers” it also recognizes
 a closing after a list and equivalent separators between numbers. It keeps
 sort direction and retains the supplied text for literal tasks such as
 counting characters or sorting phrases. For example, “no” and “no thanks”
-are different phrases. Different inputs can have the same answer.
+are different phrases. For simple JSON field extraction the worker compares
+decoded strings while preserving field boundaries. Asking for an answer
+in JSON alone does not change the supplied text. Different inputs can have
+the same answer.
 
 This is an additional check on selected tasks. The earlier overlap check
 still excludes equal normalized prompt keys, even when case or punctuation

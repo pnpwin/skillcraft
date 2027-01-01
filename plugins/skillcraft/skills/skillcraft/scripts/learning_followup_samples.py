@@ -262,10 +262,21 @@ def _sort_data(data):
     return items.removesuffix('.')
 
 
-def _request_keys(text):
-    """Compare complete requests. Unwrap only an explicit request for the answer."""
-    from scripts.learning_history import _spellings
+def _json_input(data):
+    """Compare decoded strings with decoded strings, never with raw escape sequences."""
+    from scripts.learning_history_patterns import JSON_STRING
 
+    try:
+        json.loads(data)
+        # Keep boundaries, repeated keys, ordering and the exact spelling of numbers.
+        return tuple(json.loads(f'"{token}"') if i % 2 else ''.join(token.split())
+                     for i, token in enumerate(JSON_STRING.split(data)))
+    except (ValueError, RecursionError):
+        return data
+
+
+def _request_key(text):
+    """Compare complete requests. Unwrap only an explicit request for the answer."""
     task = _INTRO.sub('', text.strip())
     while wrapper := _ANSWER_WRAPPER.match(task):
         value = task[wrapper.end():].lstrip(" \t\r\n:")
@@ -276,7 +287,7 @@ def _request_keys(text):
         task = nested
     parts = re.split(r'[:\n]', task, maxsplit=1)
     if len(parts) != 2:
-        return set()
+        return None
     # Preserve the payload verbatim by default. Even the space after a
     # colon can be the character the user asked the worker to count.
     instruction, data = parts
@@ -285,16 +296,15 @@ def _request_keys(text):
         data = _sort_data(data.strip())
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
+    elif re.fullmatch(r'extract (?:the )?(?:keys?|values?|fields?) (?:as|from) json', instruction, re.I):
+        data = _json_input(data)
     # A courtesy can change the capitalization of an opening verb or
     # preposition. Preserve literal arguments, including those before the verb.
     if operation and not operation.start():
         instruction = operation[0].lower() + instruction[operation.end():]
     else:
         instruction = re.sub(r'^(?:in|by|в|по)\b', lambda m: m[0].lower(), instruction, flags=re.I)
-    # Only interpret JSON escapes when the request actually calls for JSON.
-    if isinstance(data, str) and re.search(r'\bjson\b', instruction, re.I) and not _TEXT_INPUT.search(instruction):
-        return {(instruction, value) for value in _spellings(data)}
-    return {(instruction, data)}
+    return instruction, data
 
 
 def independent_requests(db, config, attempts, *, candidate=None):
@@ -315,7 +325,9 @@ def independent_requests(db, config, attempts, *, candidate=None):
         return False
     checks = []
     originals = mirrored_prompts(db, config, records, checks)
-    seen = _request_keys(candidate) if candidate is not None else set()
+    seen = {_request_key(candidate)} if candidate is not None else set()
+    if None in seen:
+        return False
     for row in records:
         if row['harness'] == 'hermes':
             text = originals.get(row['attempt'])
@@ -325,12 +337,12 @@ def independent_requests(db, config, attempts, *, candidate=None):
                 return False
         if not text or learning.prompt_key(text) != row['prompt_key']:
             return False
-        keys = _request_keys(text)
-        if not keys or not seen.isdisjoint(keys):
+        key = _request_key(text)
+        if key is None or key in seen:
             return False
         # Admission checks only the incoming request. Reporting checks every pair.
         if candidate is None:
-            seen.update(keys)
+            seen.add(key)
     # A previous profile can change during the read of a later profile.
     for check in checks:
         check()

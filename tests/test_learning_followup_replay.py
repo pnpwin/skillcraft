@@ -352,6 +352,16 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs([r'Extract value as JSON: {"k":"\u0041"}', 'Please extract value as JSON: {"k":"A"}'],
                           copies=True, answer='"A"')
 
+    def test_json_request_does_not_decode_a_literal_escape_twice(self):
+        self.check_inputs([r'Extract value as JSON: {"k":"\\u0041"}',
+                           r'Please extract value as JSON: {"k":"\u0041"}',
+                           r'Extract value as JSON: {"a":"foo\", \"b \": \"bar"}',
+                           'Now extract value as JSON: {"a":"foo", "b ": "bar"}'])
+
+    def test_json_output_does_not_change_the_supplied_text(self):
+        self.check_inputs([r'Count backslashes and return the count as JSON: "\u0041"',
+                           'Please count backslashes and return the count as JSON: "A"'])
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',
