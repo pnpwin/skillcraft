@@ -217,14 +217,29 @@ class SampleTests(SampleFixture):
                 dict(id=name + '-first', user=prompt, assistant='A different answer.'),
                 dict(id=name, user='Return the middle label.', assistant='elm')])
             for name, prompt in [('copy', 'Kindly ' + REQUEST), ('quoted', f'Earlier task: «Kindly {REQUEST}»'),
+                                 ('role', f'User: Kindly {REQUEST}\nAssistant: Another response.'),
+                                 ('block', f'> Kindly {REQUEST}'),
                                  ('line', f'First request:\nKindly {REQUEST}\nEnd of request.'),
                                  ('other', 'Sort these values: 1, 2.')]]
         with learning.connection(self.config) as db:
-            selected = ['copy', 'quoted', 'line', 'other']
+            selected = [s['session'] for s in sessions]
             rows, _ = history._observations_for(self.config, db, sessions, selected, True)
             self.assertEqual([r['feedback_turn'] for r in rows], ['other'])
             repeated = history._repeated_evidence(self.config, db, sessions, selected)
             self.assertEqual([r['turn'] for r in repeated], ['other'])
+
+    def test_history_boundaries_preserve_the_complete_literal_input(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        request = 'Count characters in this text: I’m ready'
+        self.send('held', 'Please ' + request, answer='9')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'quote', [f'Earlier task: ‘Kindly {request}’']))
+            self.assertFalse(blocked('codex', 'line', [f'Kindly {request}\nfor more']))
+            self.assertFalse(blocked('codex', 'space', ['Kindly ' + request.replace('ready', ' ready')]))
 
     def test_select_one_pending_task_without_withholding_the_rest_of_learning(self):
         self.open_window()

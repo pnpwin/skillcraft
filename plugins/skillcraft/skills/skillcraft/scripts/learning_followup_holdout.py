@@ -67,16 +67,28 @@ def _fingerprints(db, source=None):
 
 
 def _requests(text):
-    """The request may be a complete field, a quoted exchange or a line of history."""
-    from scripts.learning_followup_samples import _QUOTES
+    """Keep complete inputs intact. A transcript can also contain a framed request."""
+    from scripts.learning_followup_samples import _QUOTES, _standalone
 
     yield text
-    if '\n' in text:
-        yield from text.splitlines()
+    if not text.lstrip().startswith(('>', *_QUOTES)) and _standalone(text):
+        # A second line can be part of a literal input, not a second turn.
+        return
+    for line in text.splitlines():
+        body = line.lstrip('> \t')
+        if body != text:
+            yield body
+        if ':' in body and not _standalone(body):
+            # A speaker label is outside the quoted request.
+            yield body.partition(':')[2]
+
+    # Apostrophes within words do not close a quote. Use the original
+    # characters for the actual comparison, including the apostrophes.
+    boundaries = re.sub(r"(?<=\w)['’](?=\w)", '_', text)
     for left, right in _QUOTES.items():
-        if left in text:
-            for match in re.finditer(rf'{left}([^{left}{right}]+){right}', text):
-                yield match[1]
+        if left in boundaries:
+            for match in re.finditer(rf'{left}([^{left}{right}]+){right}', boundaries):
+                yield text[match.start(1):match.end(1)]
 
 
 def _matcher(retained):

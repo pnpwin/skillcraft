@@ -504,7 +504,9 @@ Check the selection counts before interpreting results.
 The selected session, retries, recognized copies and quoted exchanges
 remain separate from optimizer inputs, including later history imports.
 Learning uses the same request comparison described above to recognize
-copies in complete messages, quotes and individual lines of later history.
+copies in complete messages and framed requests in later history, including
+quotes, speaker labels and block quotes. A second line of a complete
+transformation request can belong to its input.
 It checks before planning and again before dispatch. For example, changing
 “Please sort” to “Kindly sort” and giving a different answer does not
 release a copy for training. Other tasks in the same batch can still
@@ -523,8 +525,12 @@ or deleting its attempt removes that fingerprint. For older mirrors,
 Learning can use a matching original during a local pass or import.
 An approved repeat import can restore the fingerprint. If neither source
 is available, the old prompt fingerprint can still match a change of a
-single supported introduction with the same normalized task. It cannot
-establish equivalence for arbitrary rewrites.
+single supported introduction with the same normalized task. This older
+fingerprint cannot prove a difference in case, punctuation or spacing.
+Learning keeps that ambiguous match out of training. With a verified
+original or a new request fingerprint, the additional comparison preserves
+those distinctions for literal inputs. Existing whole-prompt exclusions still apply.
+These checks do not establish equivalence for arbitrary rewrites.
 The original observations and linked feedback remain available for
 assessment. Renewing permission cannot reuse old selections.
 
