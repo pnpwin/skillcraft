@@ -387,6 +387,15 @@ class ChoiceTests(ReplayFixture):
                            r'Extract field k from JSON preserving escapes: {"k":"\u0041"}',
                            'Please extract field k from JSON preserving escapes: {"k":"A"}'])
 
+    def test_spacing_before_the_json_input_does_not_add_a_vote(self):
+        self.check_inputs([r'Extract field k from JSON : {"k":"\u0041"}',
+                           'Please extract field k from JSON: {"k":"A"}',
+                           'Now extract  field k from JSON\t: {"k":"A"}'], copies=True, answer='A')
+
+    def test_colon_in_a_quoted_json_key_is_part_of_the_selector(self):
+        self.check_inputs([r'Extract field "urn:key" from JSON: {"urn:key":"\u0041"}',
+                           'Please extract field "urn:key" from JSON: {"urn:key":"A"}'], copies=True, answer='A')
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',

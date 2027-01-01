@@ -462,10 +462,11 @@ sort direction and retains the supplied text for literal tasks such as
 counting characters or sorting phrases. For example, “no” and “no thanks”
 are different phrases. For a direct request to extract JSON values
 or a named top-level field, the worker compares decoded strings and keeps
-field boundaries. The field can itself be named “literal”. Requests for
-byte positions or original escape sequences keep the source text, as
-does a request for JSON output alone. Different inputs can have the same
-answer.
+field boundaries. For example, in `Extract field "urn:key" from JSON :`
+the first colon belongs to the field name. Spacing between words in this
+instruction does not give a copy another trial. Requests for byte positions
+or original escape sequences keep the source text, as does a request for
+JSON output alone. Different inputs can have the same answer.
 
 This is an additional check on selected tasks. The earlier overlap check
 still excludes equal normalized prompt keys, even when case or punctuation

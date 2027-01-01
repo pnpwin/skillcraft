@@ -262,15 +262,31 @@ def _sort_data(data):
     return items.removesuffix('.')
 
 
-def _json_input(instruction, data):
-    """Normalize strings only for a simple value request or a named top-level field."""
+# Only the delimiter outside a quoted selector starts the data. A field
+# name can include spaces, escaped quotes or a colon (e.g. "urn:key").
+_EXTRACT_TOKEN = re.compile(
+    r'"(?:[^"\\\n]++|\\.)*+"|'
+    + '|'.join(f'{left}[^{right}\\n]*{right}' for left, right in _QUOTES.items() if left != '"')
+    + r'|[:\n]|[^\s:]+')
+
+
+def _json_request(task):
+    """Recognize only a simple value request or a named top-level field."""
     from scripts.learning_history_patterns import JSON_STRING
 
+    words = []
+    for token in _EXTRACT_TOKEN.finditer(task):
+        if token[0] in (':', '\n'):
+            instruction, data = ' '.join(words), task[token.end():]
+            break
+        words.append(token[0])
+    else:
+        return None
     request = re.fullmatch(
         r'(?:extract|извлеки|выдели) (?:the )?(?:json (.+)|(.+) (?:from|as|из) '
         r'(?:(?:the|the following|this|этого|следующего) )?json(?: object| array)?)', instruction, re.I)
     if not request:
-        return data
+        return None
     target = request[1] or request[2]
     field = re.fullmatch(r'(?:keys and values|fields?|keys?|values?|поле|поля|ключи?|значени[ея])'
                          r'(?: (?:of )?(.+))?', target, re.I)
@@ -285,14 +301,15 @@ def _json_input(instruction, data):
             elif len(name) > 1 and _QUOTES.get(name[0]) == name[-1]:
                 name = name[1:-1]
             elif not re.fullmatch(r'[\w.-]+', name):
-                return data
+                return None
             if not isinstance(document, dict) or name not in document:
-                return data
+                return None
         # Keep boundaries, repeated keys, ordering and the exact spelling of numbers.
-        return tuple(json.loads(f'"{token}"') if i % 2 else ''.join(token.split())
-                     for i, token in enumerate(JSON_STRING.split(data)))
+        tokens = tuple(json.loads(f'"{token}"') if i % 2 else ''.join(token.split())
+                       for i, token in enumerate(JSON_STRING.split(data)))
+        return instruction, tokens
     except (ValueError, RecursionError):
-        return data
+        return None
 
 
 def _request_key(text):
@@ -317,7 +334,7 @@ def _request_key(text):
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
     elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели'):
-        data = _json_input(instruction, data)
+        instruction, data = _json_request(task) or (instruction, data)
     # A courtesy can change the capitalization of an opening verb or
     # preposition. Preserve literal arguments, including those before the verb.
     if operation and not operation.start():
