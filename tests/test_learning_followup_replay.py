@@ -308,6 +308,21 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs(['Translate to French: “Hello!”', 'Please translate to French: “Hello!” Thanks!'],
                           copies=True, answer='Bonjour !')
 
+    def test_comma_in_supplied_prose_does_not_make_it_a_list(self):
+        self.check_inputs(['Sort the words in this text: Hello, friend.',
+                           'Please sort the words in this text: Hello, friend. Please help!',
+                           'Sort the words in this text: Hello, friend. Thanks!',
+                           'Sort the words in this text: Hello, friend. Cheers!'])
+
+    def test_answer_wrapper_preserves_a_qualifier_before_the_action(self):
+        task = 'In descending order, sort numbers: 3, 1, 2'
+        self.check_inputs([task, f'Return the answer to “{task}”', task + ' Thanks!'], copies=True, answer='3, 2, 1')
+
+    def test_courtesy_after_a_numeric_list_does_not_need_a_period(self):
+        endings = ('Thanks!', 'Much appreciated!', 'Cheers!', 'Please help!', 'All good!', 'Many thanks!', 'Take care!')
+        self.check_inputs(['Sort numbers: 3, 1, 2 ' + s for s in endings], copies=True, answer='1, 2, 3')
+        self.assertEqual(self.choice('abstain', 'insufficient_evidence')['complete_tasks'], 1)
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',

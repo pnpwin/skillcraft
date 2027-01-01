@@ -225,10 +225,15 @@ _ANSWER_WRAPPER = re.compile(
     r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'
     r'(?:do|perform)\s+the following (?:sort|task)|'
     r'(?:верни|оформи)\s+(?:ответ|результат)(?:\s+(?:на|для|этот|запрос|вопрос|задачу))*)\b', re.I)
-_LIST = re.compile(r'(?:sort|reorder|arrange|отсортируй|упорядочь)\b', re.I)
+_SORT = re.compile(r'(?:sort|reorder|arrange|отсортируй|упорядочь)\b', re.I)
+# A comma in a sentence is not evidence that the sentence is a list.
+_TEXT_INPUT = re.compile(
+    r'\b(?:text|prose|sentence|paragraph|passage|literal|verbatim|'
+    r'(?:words|letters|characters|tokens|lines)\s+(?:in|of|from|within)|'
+    r'текст\w*|предложени\w*|абзац\w*|буквально|дословно|(?:слова|буквы|символы|строки)\s+(?:в|из))\b', re.I)
 _QUOTES = dict(zip("«“‘\"'`", "»”’\"'`"))
 _CLOSING = re.compile(
-    r'(?<=[.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
+    r'(?<=[\w.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
     r'(?:much\s+)?appreciated|cheers|please(?: help)?|all good|take care|'
     r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z', re.I)
 
@@ -251,16 +256,17 @@ def _request_keys(text):
             value = task[wrapper.end():].lstrip(" \t\r\n:")
             inner = _quoted(value)
             nested = _INTRO.sub('', inner[1:-1].strip() if inner else value)
-            if not _TRANSFORM.match(nested) or not re.search(r'[:\n]', nested):
+            if not _standalone(nested):
                 break
             task = nested
         parts = re.split(r'[:\n]', task, maxsplit=1)
         if len(parts) != 2:
             continue
         instruction, data = parts[0], parts[1].strip()
+        operation = _TRANSFORM.search(instruction)
         if quoted := _quoted(data):
             data = quoted
-        elif _LIST.match(instruction):
+        elif operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
             items = _CLOSING.sub('', data)
             # Only numeric lists have unambiguous interchangeable separators.
             numbers = items.rstrip('.!?')
