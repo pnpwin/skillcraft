@@ -810,7 +810,7 @@ flowchart LR
     ONE_REPAIR --> CURRENT_REPAIR{"Current evidence, target, permission and attempt budget?"}
     CURRENT_REPAIR -->|Yes| REF
     CURRENT_REPAIR -->|No| WATCH_PROBLEM
-    OPTIONAL -->|Approved follow-up trials| UNIQUE_TASK{"Independent request for this publication?"}
+    OPTIONAL -->|Approved follow-up trials| UNIQUE_TASK{"Independent of earlier completed requests and trials?"}
     UNIQUE_TASK -->|Yes| TRIAL["Compare in fresh sessions within the approved budget"]
     UNIQUE_TASK -->|Copy or unavailable| NO_TRIAL["Skip dispatch and retain existing results"]
     TRIAL --> MODEL_MATCH{"Each Hermes call identified and solver arms matched?"}

@@ -231,6 +231,8 @@ def _request(db, config, sample, row, held):
             or details.get('answer') != row['answer'] or _judge_text(row['prompt'], held) != row['prompt']
             or not _judge_text(row['answer'], held)):
         return None
+    if _earlier_request(db, row['answer_seq'], row['prompt']):
+        return None
     return row['prompt']
 
 
@@ -433,6 +435,34 @@ def _request_key(text):
     return next(_request_keys(text), None)
 
 
+def prior_turns_sql(db):
+    """Keep the word-key check separate from complete inputs in earlier answered turns."""
+    join = ''
+    prompt = f'CASE WHEN length(u.excerpt)<{LEGACY_EXCERPT_LIMIT} THEN u.excerpt END'
+    if _exists(db, 'task_prompts'):
+        join = 'LEFT JOIN task_prompts p ON p.seq=u.seq AND p.pending_since IS NULL'
+        prompt = f'coalesce(p.excerpt,{prompt})'
+    return f"""
+        SELECT u.seq AS user_seq,v.seq AS answer_seq,u.harness,u.case_key,
+               CASE WHEN u.excerpt=t.prompt THEN u.excerpt END AS original,
+               CASE WHEN u.excerpt=t.prompt AND v.excerpt=t.answer AND t.answer<>''
+                    THEN {prompt} END AS request
+        FROM messages u JOIN messages v USING(harness,session,turn)
+        LEFT JOIN observed_turns t USING(harness,session,turn)
+        {join}
+        WHERE u.role='user' AND v.role='assistant'"""
+
+
+def _earlier_request(db, before, prompt):
+    """Worker only. Both messages must predate reservation, in either arrival order."""
+    key = _request_key(prompt)
+    if key is None:
+        return True
+    rows = db.execute(f"""SELECT request FROM ({prior_turns_sql(db)})
+                          WHERE user_seq<? AND answer_seq<?""", (before, before))
+    return any(earlier and _request_key(earlier) == key for earlier, in rows)
+
+
 _NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
 _RELATION = rf'([<>]=?|!=|==?)\s*({_NUMBER})'
 _MATH_SIGNS = str.maketrans({'−': '-', '×': '*', '÷': '/', '≤': '<=', '≥': '>=', '≠': '!='})
@@ -575,7 +605,8 @@ def request(db, config, sample, held=None, *, rejected=()):
         text = _request(db, config, sample, _turn(db, sample['attempt']), held)
     if not text or learning.prompt_key(text) != sample['prompt_key']:
         return None
-    if sample['profile_stamp'] and _overlap(db, sample['user_seq'], sample['prompt_key'], text):
+    if sample['profile_stamp'] and (_overlap(db, sample['user_seq'], sample['prompt_key'], text)
+                                    or _earlier_request(db, sample['answer_seq'], text)):
         return None
     # A delayed answer can belong to a prompt that predates a completed comparison.
     # Check retained word-key collisions even across publication changes.
@@ -596,7 +627,7 @@ def pending(db, identity):
     if not _exists(db, 'followup_samples'):
         return []
     return db.execute("""
-        SELECT s.*,p.version,p.previous_version,p.opened_ms,p.after_seq,a.client,a.user_seq,t.profile_id
+        SELECT s.*,p.version,p.previous_version,p.opened_ms,p.after_seq,a.client,a.user_seq,a.answer_seq,t.profile_id
         FROM followup_samples s JOIN followup_publications p USING(source_id,publication_id,grant_id)
         JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
         WHERE s.grant_id=? AND s.status IN ('reserved','ready') AND a.user_seq>p.after_seq

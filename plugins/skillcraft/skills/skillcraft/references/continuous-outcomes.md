@@ -450,10 +450,22 @@ such as sorting a list. A missing input, attachment, prior conversation,
 additional tool action or overlap with a known case prevents selection.
 Such work still contributes ordinary observations where eligible.
 
-Before dispatch the worker checks the request against earlier selections
-and completed trials for that publication, including trials that finished
-while this answer was pending. The worker compares the transformation and
-the supplied data. Adding “Please” or asking for the answer to the same
+Before spending comparison budget, the worker checks earlier completed
+requests in the journal even if they preceded publication or the current
+permission. A turn available to ordinary Reflect can already have influenced
+the skill. A complete request is still a repeat if the answer changed or
+only a nonempty answer preview remains. The worker checks these inputs
+even without an optimizer receipt. Both messages must have reached the journal
+before reservation. This includes earlier work recovered while the current
+answer was pending. A truncated request preview cannot identify a shorter
+request. Learning uses the retained full text when available. The worker
+repeats the check before dispatch. Capture still reserves provisional
+tasks without doing this history review.
+
+The worker also checks earlier selections and completed trials for the
+publication, including trials that finished while this answer was pending.
+It compares the transformation and the supplied data. Adding “Please”
+or asking for the answer to the same
 quoted sorting task does not earn another trial. The worker recognizes
 common introductions and acknowledgements outside a quoted translation
 input. For simple sorting requests such as “Sort numbers” it also recognizes
@@ -498,8 +510,8 @@ These checks cannot establish independence for arbitrary paraphrases.
 The shared journal records references and fingerprints. It does not keep a
 second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
-approval and the matching mirror. For an earlier Hermes import with a
-matching word key, it compares the inputs in the approved original profile.
+approval and the matching mirror. For an earlier Hermes import it checks
+the original input in the approved profile even when the words differ.
 This includes manual imports without a shared message sequence. Without
 current approval to check a required profile, the task cannot qualify.
 If a manual or automatic Hermes import adds feedback or observations
