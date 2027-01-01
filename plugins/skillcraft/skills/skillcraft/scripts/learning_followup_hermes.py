@@ -192,7 +192,8 @@ def mirrored_prompts(db, config, records, checks, collisions):
             if _profile(source) != profile:
                 return {}
             for attempt, prompt, answer, case_key, confirmed in source.execute("""
-                    SELECT a.id,u.excerpt,v.excerpt,u.case_key,u.excerpt=o.prompt FROM outcome_attempts a
+                    SELECT a.id,u.excerpt,v.excerpt,u.case_key,u.excerpt=o.prompt AND v.excerpt=o.answer
+                    FROM outcome_attempts a
                     JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
                     LEFT JOIN observed_turns o ON o.harness=u.harness AND o.session=u.session AND o.turn=u.turn
                     WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'

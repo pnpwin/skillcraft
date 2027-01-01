@@ -538,8 +538,13 @@ class ChoiceTests(ReplayFixture):
         instruction = 'Translate the text inside the quotes to French: '
         self.check_inputs([instruction + '"Good morning"', instruction + '“Good morning”'], copies=True)
 
+    def test_only_the_text_inside_the_quotes_is_counted(self):
+        self.check_inputs(['Count characters inside the quotes: "Hello"',
+                           'Count characters inside the quotes: “Hello”'], copies=True)
+
     def test_numeric_operators_and_explicit_literal_selectors_are_data(self):
         self.check_inputs(['Calculate: 8 + 5', 'Calculate: 8 - 5', 'Calculate: -42', 'Calculate: 42',
+                           'Calculate: 8 × 5', 'Calculate: 8 ÷ 5',
                            'Sort numbers: .5, 16, 8', 'Sort numbers: 5, 16, 8',
                            'Count case-sensitive occurrences of A in this text: A A a',
                            'Count case-sensitive occurrences of a in this text: A A a'])
@@ -550,6 +555,10 @@ class ChoiceTests(ReplayFixture):
         self.choice('published', 'consistent_wins')
         with learning.connection(self.config) as db:
             db.execute("UPDATE observed_turns SET prompt='Sort these values: 42, 16, 8.' WHERE session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE observed_turns SET prompt='Sort these values: -42, 16, 8.',answer='Changed' "
+                       "WHERE session='day0'")
         self.choice('abstain', 'dependent_inputs')
         self.assertEqual(self.status()['comparisons'], before['comparisons'])
         self.assertEqual(len(self.calls), 28)

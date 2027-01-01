@@ -397,6 +397,7 @@ def _request_key(text):
 
 _NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
 _RELATION = rf'([<>]=?|!=|==?)\s*({_NUMBER})'
+_MATH_SIGNS = str.maketrans({'−': '-', '×': '*', '÷': '/', '≤': '<=', '≥': '>=', '≠': '!='})
 _LITERAL_COUNT = re.compile(
     r'(?:count|посчитай|подсчитай) (?:the )?(?:number of )?(?:characters?|punctuation|spaces?|'
     r'(?:question|exclamation) marks?|commas?|dots?|tabs?|newlines?|'
@@ -414,7 +415,7 @@ def _collision_input(text, key):
     # A request for text output does not make input formatting literal.
     if _SORT.match(instruction):
         if isinstance(data, str):
-            data = _sort_data(instruction, data.strip())
+            data = _sort_data(instruction, data.strip().replace('−', '-'))
         if isinstance(data, tuple):
             numbers = tuple(n.replace(',', '.') for n in data if n)
             if numbers and all(re.fullmatch(_NUMBER, n) for n in numbers):
@@ -422,23 +423,27 @@ def _collision_input(text, key):
         return None
     if not isinstance(data, str):
         return None
-    if (re.match(r'(?:return (?:the )?(?:exact|literal|verbatim) (?:text|string)|'
-                 r'верни (?:точный текст|текст дословно))\b', instruction, re.I)
-            or _LITERAL_COUNT.match(instruction)):
+    literal = (_LITERAL_COUNT.match(instruction)
+               or re.match(r'(?:return (?:the )?(?:exact|literal|verbatim) (?:text|string)|'
+                           r'верни (?:точный текст|текст дословно))\b', instruction, re.I))
+    if re.match(r'(?:translate|переведи)\b', instruction, re.I) or (
+            literal and re.search(r'\b(?:quotes?|quoted|quotation marks?|кавычк\w*)\b', instruction, re.I)):
+        value = _quoted(data.strip())
+        return (instruction, value[1:-1]) if value else None
+    if literal:
         return request
-    if re.match(r'(?:translate|переведи)\b', instruction, re.I) and (value := _quoted(data.strip())):
-        return instruction, value[1:-1]
     selector = re.fullmatch(r'(count case-sensitive occurrences of )(\w+)( in .+)', instruction, re.I)
     if selector:
         return (selector[1], selector[3]), (selector[2], data)
+    numeric = data.strip().translate(_MATH_SIGNS)
     if re.match(r'(?:count|посчитай|подсчитай)\b', instruction, re.I):
-        condition = re.fullmatch(rf'{_RELATION}\.?', data.strip())
+        condition = re.fullmatch(rf'{_RELATION}\.?', numeric)
         if condition:
             return instruction, (condition[1].replace('==', '='), Decimal(condition[2]))
-        if condition := re.fullmatch(rf'count values {_RELATION}', instruction, re.I):
+        if condition := re.fullmatch(rf'count values {_RELATION}', instruction.translate(_MATH_SIGNS), re.I):
             return ('count values', data), (condition[1].replace('==', '='), Decimal(condition[2]))
     if re.match(r'(?:calculate|compute|посчитай|подсчитай)\b', instruction, re.I):
-        expression = re.fullmatch(rf'({_NUMBER})(?:\s*([-+*/])\s*({_NUMBER}))?\.?', data.strip())
+        expression = re.fullmatch(rf'({_NUMBER})(?:\s*([-+*/])\s*({_NUMBER}))?\.?', numeric)
         if expression:
             return instruction, (Decimal(expression[1]), expression[2], expression[3] and Decimal(expression[3]))
     return None
@@ -459,7 +464,8 @@ def independent_requests(db, config, attempts, *, candidate=None):
     records = db.execute("""
         SELECT s.attempt,s.prompt_key,s.profile_stamp,s.dialogue_hash,t.profile_id,t.harness,
                u.excerpt AS prompt,v.excerpt AS answer,m.owner,
-               u.excerpt=o.prompt AND u.case_key=s.prompt_key AS confirmed FROM followup_samples s
+               u.excerpt=o.prompt AND v.excerpt=o.answer AND u.case_key=s.prompt_key AS confirmed
+        FROM followup_samples s
         JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
         LEFT JOIN messages u ON u.seq=a.user_seq AND u.role='user'
         LEFT JOIN messages v ON v.seq=a.answer_seq AND v.role='assistant'
