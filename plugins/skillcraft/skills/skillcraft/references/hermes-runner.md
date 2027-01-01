@@ -141,7 +141,8 @@ uses fresh text-only sessions for both the solutions and their blind
 grading. The native proof lists distinct responding model IDs. If only
 some responses identify their model, `run.json` also records
 `partial_response_models: true`. A request without a response does not
-count as an unlabelled reply.
+count as an unlabelled reply. The runtime verifies both fields against
+the receipts. Archived runs can lack fields introduced after collection.
 
 ## Deterministic paired evaluation
 

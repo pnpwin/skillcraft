@@ -212,7 +212,7 @@ def natural_skill_load(rows, request, receipts, *, session_id, turn_id, request_
             'reason': 'skill_view was attempted but exact successful content was not confirmed'}
 
 
-def verify_saved_run(path, run):
+def verify_saved_run(path, run, *, fresh=False):
     for name in ('request.json', 'events.jsonl', 'hermes-proof.json', 'hermes-requests.json', 'response.txt'):
         if digest(path / name) != run['evidence_hashes'].get(name):
             raise ValueError(f'Hermes evidence hash mismatch: {name}')
@@ -228,8 +228,14 @@ def verify_saved_run(path, run):
         raise ValueError('Unsupported Hermes proof schema')
     event_rows = read_lines(path / 'events.jsonl')
     native, _ = native_events(event_rows)
-    observed = check_requests(read_json(path / 'hermes-requests.json'), request,
-                              native['session_id'], run['profile_home'], block=block)
+    receipts = read_json(path / 'hermes-requests.json')
+    observed = check_requests(receipts, request, native['session_id'], run['profile_home'], block=block)
+    # Archived runs may predate either field. Check every field supplied,
+    # and require the complete projection on the current invocation.
+    fields = response_model_fields(receipts, observed)
+    for name in ('response_models', 'partial_response_models'):
+        if (fresh or name in run) and run.get(name) != fields.get(name):
+            raise ValueError('Hermes response models do not match the receipts')
     selection = natural_skill_load(event_rows, request, read_json(path / 'natural-load-receipts.json'),
                                    session_id=native['session_id'], turn_id=observed['turn_id'],
                                    request_ids=observed['request_ids'], profile=run['profile_home']) if request.get('mode') == 'trigger' else None

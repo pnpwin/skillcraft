@@ -460,7 +460,7 @@ def _run_once(prompt, output, model, *, mode='quality', skill=None, skill_id=Non
     if harness == 'hermes' and result['status'] == 'completed':
         from scripts.hermes_runner import verify_saved_run
         try:
-            verify_saved_run(output, result)
+            verify_saved_run(output, result, fresh=True)
         except (OSError, ValueError, KeyError, TypeError) as error:
             result.update(status='artifact_error', error=str(error))
     write_json(output / 'run.json', result)
