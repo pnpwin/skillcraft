@@ -335,6 +335,23 @@ class ChoiceTests(ReplayFixture):
                            'Please count case-sensitive occurrences of a: A A a',
                            'Count occurrences of "A  B": A  B A B', 'Now count occurrences of "A B": A  B A B'])
 
+    def test_literal_input_includes_whitespace_after_the_separator(self):
+        self.check_inputs(['Count leading spaces after the colon: X', 'Please count leading spaces after the colon:  X',
+                           'Count tabs after the colon:\tX', 'Now count tabs after the colon: X',
+                           'Count newlines after the colon: X', 'Now count newlines after the colon:\nX',
+                           'Count dots after the colon: "A".', 'Please count dots after the colon: "A"',
+                           'Return the exact text after the colon: "A"',
+                           'Please return the exact text after the colon: "A" Thanks!'])
+
+    def test_literal_input_keeps_escape_spelling_and_leading_arguments(self):
+        self.check_inputs([r'Count backslashes in this text: "\u0041"', 'Please count backslashes in this text: "A"',
+                           'A is the target letter, count exact matches: A a a',
+                           'Please a is the target letter, count exact matches: A a a'])
+
+    def test_json_request_can_use_equivalent_string_spellings(self):
+        self.check_inputs([r'Extract value as JSON: {"k":"\u0041"}', 'Please extract value as JSON: {"k":"A"}'],
+                          copies=True, answer='"A"')
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',

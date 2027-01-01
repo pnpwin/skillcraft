@@ -266,30 +266,35 @@ def _request_keys(text):
     """Compare complete requests. Unwrap only an explicit request for the answer."""
     from scripts.learning_history import _spellings
 
-    keys = set()
-    for spelling in _spellings(text):
-        task = _INTRO.sub('', spelling.strip())
-        while wrapper := _ANSWER_WRAPPER.match(task):
-            value = task[wrapper.end():].lstrip(" \t\r\n:")
-            inner = _quoted(value)
-            nested = _INTRO.sub('', inner[1:-1].strip() if inner else value)
-            if not _standalone(nested):
-                break
-            task = nested
-        parts = re.split(r'[:\n]', task, maxsplit=1)
-        if len(parts) != 2:
-            continue
-        instruction, data = parts[0].strip(), parts[1].strip()
-        operation = _TRANSFORM.search(instruction)
-        if quoted := _quoted(data):
-            data = quoted
-        elif operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
-            data = _sort_data(data)
-        # A courtesy can change the capitalization of the opening verb.
-        # Keep the spelling and spacing of arguments, e.g. count "A" vs "a".
-        end = operation.end() if operation and not operation.start() else 1
-        keys.add((instruction[:end].lower() + instruction[end:], data))
-    return keys
+    task = _INTRO.sub('', text.strip())
+    while wrapper := _ANSWER_WRAPPER.match(task):
+        value = task[wrapper.end():].lstrip(" \t\r\n:")
+        inner = _quoted(value)
+        nested = _INTRO.sub('', inner[1:-1].strip() if inner else value)
+        if not _standalone(nested):
+            break
+        task = nested
+    parts = re.split(r'[:\n]', task, maxsplit=1)
+    if len(parts) != 2:
+        return set()
+    # Preserve the payload verbatim by default. Even the space after a
+    # colon can be the character the user asked the worker to count.
+    instruction, data = parts
+    operation = _TRANSFORM.search(instruction)
+    if operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
+        data = _sort_data(data.strip())
+    elif operation and operation[0].lower() in ('translate', 'переведи'):
+        data = _quoted(data.strip()) or data
+    # A courtesy can change the capitalization of an opening verb or
+    # preposition. Preserve literal arguments, including those before the verb.
+    if operation and not operation.start():
+        instruction = operation[0].lower() + instruction[operation.end():]
+    else:
+        instruction = re.sub(r'^(?:in|by|в|по)\b', lambda m: m[0].lower(), instruction, flags=re.I)
+    # Only interpret JSON escapes when the request actually calls for JSON.
+    if isinstance(data, str) and re.search(r'\bjson\b', instruction, re.I) and not _TEXT_INPUT.search(instruction):
+        return {(instruction, value) for value in _spellings(data)}
+    return {(instruction, data)}
 
 
 def independent_requests(db, config, attempts, *, candidate=None):
