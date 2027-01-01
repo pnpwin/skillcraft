@@ -454,10 +454,12 @@ Before spending comparison budget, the worker checks earlier completed
 requests in the journal even if they preceded publication or the current
 permission. A turn available to ordinary Reflect can already have influenced
 the skill. This check also covers turns with a different answer and turns
-without an optimizer receipt. It uses the retained full request when
-available. A pending question alone cannot establish that Reflect saw it.
-The worker repeats the check before dispatch. Capture still reserves
-provisional tasks without doing this history review.
+without an optimizer receipt. Both messages must have reached the journal
+before reservation. This includes earlier work recovered while the current
+answer was pending. A truncated preview alone cannot identify a shorter
+request. Learning uses the retained full text when available. The worker
+repeats the check before dispatch. Capture still reserves provisional
+tasks without doing this history review.
 
 The worker also checks earlier selections and completed trials for the
 publication, including trials that finished while this answer was pending.

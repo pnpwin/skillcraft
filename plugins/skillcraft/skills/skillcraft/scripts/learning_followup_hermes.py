@@ -9,7 +9,7 @@ from scripts import learning, learning_profile, learning_scheduler_registry
 from scripts.learning_automation import permits
 from scripts.learning_followup import grant
 from scripts.learning_followup_samples import (
-    _exists, _reads, _request, _request_key, _turn, different_input, prior_prompt_sql, reserve,
+    _exists, _reads, _request, _request_key, _turn, different_input, prior_turns_sql, reserve,
 )
 from scripts.learning_journal import _digest
 from scripts.learning_journal_hermes import _profile
@@ -161,15 +161,12 @@ def independent_of_mirrors(db, config, sample, prompt):
             # A restored journal can keep its identity while losing recent
             # attempts. Compare only the imported receipts and require all of them.
             found = 0
-            text, joins = prior_prompt_sql(source)
-            for key, earlier in source.execute(f"""
-                SELECT u.case_key,{text} FROM outcome_attempts a
-                JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
-                {joins}
+            for key, original_text, earlier in source.execute(f"""
+                SELECT t.case_key,t.original,t.request FROM outcome_attempts a
+                JOIN ({prior_turns_sql(source)}) t USING(user_seq,answer_seq)
                 WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'
-                  AND u.harness='hermes' AND v.harness=u.harness AND u.role='user' AND v.role='assistant'
-                  AND u.session=v.session AND u.turn=v.turn""", (json.dumps(attempts),)):
-                if key == sample['prompt_key'] and not different_input(prompt, earlier, key):
+                  AND t.harness='hermes'""", (json.dumps(attempts),)):
+                if key == sample['prompt_key'] and not different_input(prompt, original_text, key):
                     return False
                 if earlier and _request_key(earlier) == request_key:
                     return False

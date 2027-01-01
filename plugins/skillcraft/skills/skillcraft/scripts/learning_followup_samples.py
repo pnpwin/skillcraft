@@ -231,7 +231,7 @@ def _request(db, config, sample, row, held):
             or details.get('answer') != row['answer'] or _judge_text(row['prompt'], held) != row['prompt']
             or not _judge_text(row['answer'], held)):
         return None
-    if _earlier_request(db, row['user_seq'], row['prompt']):
+    if _earlier_request(db, row['answer_seq'], row['prompt']):
         return None
     return row['prompt']
 
@@ -435,26 +435,31 @@ def _request_key(text):
     return next(_request_keys(text), None)
 
 
-def prior_prompt_sql(db):
-    """Reconstruct completed inputs as seen by Reflect, including long prompts."""
-    joins = """LEFT JOIN observed_turns t ON t.harness=u.harness
-               AND t.session=u.session AND t.turn=u.turn"""
-    prompt = 't.prompt'
+def prior_turns_sql(db):
+    """Keep the original word-key check separate from complete requests seen by Reflect."""
+    join = ''
+    prompt = f'CASE WHEN length(u.excerpt)<{LEGACY_EXCERPT_LIMIT} THEN u.excerpt END'
     if _exists(db, 'task_prompts'):
-        joins += ' LEFT JOIN task_prompts p ON p.seq=u.seq AND p.pending_since IS NULL'
-        prompt = 'coalesce(p.excerpt,t.prompt)'
-    return f'CASE WHEN u.excerpt=t.prompt THEN {prompt} END', joins
+        join = 'LEFT JOIN task_prompts p ON p.seq=u.seq AND p.pending_since IS NULL'
+        prompt = f'coalesce(p.excerpt,{prompt})'
+    return f"""
+        SELECT u.seq AS user_seq,v.seq AS answer_seq,u.harness,u.case_key,
+               CASE WHEN u.excerpt=t.prompt THEN u.excerpt END AS original,
+               CASE WHEN u.excerpt=t.prompt AND v.excerpt=t.answer AND t.answer<>''
+                    THEN {prompt} END AS request
+        FROM messages u JOIN messages v USING(harness,session,turn)
+        LEFT JOIN observed_turns t USING(harness,session,turn)
+        {join}
+        WHERE u.role='user' AND v.role='assistant'"""
 
 
 def _earlier_request(db, before, prompt):
-    """Worker only. A pending question by itself has not supplied a training turn."""
+    """Worker only. Both messages must predate reservation, in either arrival order."""
     key = _request_key(prompt)
     if key is None:
         return True
-    text, joins = prior_prompt_sql(db)
-    rows = db.execute(f"""
-        SELECT {text} FROM messages u {joins}
-        WHERE u.seq<? AND u.role='user' AND u.excerpt IS NOT NULL""", (before,))
+    rows = db.execute(f"""SELECT request FROM ({prior_turns_sql(db)})
+                          WHERE user_seq<? AND answer_seq<?""", (before, before))
     return any(earlier and _request_key(earlier) == key for earlier, in rows)
 
 
@@ -601,7 +606,7 @@ def request(db, config, sample, held=None, *, rejected=()):
     if not text or learning.prompt_key(text) != sample['prompt_key']:
         return None
     if sample['profile_stamp'] and (_overlap(db, sample['user_seq'], sample['prompt_key'], text)
-                                    or _earlier_request(db, sample['user_seq'], text)):
+                                    or _earlier_request(db, sample['answer_seq'], text)):
         return None
     # A delayed answer can belong to a prompt that predates a completed comparison.
     # Check retained word-key collisions even across publication changes.
@@ -622,7 +627,7 @@ def pending(db, identity):
     if not _exists(db, 'followup_samples'):
         return []
     return db.execute("""
-        SELECT s.*,p.version,p.previous_version,p.opened_ms,p.after_seq,a.client,a.user_seq,t.profile_id
+        SELECT s.*,p.version,p.previous_version,p.opened_ms,p.after_seq,a.client,a.user_seq,a.answer_seq,t.profile_id
         FROM followup_samples s JOIN followup_publications p USING(source_id,publication_id,grant_id)
         JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
         WHERE s.grant_id=? AND s.status IN ('reserved','ready') AND a.user_seq>p.after_seq

@@ -416,6 +416,25 @@ class SampleTests(SampleFixture):
                                   JOIN messages m ON m.seq=a.user_seq WHERE s.status='ready'""")
             self.assertEqual(kept[0], 'other')
 
+    def test_a_partial_preview_cannot_supply_a_shorter_ordinary_request(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        self.inventory = learning.source_inventory(self.config)
+        original = 'Please Return the exact text: '.ljust(LEGACY_EXCERPT_LIMIT, 'x')
+        self.send('ordinary', original + 'y')
+        self.assertEqual(self.entered(), [])
+        self.open_window()
+        self.send('different', original.removeprefix('Please '))
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_blank_reply_cannot_establish_a_completed_training_turn(self):
+        self.inventory = learning.source_inventory(self.config)
+        self.send('ordinary', 'Please ' + REQUEST, answer='')
+        self.assertEqual(self.entered(), [])
+        self.open_window()
+        self.send('different', REQUEST)
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_ordinary_request_uses_the_same_field_identity_as_a_trial(self):
         self.inventory = learning.source_inventory(self.config)
         data = '{"part": 23, "Part": 23}'

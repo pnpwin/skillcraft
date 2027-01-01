@@ -829,15 +829,30 @@ class ReplayTests(ReplayFixture):
         self.assertEqual(self.scheduled()['matched_tasks'], 0)
         self.assertEqual(self.calls, [])
 
-    def test_completed_earlier_request_is_rechecked_before_trial(self):
+    def test_recovered_copy_available_to_reflect_before_reservation_blocks_trial(self):
+        from scripts import learning_desktop
+
+        self.open_window()
+        learning.observe(self.project, 'codex', 'candidate', 'first', 'user', REQUEST, [],
+                         defer_feedback=True)
+        with learning.connection(self.config) as db:
+            self.assertTrue(learning_desktop._insert_pair(
+                db, self.config, 'past', 'turn', 'Kindly ' + REQUEST, ANSWER, allow_partial=True))
+        self.assertEqual(self.entered(), [('past', 'turn')])
+        self.send('candidate', send_user=False)
+        self.assertEqual(self.scheduled()['matched_tasks'], 0)
+        self.assertEqual(self.calls, [])
+
+    def test_pending_question_completed_after_reservation_stays_out_of_reflect(self):
         self.open_window()
         learning.observe(self.project, 'codex', 'earlier', 'first', 'user', 'Kindly ' + REQUEST, [],
                          defer_feedback=True)
         self.send('candidate')
         self.assertEqual(self.assess()['ready'], 1)
         self.send('earlier', send_user=False, start=None)
-        self.assertEqual(self.scheduled()['matched_tasks'], 0)
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.assertEqual(len(self.calls), 4)
 
     def test_scheduled_worker_measures_a_revision_once_without_training_on_the_task(self):
         self.rules['harnesses']['codex']['judge_model'] = 'other-model#low'
