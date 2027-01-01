@@ -1,8 +1,10 @@
 """Report-only selection on prospective forced-use trials. Never authorizes a change."""
 from collections import defaultdict
+import re
 import sqlite3
 
 from scripts.learning_followup_samples import independent_requests
+from scripts.learning_followup_scoring import HERMES_PROTOCOL
 from scripts.learning_journal import _digest
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
 
@@ -17,6 +19,10 @@ def _series(key, rows, arms, *, independent=True):
         return stats, None, 'dependent_inputs'
     if len(complete) != len(rows):
         return stats, None, 'incomplete_comparison'
+    # Historical pairs and charges remain visible. Their old digest
+    # cannot distinguish a stable respondent from a model switch.
+    if stats['client'] == 'hermes' and not re.fullmatch(HERMES_PROTOCOL + r'[0-9a-f]{64}', str(stats['protocol'])):
+        return stats, None, 'unconfirmed_response_models'
     successes = {arm: {i for i, g in enumerate(complete) if g[arm] == 'pass'} for arm in arms}
     any_pass = set().union(*successes.values())
     if not any_pass:
@@ -71,7 +77,7 @@ def _choose(db, config, series, event, erased, regression):
     if not independent:
         return dict(report, reason='dependent_inputs')
     reasons = {reason for _, choice, reason in scores if not choice}
-    for reason in ('incomplete_comparison', 'conflicting_results', 'no_success',
+    for reason in ('incomplete_comparison', 'unconfirmed_response_models', 'conflicting_results', 'no_success',
                    'quality_parity_unproven', 'insufficient_evidence'):
         if reason in reasons:
             return dict(report, reason=reason)

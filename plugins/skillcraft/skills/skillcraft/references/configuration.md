@@ -576,6 +576,9 @@ An eligible scheduled pass can then start one
 [blind comparison](continuous-outcomes.md#blind-comparisons). It uses the
 approved `model` for all solutions and `judge_model` for grading. If the
 route omits `judge_model`, the grader uses `model` in a separate session.
+Hermes also needs a single confirmed responding model per call. The
+[comparison report](continuous-outcomes.md#blind-comparisons) separates
+changes in the actual solver or grader without any additional setting.
 A new skill needs three calls. A revision needs four. The scheduler
 reserves them together. Each prompt is limited to 128,000 UTF-8 bytes.
 The byte limit covers prompt text, excluding transport and client overhead.

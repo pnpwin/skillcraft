@@ -55,6 +55,18 @@ class HermesRunnerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(after={**self.after, 'api_request_id': 'unrelated'})
 
+    def test_repeated_response_with_a_missing_model_is_distinct_from_a_retry(self):
+        second = dict(self.before, api_request_id='two')
+        final = dict(self.after, api_request_id='two')
+        complete = [self.before, self.after, second, final]
+        partial = [*complete[:-1], dict(final, response_model=None)]
+        for rows, missing in [(complete, False), (partial, True), (complete[:-1], False)]:
+            proof = hermes_runner.check_requests(rows, self.request, 'native-session', self.profile, block=None)
+            self.assertEqual(proof['response_models'], ['example-served'])
+            fields = hermes_runner.response_model_fields(rows, proof)
+            self.assertEqual(fields['response_models'], proof['response_models'])
+            self.assertEqual(fields.get('partial_response_models', False), missing)
+
     def test_text_judge_requires_an_empty_native_tool_list(self):
         self.request.update(mode='judge', text_only=True)
         self.assertEqual(self.check(before={**self.before, 'tools': []})['response_models'], ['example-served'])

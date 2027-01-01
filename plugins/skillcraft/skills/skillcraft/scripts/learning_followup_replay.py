@@ -140,7 +140,16 @@ def _receipt(run, trial, model, sessions, environments, judging):
             or harness == 'codex' and env.get('isolated_dynamic_tools') is not True):
         raise _Skip('unconfirmed_environment')
     sessions.add(sid)
-    environment = _digest(environment_identity(run))
+    identity = environment_identity(run)
+    if harness == 'hermes':
+        # The runner reports distinct IDs. A text-only arm needs one
+        # identifiable respondent, even if a provider retried the request.
+        served = run.get('response_models')
+        if (not isinstance(served, list) or len(served) != 1 or run.get('partial_response_models')
+                or not isinstance(served[0], str) or not served[0].strip()):
+            raise _Skip('unconfirmed_environment')
+        identity['response_model'] = served[0]
+    environment = _digest(identity)
     if not judging and environments and environment != environments[0]:
         raise _Skip('environment_changed')
     environments.append(environment)
@@ -232,6 +241,8 @@ def _run(db, sample, trial):
     except (RuntimeError, *_UNAVAILABLE):
         state = 'invalid'
     protocol = _digest(trial['protocol'], environments[0], environments[-1]) if grades else trial['protocol']
+    if grades and trial['harness'] == 'hermes':
+        protocol = scoring.HERMES_PROTOCOL + protocol
     return results.finish(db, sample, state, usage, grades, trial['check'], protocol)
 
 

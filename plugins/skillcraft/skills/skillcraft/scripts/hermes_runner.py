@@ -143,6 +143,15 @@ def check_requests(rows, request, session, home, *, block):
             'response_models': sorted({r['response_model'] for r in responses.values() if r.get('response_model')})}
 
 
+def response_model_fields(receipts, proof):
+    """Keep the original proof format. Its model list omits unlabelled replies."""
+    fields = {'response_models': proof['response_models']}
+    if fields['response_models'] and any(not row.get('response_model') for row in receipts
+                                        if row['phase'] == 'response'):
+        fields['partial_response_models'] = True
+    return fields
+
+
 def natural_skill_load(rows, request, receipts, *, session_id, turn_id, request_ids, profile):
     """Classify native Hermes skill_view evidence: exact load, no load, or unknown."""
     if not (request.get('mode') == 'trigger' and not request.get('attach_skill')
@@ -784,7 +793,7 @@ def run(request, *, dispatch=None):
                             triggered=(selection['status'] == 'loaded' if selection and selection['status'] != 'unknown' else None)
                                       if selection is not None else None,
                             skill_selection=selection,
-                            response_models=proof['response_models'],
+                            **response_model_fields(receipts, proof),
                             duration_ms=final.get('duration_ms'), usage={
                                 key: usage[key] for key in ('input', 'output', 'total', 'cache_read', 'cache_write') if key in usage})
         except BaseException as error:
