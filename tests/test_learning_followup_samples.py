@@ -218,6 +218,7 @@ class SampleTests(SampleFixture):
                 dict(id=name, user='Return the middle label.', assistant='elm')])
             for name, prompt in [('copy', 'Kindly ' + REQUEST), ('quoted', f'Earlier task: «Kindly {REQUEST}»'),
                                  ('role', f'User: Kindly {REQUEST}\nAssistant: Another response.'),
+                                 ('reply', f'Reply to "Kindly {REQUEST}".'),
                                  ('block', f'> Kindly {REQUEST}'),
                                  ('line', f'First request:\nKindly {REQUEST}\nEnd of request.'),
                                  ('other', 'Sort these values: 1, 2.')]]
@@ -239,7 +240,22 @@ class SampleTests(SampleFixture):
             blocked = protected(db)
             self.assertTrue(blocked('codex', 'quote', [f'Earlier task: ‘Kindly {request}’']))
             self.assertFalse(blocked('codex', 'line', [f'Kindly {request}\nfor more']))
+            self.assertFalse(blocked('codex', 'data', [f'Kindly {request}\nopen']))
+            self.assertFalse(blocked('codex', 'role', [f'User: Kindly {request}\nblue\nAssistant: 12']))
             self.assertFalse(blocked('codex', 'space', ['Kindly ' + request.replace('ready', ' ready')]))
+
+    def test_multiline_transcript_preserves_a_complete_request(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        request = 'Count characters in this text: red\nblue'
+        self.send('held', 'Please ' + request, answer='8')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'user', [f'User: Kindly {request}\nAssistant: 7']))
+            self.assertTrue(blocked('codex', 'block', ['> Kindly Count characters in this text: red\n> blue']))
+            self.assertFalse(blocked('codex', 'other', [f'User: Kindly {request}berry\nAssistant: 13']))
 
     def test_select_one_pending_task_without_withholding_the_rest_of_learning(self):
         self.open_window()

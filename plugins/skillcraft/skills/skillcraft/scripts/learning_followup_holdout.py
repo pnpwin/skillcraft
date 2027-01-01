@@ -67,28 +67,44 @@ def _fingerprints(db, source=None):
 
 
 def _requests(text):
-    """Keep complete inputs intact. A transcript can also contain a framed request."""
-    from scripts.learning_followup_samples import _QUOTES, _standalone
+    """Match complete requests first, then explicit transcript boundaries."""
+    from scripts.learning_followup_samples import _QUOTES, _TRANSFORM
+
+    def instruction(value):
+        head = re.split(r'[:\n]', value.lstrip(), maxsplit=1)[0]
+        operation = _TRANSFORM.search(head)
+        return (operation and not head.startswith('>')
+                and not any(mark in head[:operation.start()] for mark in _QUOTES))
 
     yield text
-    if not text.lstrip().startswith(('>', *_QUOTES)) and _standalone(text):
-        # A second line can be part of a literal input, not a second turn.
+    # Test the instruction only. A payload containing e.g. "open" can
+    # disqualify a replay, but that does not make it two different turns.
+    if instruction(text):
         return
-    for line in text.splitlines():
-        body = line.lstrip('> \t')
-        if body != text:
-            yield body
-        if ':' in body and not _standalone(body):
-            # A speaker label is outside the quoted request.
-            yield body.partition(':')[2]
+    if text.lstrip().startswith('>'):
+        text = re.sub(r'(?m)^[ \t]*> ?', '', text)
+        yield text
+    for turn in re.split(r'(?im)^[ \t]*(?:user|assistant|пользователь|ассистент):[ \t]*', text):
+        if not turn:
+            continue
+        if turn != text:
+            yield turn
+        if instruction(turn):
+            continue
+        for line in turn.splitlines():
+            body = line.lstrip('> \t')
+            if body != turn:
+                yield body
+            if ':' in body and not instruction(body):
+                yield body.partition(':')[2]
 
-    # Apostrophes within words do not close a quote. Use the original
-    # characters for the actual comparison, including the apostrophes.
-    boundaries = re.sub(r"(?<=\w)['’](?=\w)", '_', text)
-    for left, right in _QUOTES.items():
-        if left in boundaries:
-            for match in re.finditer(rf'{left}([^{left}{right}]+){right}', boundaries):
-                yield text[match.start(1):match.end(1)]
+        # Apostrophes within words do not close a quote. Compare the
+        # original text, including the apostrophes.
+        boundaries = re.sub(r"(?<=\w)['’](?=\w)", '_', turn)
+        for left, right in _QUOTES.items():
+            if left in boundaries:
+                for match in re.finditer(rf'{left}([^{left}{right}]+){right}', boundaries):
+                    yield turn[match.start(1):match.end(1)]
 
 
 def _matcher(retained):

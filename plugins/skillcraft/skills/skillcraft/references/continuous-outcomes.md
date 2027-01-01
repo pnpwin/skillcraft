@@ -504,9 +504,10 @@ Check the selection counts before interpreting results.
 The selected session, retries, recognized copies and quoted exchanges
 remain separate from optimizer inputs, including later history imports.
 Learning uses the same request comparison described above to recognize
-copies in complete messages and framed requests in later history, including
-quotes, speaker labels and block quotes. A second line of a complete
-transformation request can belong to its input.
+copies in complete messages and quoted requests in later history. It keeps
+multiline input together when a message is a block quote or uses explicit
+speaker labels such as `User:` and `Assistant:`. It does not interpret words
+inside a literal input as instructions to split the message.
 It checks before planning and again before dispatch. For example, changing
 “Please sort” to “Kindly sort” and giving a different answer does not
 release a copy for training. Other tasks in the same batch can still
