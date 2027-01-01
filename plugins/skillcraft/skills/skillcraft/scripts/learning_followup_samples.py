@@ -250,6 +250,7 @@ _DECIMAL_COMMA = re.compile(
     r'commas?\s+(?:(?:as|is)\s+(?:(?:the|a)\s+)?)?decimal\s+(?:separators?|marks?)|'
     r'десятичн\w*(?:\s+разделител\w*)?[\s—-]+запят\w*|'
     r'запят\w*[\s—-]+(?:как\s+)?десятичн\w*\s+разделител\w*)\b', re.I)
+_NEGATION = re.compile(r"\b(?:no|not|never|avoid|without|don['’]t|без|не|нет)\b", re.I)
 
 
 def _sort_data(instruction, data):
@@ -258,7 +259,9 @@ def _sort_data(instruction, data):
     if re.fullmatch(r'[\d.,;+\s-]+', numbers):
         # A decimal comma before a digit belongs to the number. A comma
         # followed by whitespace can still separate two such numbers.
-        separators = r'(?:[;\s]|,(?!\d))+' if _DECIMAL_COMMA.search(instruction) else r'[,;\s]+'
+        decimal_comma = any(_DECIMAL_COMMA.search(part) and not _NEGATION.search(part)
+                            for part in re.split(r'[,;.]', instruction))
+        separators = r'(?:[;\s]|,(?!\d))+' if decimal_comma else r'[,;\s]+'
         return tuple(re.split(separators, numbers))
     if ',' not in items and ';' not in items:
         return data

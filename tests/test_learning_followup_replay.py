@@ -246,6 +246,14 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs(['Sort numbers: 7,5,1,2', 'Please sort numbers: 7;5;1;2',
                            'Kindly sort numbers: 7 5 1 2'], copies=True)
 
+    def test_negated_decimal_commas_do_not_create_more_trials(self):
+        task = 'Sort numbers without decimal commas: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_negated_decimal_commas_in_russian_keep_list_separators(self):
+        task = 'Отсортируй числа без десятичной запятой: '
+        self.check_inputs([task + '7,5; 1,2', 'Пожалуйста, ' + task + '7;5;1;2'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:
