@@ -239,8 +239,11 @@ class SampleTests(SampleFixture):
         with learning.connection(self.config) as db:
             blocked = protected(db)
             self.assertTrue(blocked('codex', 'quote', [f'Earlier task: ‘Kindly {request}’']))
+            self.assertTrue(blocked('codex', 'list', [f'List the errors in the earlier task: «Kindly {request}»']))
             self.assertFalse(blocked('codex', 'line', [f'Kindly {request}\nfor more']))
             self.assertFalse(blocked('codex', 'data', [f'Kindly {request}\nopen']))
+            self.assertFalse(blocked('codex', 'wrapped', [f'Kindly\n{request}\nopen']))
+            self.assertFalse(blocked('codex', 'label', [f'> Kindly {request}\n> Assistant: blue']))
             self.assertFalse(blocked('codex', 'role', [f'User: Kindly {request}\nblue\nAssistant: 12']))
             self.assertFalse(blocked('codex', 'space', ['Kindly ' + request.replace('ready', ' ready')]))
 

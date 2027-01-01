@@ -67,23 +67,30 @@ def _fingerprints(db, source=None):
 
 
 def _requests(text):
-    """Match complete requests first, then explicit transcript boundaries."""
-    from scripts.learning_followup_samples import _QUOTES, _TRANSFORM
+    """Match complete requests, quoted material and explicitly framed turns."""
+    from scripts.learning_followup_samples import _INTRO, _QUOTES, _TRANSFORM
 
     def instruction(value):
-        head = re.split(r'[:\n]', value.lstrip(), maxsplit=1)[0]
-        operation = _TRANSFORM.search(head)
-        return (operation and not head.startswith('>')
-                and not any(mark in head[:operation.start()] for mark in _QUOTES))
+        task = _INTRO.sub('', value.lstrip())
+        return _TRANSFORM.search(re.split(r'[:\n]', task, maxsplit=1)[0])
 
     yield text
-    # Test the instruction only. A payload containing e.g. "open" can
-    # disqualify a replay, but that does not make it two different turns.
-    if instruction(text):
-        return
     if text.lstrip().startswith('>'):
         text = re.sub(r'(?m)^[ \t]*> ?', '', text)
         yield text
+
+    # Compare explicitly quoted material even inside another instruction.
+    # An apostrophe within a word is not a closing quote.
+    boundaries = re.sub(r"(?<=\w)['’](?=\w)", '_', text)
+    for left, right in _QUOTES.items():
+        if left in boundaries:
+            for match in re.finditer(rf'{left}([^{left}{right}]+){right}', boundaries):
+                yield text[match.start(1):match.end(1)]
+
+    # A complete request owns its entire payload, including any role
+    # labels in the data. A transcript can contain several such requests.
+    if instruction(text):
+        return
     for turn in re.split(r'(?im)^[ \t]*(?:user|assistant|пользователь|ассистент):[ \t]*', text):
         if not turn:
             continue
@@ -97,14 +104,6 @@ def _requests(text):
                 yield body
             if ':' in body and not instruction(body):
                 yield body.partition(':')[2]
-
-        # Apostrophes within words do not close a quote. Compare the
-        # original text, including the apostrophes.
-        boundaries = re.sub(r"(?<=\w)['’](?=\w)", '_', turn)
-        for left, right in _QUOTES.items():
-            if left in boundaries:
-                for match in re.finditer(rf'{left}([^{left}{right}]+){right}', boundaries):
-                    yield turn[match.start(1):match.end(1)]
 
 
 def _matcher(retained):
