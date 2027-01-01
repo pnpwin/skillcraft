@@ -457,8 +457,11 @@ the supplied data. Adding “Please” or asking for the answer to the same
 quoted sorting task does not earn another trial. The worker recognizes
 common introductions and acknowledgements outside a quoted translation
 input. For simple sorting requests such as “Sort numbers” it also recognizes
-a closing after a list and equivalent separators between numbers. It keeps
-sort direction and retains the supplied text for literal tasks such as
+a closing after a list and equivalent separators between numbers. If the
+request specifies a decimal comma, `7,5; 1,2` contains two numbers and
+`7;5;1;2` contains four. Changing the spacing after the semicolon does
+not supply new data. The worker keeps sort direction and retains the
+supplied text for literal tasks such as
 counting characters or sorting phrases. For example, “no” and “no thanks”
 are different phrases. For a direct request to extract JSON values
 or a named top-level field, the worker compares decoded strings and keeps

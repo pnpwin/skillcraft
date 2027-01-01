@@ -219,6 +219,33 @@ class ChoiceTests(ReplayFixture):
                            'Sort values: 8.5, 16, 42.', 'Kindly sort values: 8, 5, 16, 42.',
                            'Sort a list. Use these values: 2, 3.', 'Sort a list. Use these values: 2, 4.'])
 
+    def test_decimal_commas_do_not_merge_independent_trials(self):
+        task = 'Sort numbers using a decimal comma and semicolons between numbers: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2',
+                           *(task + f'{24 + i}; {12 + i}' for i in range(5))])
+        choice = self.choice('published', 'consistent_wins')
+        self.assertEqual(choice['groups'][0]['weakest_wins'], 7)
+        self.assertEqual(self.entered(), [])
+
+    def test_decimal_comma_is_data_in_either_language(self):
+        self.check_inputs(['Sort numbers with commas as decimal separators: -2,5; 1',
+                           'Please sort numbers with commas as decimal separators: -2;5;1',
+                           'Отсортируй числа с десятичной запятой: 7,5; 1,2',
+                           'Пожалуйста, отсортируй числа с десятичной запятой: 7;5;1;2',
+                           'Sort numbers, the decimal separator is a comma: 3,5; 2',
+                           'Kindly sort numbers, the decimal separator is a comma: 3;5;2',
+                           'Отсортируй числа, десятичный разделитель — запятая: 4,1; 0',
+                           'Прошу отсортируй числа, десятичный разделитель — запятая: 4;1;0'])
+
+    def test_reformatting_decimal_numbers_is_still_one_trial(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7,5;1,2.',
+                           'Kindly ' + task + '7,5 1,2', 'Now ' + task + '7,5, 1,2'], copies=True)
+
+    def test_ordinary_numeric_separators_are_still_equivalent(self):
+        self.check_inputs(['Sort numbers: 7,5,1,2', 'Please sort numbers: 7;5;1;2',
+                           'Kindly sort numbers: 7 5 1 2'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:

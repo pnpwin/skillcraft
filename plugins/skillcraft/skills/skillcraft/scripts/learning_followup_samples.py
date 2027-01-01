@@ -245,12 +245,21 @@ def _quoted(text):
         return value
 
 
-def _sort_data(data):
+_DECIMAL_COMMA = re.compile(
+    r'\b(?:decimal(?:\s+(?:separator|mark)(?:\s+is)?(?:\s+a)?)?[\s-]+commas?|'
+    r'commas?\s+(?:(?:as|is)\s+(?:(?:the|a)\s+)?)?decimal\s+(?:separators?|marks?)|'
+    r'десятичн\w*(?:\s+разделител\w*)?[\s—-]+запят\w*|'
+    r'запят\w*[\s—-]+(?:как\s+)?десятичн\w*\s+разделител\w*)\b', re.I)
+
+
+def _sort_data(instruction, data):
     items = _CLOSING.sub('', data)
     numbers = items.rstrip('.!?')
-    # Only numeric lists have unambiguous interchangeable separators.
     if re.fullmatch(r'[\d.,;+\s-]+', numbers):
-        return tuple(re.split(r'[,;\s]+', numbers))
+        # A decimal comma before a digit belongs to the number. A comma
+        # followed by whitespace can still separate two such numbers.
+        separators = r'(?:[;\s]|,(?!\d))+' if _DECIMAL_COMMA.search(instruction) else r'[,;\s]+'
+        return tuple(re.split(separators, numbers))
     if ',' not in items and ';' not in items:
         return data
     # In a last item like "no thanks", the last word is data. Without
@@ -330,7 +339,7 @@ def _request_key(text):
     instruction, data = parts
     operation = _TRANSFORM.search(instruction)
     if operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
-        data = _sort_data(data.strip())
+        data = _sort_data(instruction, data.strip())
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
     elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели'):
