@@ -279,13 +279,16 @@ def _request_keys(text):
         parts = re.split(r'[:\n]', task, maxsplit=1)
         if len(parts) != 2:
             continue
-        instruction, data = parts[0], parts[1].strip()
+        instruction, data = parts[0].strip(), parts[1].strip()
         operation = _TRANSFORM.search(instruction)
         if quoted := _quoted(data):
             data = quoted
         elif operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
             data = _sort_data(data)
-        keys.add((' '.join(instruction.casefold().split()), data))
+        # A courtesy can change the capitalization of the opening verb.
+        # Keep the spelling and spacing of arguments, e.g. count "A" vs "a".
+        end = operation.end() if operation and not operation.start() else 1
+        keys.add((instruction[:end].lower() + instruction[end:], data))
     return keys
 
 

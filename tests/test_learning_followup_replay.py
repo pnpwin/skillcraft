@@ -330,6 +330,11 @@ class ChoiceTests(ReplayFixture):
                            'Sort these comma-separated phrases: yes, no thanks',
                            'Sort items: first, no', 'Sort items: first, no thanks'])
 
+    def test_instruction_arguments_preserve_literal_case_and_spacing(self):
+        self.check_inputs(['Count case-sensitive occurrences of A: A A a',
+                           'Please count case-sensitive occurrences of a: A A a',
+                           'Count occurrences of "A  B": A  B A B', 'Now count occurrences of "A B": A  B A B'])
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',
