@@ -179,56 +179,43 @@ class ChoiceTests(ReplayFixture):
             db.execute("UPDATE followup_samples SET prompt_key=(SELECT min(prompt_key) FROM followup_samples)")
         self.choice('abstain', 'dependent_inputs')
 
-    def test_wrapped_requests_do_not_earn_extra_wins_or_spend_calls(self):
+    def check_inputs(self, prompts, *, copies=False, answer='Completed'):
+        """One synthetic budget window per arrival. Check the cumulative cost after every task."""
         self.open_window()
         with patch.object(results, 'time') as clock:
             clock.time.return_value = time.time()
-            for i, prefix in enumerate(('Please ', 'Now ', '', 'Please just ', 'Также ', 'Kindly ', 'Also ')):
+            for i, prompt in enumerate(prompts):
                 clock.time.return_value += 90000
-                self.send(f'day{i}', prefix + 'Sort these values: 42, 16, 8.', answer='8, 16, 42')
+                self.send(f'day{i}', prompt, answer=answer)
                 report = self.scheduled()
-        self.assertEqual(len(self.calls), 4)
-        self.assertEqual(report['matched_tasks'], 1)
+                expected = 1 if copies else i + 1
+                self.assertEqual(report['matched_tasks'], expected, prompt)
+                self.assertEqual(len(self.calls), 4 * expected, prompt)
+        return report
+
+    def test_wrapped_requests_do_not_earn_extra_wins_or_spend_calls(self):
+        prefixes = ('Please ', 'Now ', '', 'Please just ', 'Также ', 'Kindly ', 'Also ')
+        report = self.check_inputs([p + 'Sort these values: 42, 16, 8.' for p in prefixes],
+                                   copies=True, answer='8, 16, 42')
         self.assertEqual(sum(report['exclusions'].values()), 6)
         self.assertEqual(self.choice('abstain', 'insufficient_evidence')['groups'][0]['weakest_wins'], 1)
         self.assertEqual(self.entered(), [])
 
     def test_wrappers_and_trailing_comments_are_not_new_inputs(self):
-        self.open_window()
         request = 'Sort numbers: 3, 1, 2'
         texts = [f"Format the answer to this request: '{request}'",
                  f'Return the answer to: “{request}”', f'Return the answer to: {request}. Thanks!',
                  request + '. Thank you!', request + '. Much appreciated!']
-        with patch.object(results, 'time') as clock:
-            clock.time.return_value = time.time()
-            for i, prompt in enumerate(texts):
-                clock.time.return_value += 90000
-                self.send(f'day{i}', prompt, answer='1, 2, 3')
-                self.assertEqual(self.scheduled()['matched_tasks'], 1)
-        self.assertEqual(len(self.calls), 4)
+        self.check_inputs(texts, copies=True, answer='1, 2, 3')
 
     def test_two_different_comments_cannot_supply_a_second_win(self):
-        self.open_window()
-        with patch.object(results, 'time') as clock:
-            clock.time.return_value = time.time()
-            for i, suffix in enumerate(('Thanks!', 'Much appreciated!')):
-                clock.time.return_value += 90000
-                self.send(f'day{i}', f'Sort these values: 42, 16, 8. {suffix}', answer='8, 16, 42')
-                self.assertEqual(self.scheduled()['matched_tasks'], 1)
-        self.assertEqual(len(self.calls), 4)
+        self.check_inputs(['Sort these values: 42, 16, 8. Thanks!', 'Sort these values: 42, 16, 8. Much appreciated!'],
+                          copies=True, answer='8, 16, 42')
 
     def test_punctuation_in_the_data_can_change_the_task(self):
-        self.open_window()
-        inputs = ['Sort values: -42, 16, 8.', 'Please sort values: 42, 16, 8.',
-                  'Sort values: 8.5, 16, 42.', 'Kindly sort values: 8, 5, 16, 42.',
-                  'Sort a list. Use these values: 2, 3.', 'Sort a list. Use these values: 2, 4.']
-        with patch.object(results, 'time') as clock:
-            clock.time.return_value = time.time()
-            for i, prompt in enumerate(inputs):
-                clock.time.return_value += 90000
-                self.send(f'day{i}', prompt, answer='Sorted values')
-                self.assertEqual(self.scheduled()['matched_tasks'], i + 1)
-        self.assertEqual(len(self.calls), 24)
+        self.check_inputs(['Sort values: -42, 16, 8.', 'Please sort values: 42, 16, 8.',
+                           'Sort values: 8.5, 16, 42.', 'Kindly sort values: 8, 5, 16, 42.',
+                           'Sort a list. Use these values: 2, 3.', 'Sort a list. Use these values: 2, 4.'])
 
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
@@ -278,27 +265,33 @@ class ChoiceTests(ReplayFixture):
         self.assertEqual(len(self.calls), 8)
 
     def test_shared_sentence_or_json_field_is_not_a_complete_copy(self):
-        self.open_window()
-        inputs = ['Translate: Hello. Today is Friday.', 'Translate: Hello. Today is Monday.',
-                  'Sort these items: 1. Apple 2. Book', 'Sort these items: 1. Orange 2. Book',
-                  'Count fields: {"a":1, "list":[3,4]}', 'Count fields: {"a":2, "list":[3,4]}']
-        with patch.object(results, 'time') as clock:
-            clock.time.return_value = time.time()
-            for i, prompt in enumerate(inputs):
-                clock.time.return_value += 90000
-                self.send(f'day{i}', prompt, answer='Completed')
-                self.assertEqual(self.scheduled()['matched_tasks'], i + 1)
-        self.assertEqual(len(self.calls), 24)
+        self.check_inputs(['Translate: Hello. Today is Friday.', 'Translate: Hello. Today is Monday.',
+                           'Sort these items: 1. Apple 2. Book', 'Sort these items: 1. Orange 2. Book',
+                           'Count fields: {"a":1, "list":[3,4]}', 'Count fields: {"a":2, "list":[3,4]}'])
+
+    def test_one_text_task_with_different_closings_cannot_choose_a_winner(self):
+        endings = ('Thanks!', 'Much appreciated!', 'Cheers!', 'Please help!', 'All good!', 'Many thanks!', 'Take care!')
+        self.check_inputs(['Sort fruits: pear, apple. ' + s for s in endings], copies=True, answer='apple, pear')
+        self.assertEqual(self.choice('abstain', 'insufficient_evidence')['complete_tasks'], 1)
+
+    def test_wrapper_does_not_need_an_extra_colon_before_a_quoted_task(self):
+        self.check_inputs(['Sort numbers: 3, 1, 2', 'Return the answer to “Sort numbers: 3, 1, 2”',
+                           'Please return this task: “Sort numbers: 3, 1, 2”',
+                           'Please do the following sort: "Sort numbers: 3, 1, 2." Thanks.'],
+                          copies=True, answer='1, 2, 3')
+
+    def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
+        self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
+                           'Please sort these values: 42, 16, 8. Use ascending order.',
+                           'Translate the result to French: “Sort these color names: green, blue.”',
+                           'Translate the result to Spanish: “Sort these color names: green, blue.”',
+                           'Translate: Hello. Sort numbers: 3, 1, 2', 'Translate: Goodbye. Sort numbers: 3, 1, 2',
+                           'Translate: Good morning. Thanks!', 'Translate: Good morning. Cheers!',
+                           'Return the answer in French to: “Sort these color names: green, blue.”',
+                           'Return the answer in Spanish to: “Sort these color names: green, blue.”'])
 
     def test_longer_numeric_input_is_a_distinct_task(self):
-        self.open_window()
-        with patch.object(results, 'time') as clock:
-            clock.time.return_value = time.time()
-            for i, values in enumerate(('42, 16, 8.', '42, 16, 8.5.', '42, 16, 8, 92.')):
-                clock.time.return_value += 90000
-                self.send(f'day{i}', 'Sort these values: ' + values, answer='Sorted values')
-                self.assertEqual(self.scheduled()['matched_tasks'], i + 1)
-        self.assertEqual(len(self.calls), 12)
+        self.check_inputs(['Sort these values: ' + data for data in ('42, 16, 8.', '42, 16, 8.5.', '42, 16, 8, 92.')])
 
     def test_late_answer_to_earlier_copy_cannot_repeat_a_consumed_trial(self):
         self.open_window()
@@ -314,15 +307,8 @@ class ChoiceTests(ReplayFixture):
         self.assertEqual((report['matched_tasks'], report['ready']), (1, 0))
 
     def test_distinct_inputs_can_have_identical_answers(self):
-        self.open_window()
-        with patch.object(results, 'time') as clock:
-            clock.time.return_value = time.time()
-            for i in range(7):
-                clock.time.return_value += 90000
-                self.send(f'day{i}', f'Please count these values: {42 + i}, 16, 8.', answer='3 values')
-                self.scheduled()
+        self.check_inputs([f'Please count these values: {42 + i}, 16, 8.' for i in range(7)], answer='3 values')
         self.assertEqual(self.choice('published')['groups'][0]['weakest_wins'], 7)
-        self.assertEqual(len(self.calls), 28)
 
     def test_stored_copy_keeps_pairs_and_costs_without_an_independent_leader(self):
         from scripts.learning_journal import _digest

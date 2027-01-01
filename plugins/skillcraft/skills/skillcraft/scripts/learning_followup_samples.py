@@ -215,35 +215,45 @@ def _request(db, config, sample, row, held):
     return row['prompt']
 
 
+# Only remove a separate acknowledgement. Other trailing sentences can
+# change either the supplied text or what the user wants done with it.
+_CLOSING = re.compile(
+    r'(?<=[.!?"»”’\'])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
+    r'(?:much\s+)?appreciated|cheers|please(?: help)?|all good|take care|'
+    r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z', re.I)
+_ANSWER_WRAPPER = re.compile(
+    r'(?:return|render|format)\s+(?:(?:the|an?|this|following)\s+)*(?:answer|response|result|output|task|request)'
+    r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'
+    r'(?:верни|оформи)\s+(?:ответ|результат)(?:\s+(?:на|для|этот|запрос|вопрос|задачу))*', re.I)
+_PROSE = re.compile(r'(?:translate|rewrite|summarize|переведи|перепиши)', re.I)
+
+
 def _request_keys(text):
-    """Match complete transformations. Preserve the data when ignoring an introduction."""
+    """Match the operation and supplied data. A quote alone does not make two tasks the same."""
     from scripts.learning_history import _spellings
 
-    def key(instruction, data):
-        value = data.rstrip(" \t\r\n.!?\"'»”’`").casefold()
-        # Punctuation can separate list items, but a sign or decimal point changes a number.
-        return instruction, tuple(re.findall(r'\w+|[^\w\s,;]', value))
-
-    whole, prefixes = set(), set()
+    keys = set()
     for spelling in _spellings(text):
-        # A wrapper can itself be a valid task, e.g. Return the result: 'Sort: 2, 1'.
-        while True:
-            parts = re.split(r'[:\n]', spelling, maxsplit=1)
-            if len(parts) != 2 or not (operation := _TRANSFORM.search(parts[0])):
-                break
-            instruction = learning.prompt_key(parts[0][operation.start():])
-            data = parts[1].strip()
-            whole.add(key(instruction, data))
-            # Compare a complete request with a copy followed by commentary.
-            # Two pieces of prose may share an opening sentence and then diverge.
-            part, *rest = re.split(r"""[.!?]["»”’'`]*\s+""", data, maxsplit=1)
-            if rest and part:
-                numeric = re.fullmatch(r'[\d\W]+', part) and not re.search(r'\d', rest[0])
-                (whole if numeric else prefixes).add(key(instruction, part))
-            spelling = data.lstrip(" \"'«“‘`")
-            if not spelling or not spelling[0].isalpha():
-                break
-    return whole, prefixes
+        operation = _TRANSFORM.search(spelling)
+        if not operation:
+            continue
+        task = spelling[operation.start():]
+        # An instruction inside the data still belongs to the outer operation,
+        # unless all the outer request asks for is the answer to that instruction.
+        if not _PROSE.match(task) and (inner := _TRANSFORM.search(task, len(operation[0]))):
+            prefix = task[:inner.start()].rstrip(" \t\r\n:«“‘\"'`")
+            wrapper = _ANSWER_WRAPPER.fullmatch(prefix) or prefix.casefold() == inner[0].casefold()
+            if wrapper and re.search(r'[:\n]', task[inner.end():]):
+                task = task[inner.start():]
+        if not _PROSE.match(task):
+            task = _CLOSING.sub('', task)
+        parts = re.split(r'[:\n]', task, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        value = parts[1].rstrip(" \t\r\n.!?\"'»”’`").casefold()
+        # Punctuation can separate list items, but a sign or decimal point changes a number.
+        keys.add((learning.prompt_key(parts[0]), tuple(re.findall(r'\w+|[^\w\s,;]', value))))
+    return keys
 
 
 def independent_requests(db, config, attempts, *, candidate=None):
@@ -264,7 +274,7 @@ def independent_requests(db, config, attempts, *, candidate=None):
         return False
     checks = []
     originals = mirrored_prompts(db, config, records, checks)
-    seen, prefixes = _request_keys(candidate) if candidate is not None else (set(), set())
+    seen = _request_keys(candidate) if candidate is not None else set()
     for row in records:
         if row['harness'] == 'hermes':
             text = originals.get(row['attempt'])
@@ -274,13 +284,12 @@ def independent_requests(db, config, attempts, *, candidate=None):
                 return False
         if not text or learning.prompt_key(text) != row['prompt_key']:
             return False
-        keys, parts = _request_keys(text)
-        if not keys or seen.intersection(keys | parts) or prefixes.intersection(keys):
+        keys = _request_keys(text)
+        if not keys or not seen.isdisjoint(keys):
             return False
         # Admission checks only the incoming request. Reporting checks every pair.
         if candidate is None:
             seen.update(keys)
-            prefixes.update(parts)
     # A previous profile can change during the read of a later profile.
     for check in checks:
         check()

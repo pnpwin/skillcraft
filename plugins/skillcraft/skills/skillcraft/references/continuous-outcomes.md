@@ -453,10 +453,12 @@ Such work still contributes ordinary observations where eligible.
 Before dispatch the worker checks the request against earlier selections
 and completed trials for that publication, including trials that finished
 while this answer was pending. It compares the transformation and supplied
-data after normalizing case and punctuation. For example, adding “Please”
-or quoting the original task does not earn another trial. Different inputs
-can have the same answer. The check covers recognizable copies and cannot
-establish independence for arbitrary paraphrases.
+data after normalizing case and list separators. For example, adding “Please”,
+a common closing acknowledgement, or a request for the answer to the same
+quoted sorting task does not earn another trial. Signs, decimal points and
+instructions such as a translation target can distinguish inputs. Different
+inputs can have the same answer. This check covers recognizable copies and
+cannot establish independence for arbitrary paraphrases.
 
 The shared journal records references and fingerprints. It does not keep a
 second copy of the dialogue. For Hermes the original text stays in the
