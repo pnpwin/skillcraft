@@ -6,6 +6,7 @@ import time
 from collections import Counter, defaultdict
 from decimal import Decimal
 from hashlib import sha256
+from typing import NamedTuple
 
 from scripts import learning
 from scripts.learning_followup import grant
@@ -327,6 +328,16 @@ _EXTRACT_TOKEN = re.compile(
     + r'|[:\n]|[^\s:]+')
 
 
+class _FieldSelector(NamedTuple):
+    """A verified object member and its exact span in the instruction."""
+    name: str
+    start: int
+    end: int
+
+    def instruction_key(self, instruction):
+        return instruction[:self.start], self.name, instruction[self.end:]
+
+
 def _json_request(task):
     """Recognize only a simple value request or a named top-level field."""
     from scripts.learning_history_patterns import JSON_STRING
@@ -344,15 +355,17 @@ def _json_request(task):
         r'(?:(?:the|the following|this|этого|следующего) )?json(?: object| array)?)', instruction, re.I)
     if not request:
         return None
-    target = request[1] or request[2]
+    target = request[request.lastindex]
     field = re.fullmatch(r'(?:keys and values|fields?|keys?|values?|поле|поля|ключи?|значени[ея])'
                          r'(?: (?:of )?(.+))?', target, re.I)
-    name = field[1] if field else target
+    spelling = field[1] if field else target
+    selector = None
     try:
         document = json.loads(data)
         # Match the entire selector against a real key. Names can themselves
         # be words like "literal". Extra requirements keep the input verbatim.
-        if name is not None:
+        if spelling is not None:
+            name = spelling
             if name.startswith('"'):
                 name = json.loads(name)
             elif len(name) > 1 and _QUOTES.get(name[0]) == name[-1]:
@@ -361,10 +374,14 @@ def _json_request(task):
                 return None
             if not isinstance(document, dict) or name not in document:
                 return None
+            # The selector ends the matched target. Other occurrences of the
+            # same text (including the operation itself) are not field names.
+            end = request.end(request.lastindex)
+            selector = _FieldSelector(name, end - len(spelling), end)
         # Keep boundaries, repeated keys, ordering and the exact spelling of numbers.
         tokens = tuple(json.loads(f'"{token}"') if i % 2 else ''.join(token.split())
                        for i, token in enumerate(JSON_STRING.split(data)))
-        return instruction, tokens, name
+        return instruction, tokens, selector
     except (ValueError, RecursionError):
         return None
 
@@ -385,27 +402,35 @@ def _request_parts(text):
     # Preserve the payload verbatim by default. Even the space after a
     # colon can be the character the user asked the worker to count.
     instruction, data = parts
-    field = None
+    selector = None
     operation = _TRANSFORM.search(instruction)
     if operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
         data = _sort_data(instruction, data.strip())
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
     elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели'):
-        instruction, data, field = _json_request(task) or (instruction, data, None)
+        instruction, data, selector = _json_request(task) or (instruction, data, None)
     # A courtesy can change the capitalization of an opening verb or
     # preposition. Preserve literal arguments, including those before the verb.
     if operation and not operation.start():
         instruction = operation[0].lower() + instruction[operation.end():]
     else:
         instruction = re.sub(r'^(?:in|by|в|по)\b', lambda m: m[0].lower(), instruction, flags=re.I)
-    return instruction, data, field
+    return instruction, data, selector
+
+
+def _request_keys(text, *, original=True):
+    """Current identity first, then the original spelling for saved holdouts."""
+    parts = _request_parts(text)
+    if parts:
+        instruction, data, selector = parts
+        if original and selector is not None:
+            yield selector.instruction_key(instruction), data
+        yield instruction, data
 
 
 def _request_key(text):
-    # Preserve the identity used by existing holdouts and stored digests.
-    parts = _request_parts(text)
-    return parts[:2] if parts else None
+    return next(_request_keys(text), None)
 
 
 _NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
@@ -424,10 +449,10 @@ def _collision_input(text, key):
     parts = _request_parts(text)
     if not parts:
         return None
-    instruction, data, field = parts
-    if field is not None:
+    instruction, data, selector = parts
+    if selector is not None:
         # A named selector is data only after resolving it in this document.
-        return ('json_field', data), field
+        return ('json_field', data), selector.name
     # A request for text output does not make input formatting literal.
     if _SORT.match(instruction):
         if isinstance(data, str):

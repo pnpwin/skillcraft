@@ -26,7 +26,27 @@ def remember_mirrored_request(db, row):
     db.execute("""CREATE TRIGGER IF NOT EXISTS followup_request_released AFTER UPDATE OF prompt_key ON followup_samples
         WHEN NEW.prompt_key IS NULL BEGIN
         DELETE FROM followup_hermes_requests WHERE attempt=OLD.attempt; END""")
-    db.execute("INSERT OR IGNORE INTO followup_hermes_requests VALUES(?,?)", (row['id'], digest))
+    # The caller has verified the profile and original dialogue on reimport.
+    db.execute("""INSERT INTO followup_hermes_requests VALUES(?,?)
+                  ON CONFLICT(attempt) DO UPDATE SET digest=excluded.digest
+                  WHERE digest<>excluded.digest""", (row['id'], digest))
+
+
+def _local_originals(source, rows):
+    """Use only the already open profile. A saved digest can predate selector matching."""
+    from scripts.learning_journal_hermes import _profile
+
+    local = _profile(source) if source is not None else None
+    if not local:
+        return {}
+    attempts = [attempt for _, _, _, _, _, harness, attempt, profile, *_ in rows
+                if harness == 'hermes' and profile == local]
+    if not attempts:
+        return {}
+    return {attempt: (prompt, answer) for attempt, prompt, answer in source.execute("""
+        SELECT a.id,u.excerpt,v.excerpt FROM outcome_attempts a
+        JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+        WHERE a.origin='live' AND a.id IN (SELECT value FROM json_each(?))""", (json.dumps(attempts),))}
 
 
 def _fingerprints(db, source=None):
@@ -45,21 +65,12 @@ def _fingerprints(db, source=None):
     mirrored = {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_hermes_requests'").fetchone():
         mirrored = dict(db.execute("SELECT attempt,digest FROM followup_hermes_requests"))
-    # Older mirrors have only the dialogue hash. Use a matching original
-    # already open for this import or local pass, never reopen a profile.
-    from scripts.learning_journal_hermes import _profile
-
-    local = _profile(source) if source is not None else None
+    originals = _local_originals(source, rows)
     result = []
     for session, key, reply, n, m, harness, attempt, profile, dialogue, prompt, answer in rows:
         digest = mirrored.get(attempt)
-        if not digest and harness == 'hermes' and local and profile == local:
-            pair = source.execute("""
-                SELECT u.excerpt,v.excerpt FROM outcome_attempts a
-                JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
-                WHERE a.id=? AND a.origin='live'""", (attempt,)).fetchone()
-            if pair:
-                prompt, answer = pair
+        if attempt in originals:
+            prompt, answer = originals[attempt]
         if prompt and answer and _digest(prompt, answer) == dialogue:
             digest = _request_digest(prompt)
         result.append((session, key, reply, n, m, harness, attempt, profile, digest))
@@ -106,9 +117,24 @@ def _requests(text):
                 yield body.partition(':')[2]
 
 
+def _encoded_messages(text):
+    """Unwrap complete JSON strings, leaving escapes inside their payload intact."""
+    from scripts.learning_history_patterns import JSON_STRING
+
+    for token in JSON_STRING.finditer(text):
+        if '\\' not in token[1]:
+            continue
+        try:
+            message = json.loads(token[0])
+        except ValueError:
+            continue
+        if ':' in message or '\n' in message:
+            yield message
+
+
 def _matcher(retained):
     from scripts.learning import sanitize
-    from scripts.learning_followup_samples import _INTRO, _INTRODUCTIONS
+    from scripts.learning_followup_samples import _INTRO, _INTRODUCTIONS, _request_keys
     from scripts.learning_history import _spellings
 
     prompts, lengths = defaultdict(set), defaultdict(lambda: defaultdict(set))
@@ -124,12 +150,15 @@ def _matcher(retained):
         if answer and m > 1:
             lengths[m][answer].add(attempt)
 
-    def copies(text):
+    def copies(text, *, original):
         for task in _requests(text):
             if ':' not in task and '\n' not in task:
                 continue
             if requests:
-                yield from requests.get(_request_digest(task), ())
+                # A profile can be offline, leaving only a pre-upgrade digest.
+                # Secondary history spellings have already decoded string escapes.
+                for key in _request_keys(task, original=original):
+                    yield from requests.get(_digest(key), ())
             if legacy:
                 # Old mirrors can only recognize a normalized prompt. Compare
                 # the incoming task with each supported single introduction.
@@ -146,8 +175,11 @@ def _matcher(retained):
             if not isinstance(field, str) or not field:
                 continue
             for spelling in _spellings(field):
+                if requests and spelling != field:
+                    for message in _encoded_messages(field):
+                        yield from copies(message, original=True)
                 if ':' in spelling or '\n' in spelling:
-                    yield from copies(spelling)
+                    yield from copies(spelling, original=spelling == field)
                 words = re.findall(r'\w+', sanitize(spelling, limit=None).casefold())
                 for n, ids in lengths.items():
                     for offset in range(len(words) - n + 1):

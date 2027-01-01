@@ -471,8 +471,11 @@ or sorting phrases. For example, “no” and “no thanks”
 are different phrases. For a direct request to extract JSON values
 or a named top-level field, the worker compares decoded strings and keeps
 field boundaries. For example, in `Extract field "urn:key" from JSON :`
-the first colon belongs to the field name. Spacing between words in this
-instruction does not give a copy another trial. Requests for byte positions
+the first colon belongs to the field name. If that field exists, writing
+its name as `"urn\u003akey"` in the same request selects it again. Neither
+this spelling change nor spacing between instruction words adds a trial.
+If an older series already includes both spellings, the report keeps the
+comparisons and their costs and abstains. Requests for byte positions
 or original escape sequences keep the source text, as does a request for
 JSON output alone. Different inputs can have the same answer.
 
@@ -535,7 +538,9 @@ with the retained attempt. This lets Learning recognize a copy even if
 the profile is later unavailable. Releasing a provisional task for training
 or deleting its attempt removes that fingerprint. For older mirrors,
 Learning can use a matching original during a local pass or import.
-An approved repeat import can restore the fingerprint. If neither source
+An approved repeat import can restore or refresh the fingerprint. An old
+fingerprint alone can recognize the original spelling of a JSON field but
+cannot establish every equivalent spelling without the original. If neither source
 is available, the old prompt fingerprint can still match a change of a
 single supported introduction with the same normalized task. This older
 fingerprint cannot prove a difference in case, punctuation or spacing.
