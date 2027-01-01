@@ -487,7 +487,7 @@ flowchart TD
     RECEIPT_MATCH -->|Yes| LESSON
     RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Keep any local charge and hold the unresolved inputs across model changes"]
     REFLECT -->|No approved model before dispatch| REFLECT_WAIT["Recheck eligible work on a later approved schedule"]
-    REFLECT -->|First task request or follow-up| TASK_ADMISSION{"Tasks and prepared inputs still eligible after waiting?"}
+    REFLECT -->|First task request or follow-up| TASK_ADMISSION{"Still eligible after waiting, including a fresh check for copies of held tasks?"}
     TASK_ADMISSION -->|No| TASK_WITHHELD["Withhold request and preserve any earlier admission"]
     TASK_WITHHELD --> REFLECT_REPORT
     TASK_ADMISSION -->|Yes| SAME_INPUT["Compare distinct outcomes for one input and cite it at most once"]

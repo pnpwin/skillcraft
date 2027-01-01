@@ -4,17 +4,66 @@ import json
 import re
 from hashlib import sha256
 
-from scripts.learning_journal import _id
+from scripts.learning_journal import _digest, _id
 
 
-def _fingerprints(db):
+def _request_digest(text):
+    from scripts.learning_followup_samples import _request_key
+
+    key = _request_key(text)
+    return _digest(key) if key is not None else None
+
+
+def remember_mirrored_request(db, row):
+    """Keep the holdout usable after the original profile is no longer available."""
+    digest = _request_digest(row['prompt'])
+    if not digest:
+        return
+    db.execute("""CREATE TABLE IF NOT EXISTS followup_hermes_requests (
+        attempt TEXT PRIMARY KEY, digest TEXT NOT NULL)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS followup_request_removed AFTER DELETE ON followup_samples BEGIN
+        DELETE FROM followup_hermes_requests WHERE attempt=OLD.attempt; END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS followup_request_released AFTER UPDATE OF prompt_key ON followup_samples
+        WHEN NEW.prompt_key IS NULL BEGIN
+        DELETE FROM followup_hermes_requests WHERE attempt=OLD.attempt; END""")
+    db.execute("INSERT OR IGNORE INTO followup_hermes_requests VALUES(?,?)", (row['id'], digest))
+
+
+def _fingerprints(db, source=None):
     if db is None or not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_samples'").fetchone():
         return []
-    return db.execute("""
-        SELECT s.session_id,s.prompt_key,s.answer_key,s.prompt_words,s.answer_words,t.harness,s.attempt,t.profile_id
+    rows = db.execute("""
+        SELECT s.session_id,s.prompt_key,s.answer_key,s.prompt_words,s.answer_words,t.harness,s.attempt,t.profile_id,
+               s.dialogue_hash,u.excerpt,v.excerpt
         FROM followup_samples s JOIN outcome_attempts a ON a.id=s.attempt
-        JOIN outcome_tasks t ON t.id=a.task WHERE s.prompt_key IS NOT NULL""").fetchall()
+        JOIN outcome_tasks t ON t.id=a.task
+        LEFT JOIN messages u ON u.seq=a.user_seq LEFT JOIN messages v ON v.seq=a.answer_seq
+        WHERE s.prompt_key IS NOT NULL""").fetchall()
+    if not rows:
+        return []
+    mirrored = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_hermes_requests'").fetchone():
+        mirrored = dict(db.execute("SELECT attempt,digest FROM followup_hermes_requests"))
+    # Older mirrors have only the dialogue hash. Use a matching original
+    # already open for this import or local pass, never reopen a profile.
+    from scripts.learning_journal_hermes import _profile
+
+    local = _profile(source) if source is not None else None
+    result = []
+    for session, key, reply, n, m, harness, attempt, profile, dialogue, prompt, answer in rows:
+        digest = mirrored.get(attempt)
+        if not digest and harness == 'hermes' and local and profile == local:
+            pair = source.execute("""
+                SELECT u.excerpt,v.excerpt FROM outcome_attempts a
+                JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+                WHERE a.id=? AND a.origin='live'""", (attempt,)).fetchone()
+            if pair:
+                prompt, answer = pair
+        if prompt and answer and _digest(prompt, answer) == dialogue:
+            digest = _request_digest(prompt)
+        result.append((session, key, reply, n, m, harness, attempt, profile, digest))
+    return result
 
 
 def _matcher(retained):
@@ -22,7 +71,10 @@ def _matcher(retained):
     from scripts.learning_history import _spellings
 
     prompts, lengths = defaultdict(set), defaultdict(lambda: defaultdict(set))
-    for _, prompt, answer, n, m, _, attempt, _ in retained:
+    requests = defaultdict(set)
+    for _, prompt, answer, n, m, _, attempt, _, request in retained:
+        if request:
+            requests[request].add(attempt)
         prompts[prompt].add(attempt)
         lengths[n][prompt].add(attempt)
         # Common one-word replies such as "OK" cannot identify a copied task.
@@ -36,6 +88,8 @@ def _matcher(retained):
             if not isinstance(field, str) or not field:
                 continue
             for spelling in _spellings(field):
+                if requests and (':' in spelling or '\n' in spelling):
+                    yield from requests.get(_request_digest(spelling), ())
                 words = re.findall(r'\w+', sanitize(spelling, limit=None).casefold())
                 for n, ids in lengths.items():
                     for offset in range(len(words) - n + 1):
@@ -62,7 +116,7 @@ def link_imported_sessions(db, source, sessions):
     """Keep the holdout link, never a copy of the Hermes dialogue."""
     from scripts.learning_journal_hermes import _profile
 
-    retained = _fingerprints(db)
+    retained = _fingerprints(db, source)
     if not retained:
         return
     matches = _matcher(retained)
@@ -85,12 +139,12 @@ def protected(db, config=None):
     if config and config.get('task_profile'):
         from scripts.learning_profile import shared_journal
         with shared_journal(config) as shared:
-            retained.extend(_fingerprints(shared))
+            retained.extend(_fingerprints(shared, db))
     if not retained:
         return None
 
     sessions = defaultdict(set)
-    for session, _, _, _, _, harness, _, profile in retained:
+    for session, _, _, _, _, harness, _, profile, _ in retained:
         sessions[harness, session].add(profile)
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if 'followup_hermes_links' in tables:
