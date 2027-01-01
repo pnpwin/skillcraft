@@ -216,52 +216,74 @@ def _request(db, config, sample, row, held):
 
 
 def _request_keys(text):
-    """Keep the transformation and its data together, independent of introductory words."""
+    """Match complete transformations. Preserve the data when ignoring an introduction."""
     from scripts.learning_history import _spellings
 
-    whole, quoted = set(), set()
+    def key(instruction, data):
+        value = data.rstrip(" \t\r\n.!?\"'»”’`").casefold()
+        # Punctuation can separate list items, but a sign or decimal point changes a number.
+        return instruction, tuple(re.findall(r'\w+|[^\w\s,;]', value))
+
+    whole, prefixes = set(), set()
     for spelling in _spellings(text):
-        if match := _TRANSFORM.search(spelling):
-            task = spelling[match.start():]
-            whole.add(learning.prompt_key(task))
-            # A complete request may have trailing commentary. A word boundary
-            # alone would also merge different lists and decimal values.
-            for end in re.finditer(r'[.!?]["»”]*\s+', task):
-                quoted.add(learning.prompt_key(task[:end.start()]))
-            for block in re.findall(r'["«“]([^"»”]+)["»”]', task):
-                if embedded := _TRANSFORM.search(block):
-                    quoted.add(learning.prompt_key(block[embedded.start():]))
-    return whole, quoted
+        # A wrapper can itself be a valid task, e.g. Return the result: 'Sort: 2, 1'.
+        while True:
+            parts = re.split(r'[:\n]', spelling, maxsplit=1)
+            if len(parts) != 2 or not (operation := _TRANSFORM.search(parts[0])):
+                break
+            instruction = learning.prompt_key(parts[0][operation.start():])
+            data = parts[1].strip()
+            whole.add(key(instruction, data))
+            # Compare a complete request with a copy followed by commentary.
+            # Two pieces of prose may share an opening sentence and then diverge.
+            part, *rest = re.split(r"""[.!?]["»”’'`]*\s+""", data, maxsplit=1)
+            if rest and part:
+                numeric = re.fullmatch(r'[\d\W]+', part) and not re.search(r'\d', rest[0])
+                (whole if numeric else prefixes).add(key(instruction, part))
+            spelling = data.lstrip(" \"'«“‘`")
+            if not spelling or not spelling[0].isalpha():
+                break
+    return whole, prefixes
 
 
 def independent_requests(db, config, attempts, *, candidate=None):
     """Recheck the original input of each trial, including receipts from older workers."""
     from scripts.learning_followup_hermes import mirrored_prompts
 
-    if not attempts or (candidate is None and len(attempts) == 1):
+    if not attempts:
         return True
     records = db.execute("""
         SELECT s.attempt,s.prompt_key,s.profile_stamp,s.dialogue_hash,t.profile_id,t.harness,
-               u.excerpt AS prompt,m.owner FROM followup_samples s
+               u.excerpt AS prompt,v.excerpt AS answer,m.owner FROM followup_samples s
         JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
         LEFT JOIN messages u ON u.seq=a.user_seq AND u.role='user'
+        LEFT JOIN messages v ON v.seq=a.answer_seq AND v.role='assistant'
         LEFT JOIN outcome_mirrors m USING(scope_id,profile_id)
         WHERE s.attempt IN (SELECT value FROM json_each(?))""", (json.dumps(attempts),)).fetchall()
     if len(records) != len(attempts):
         return False
-    originals = mirrored_prompts(db, config, records)
-    seen, quoted = _request_keys(candidate) if candidate is not None else (set(), set())
+    checks = []
+    originals = mirrored_prompts(db, config, records, checks)
+    seen, prefixes = _request_keys(candidate) if candidate is not None else (set(), set())
     for row in records:
-        text = originals.get(row['attempt']) if row['harness'] == 'hermes' else row['prompt']
+        if row['harness'] == 'hermes':
+            text = originals.get(row['attempt'])
+        else:
+            text = row['prompt']
+            if not text or not row['answer'] or _digest(text, row['answer']) != row['dialogue_hash']:
+                return False
         if not text or learning.prompt_key(text) != row['prompt_key']:
             return False
         keys, parts = _request_keys(text)
-        if not keys or seen.intersection(keys | parts) or quoted.intersection(keys):
+        if not keys or seen.intersection(keys | parts) or prefixes.intersection(keys):
             return False
         # Admission checks only the incoming request. Reporting checks every pair.
         if candidate is None:
             seen.update(keys)
-            quoted.update(parts)
+            prefixes.update(parts)
+    # A previous profile can change during the read of a later profile.
+    for check in checks:
+        check()
     return True
 
 

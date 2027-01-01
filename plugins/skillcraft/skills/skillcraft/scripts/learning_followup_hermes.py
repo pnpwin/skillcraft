@@ -169,7 +169,7 @@ def independent_of_mirrors(db, config, sample):
     return True
 
 
-def mirrored_prompts(db, config, records):
+def mirrored_prompts(db, config, records, checks):
     """Read only the selected inputs in each still-approved profile. Never fill shared stubs."""
     profiles = defaultdict(dict)
     for row in records:
@@ -194,6 +194,7 @@ def mirrored_prompts(db, config, records):
                 if prompt and answer and _digest(prompt, answer) == attempts[attempt]:
                     prompts[attempt] = prompt
             source.check()
+            checks.append(source.check)
     return prompts
 
 

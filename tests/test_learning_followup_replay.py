@@ -193,6 +193,103 @@ class ChoiceTests(ReplayFixture):
         self.assertEqual(self.choice('abstain', 'insufficient_evidence')['groups'][0]['weakest_wins'], 1)
         self.assertEqual(self.entered(), [])
 
+    def test_wrappers_and_trailing_comments_are_not_new_inputs(self):
+        self.open_window()
+        request = 'Sort numbers: 3, 1, 2'
+        texts = [f"Format the answer to this request: '{request}'",
+                 f'Return the answer to: “{request}”', f'Return the answer to: {request}. Thanks!',
+                 request + '. Thank you!', request + '. Much appreciated!']
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prompt in enumerate(texts):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prompt, answer='1, 2, 3')
+                self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_two_different_comments_cannot_supply_a_second_win(self):
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, suffix in enumerate(('Thanks!', 'Much appreciated!')):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', f'Sort these values: 42, 16, 8. {suffix}', answer='8, 16, 42')
+                self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_punctuation_in_the_data_can_change_the_task(self):
+        self.open_window()
+        inputs = ['Sort values: -42, 16, 8.', 'Please sort values: 42, 16, 8.',
+                  'Sort values: 8.5, 16, 42.', 'Kindly sort values: 8, 5, 16, 42.',
+                  'Sort a list. Use these values: 2, 3.', 'Sort a list. Use these values: 2, 4.']
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prompt in enumerate(inputs):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prompt, answer='Sorted values')
+                self.assertEqual(self.scheduled()['matched_tasks'], i + 1)
+        self.assertEqual(len(self.calls), 24)
+
+    def test_one_unavailable_original_has_no_bound(self):
+        self.series(['+--'])
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt=NULL WHERE role='user'")
+        group, = self.choice('abstain', 'dependent_inputs')['groups']
+        self.assertNotIn('error_bound', group)
+        self.assertEqual(self.status()['matched_tasks'], 1)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_same_word_key_does_not_replace_the_original_data(self):
+        self.series(['+--', '+--'])
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Sort these values: -500, 11, 165.' "
+                       "WHERE role='user' AND session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(len(self.calls), 8)
+
+    def test_status_rechecks_earlier_profile_after_reading_another(self):
+        from scripts import learning_followup_hermes as hermes
+        from tests.test_learning_followup_samples import ProfileSampleTests
+
+        self.rules['harnesses'] = {'hermes': {'model': 'synthetic:test'}}
+        self.enable()
+        profiles = [ProfileSampleTests.enroll(self, name) for name in ('first', 'second')]
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, profile in enumerate(profiles):
+                clock.time.return_value += 90000
+                self.send('same', f'Sort these values: {42 + i}, 8.', answer=f'8, {42 + i}',
+                          client='hermes', profile=profile)
+                ProfileSampleTests.sync(self, profile)
+                self.scheduled()
+        self.choice('abstain', 'insufficient_evidence')
+        stamp, seen = hermes._stamp, []
+
+        def withdraw(scope, config):
+            seen.append(scope['task_profile'])
+            if len(set(seen)) == 2 and seen[-1] == seen[0]:
+                return None
+            return stamp(scope, config)
+
+        with patch.object(hermes, '_stamp', side_effect=withdraw):
+            self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(set(seen), set(profiles))
+        self.assertEqual(len(self.calls), 8)
+
+    def test_shared_sentence_or_json_field_is_not_a_complete_copy(self):
+        self.open_window()
+        inputs = ['Translate: Hello. Today is Friday.', 'Translate: Hello. Today is Monday.',
+                  'Sort these items: 1. Apple 2. Book', 'Sort these items: 1. Orange 2. Book',
+                  'Count fields: {"a":1, "list":[3,4]}', 'Count fields: {"a":2, "list":[3,4]}']
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prompt in enumerate(inputs):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prompt, answer='Completed')
+                self.assertEqual(self.scheduled()['matched_tasks'], i + 1)
+        self.assertEqual(len(self.calls), 24)
+
     def test_longer_numeric_input_is_a_distinct_task(self):
         self.open_window()
         with patch.object(results, 'time') as clock:
