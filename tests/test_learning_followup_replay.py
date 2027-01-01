@@ -293,6 +293,16 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs([task + '7,5; 1,2;', 'Please ' + task + '7,5; 1,2',
                            'Kindly ' + task + '7,5, 1,2,'], copies=True)
 
+    def test_a_thank_you_after_a_separator_does_not_add_a_vote(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7,5; 1,2; Thanks!',
+                           'Kindly ' + task + '7,5, 1,2, спасибо.'], copies=True)
+
+    def test_nonbreaking_spaces_after_a_separator_do_not_add_a_vote(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2; !', 'Please ' + task + '7,5; 1,2;\u00a0!',
+                           'Kindly ' + task + '7,5;\u202f1,2;'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:

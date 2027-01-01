@@ -232,10 +232,12 @@ _TEXT_INPUT = re.compile(
     r'(?:words|letters|characters|tokens|lines)\s+(?:in|of|from|within)|'
     r'текст\w*|предложени\w*|абзац\w*|фраз\w*|буквально|дословно|(?:слова|буквы|символы|строки)\s+(?:в|из))\b', re.I)
 _QUOTES = dict(zip("«“‘\"'`", "»”’\"'`"))
-_CLOSING = re.compile(
-    r'(?<=[\w.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
+_CLOSING_TEXT = (
+    r'\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
     r'(?:much\s+)?appreciated|cheers|please(?: help)?|all good|take care|'
-    r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z', re.I)
+    r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z')
+_CLOSING = re.compile(r'(?<=[\w.!?"»”’\'`])' + _CLOSING_TEXT, re.I)
+_NUMERIC_CLOSING = re.compile(r'(?<=[\d,;.!?])' + _CLOSING_TEXT, re.I)
 
 
 def _quoted(text):
@@ -275,15 +277,17 @@ def _uses_decimal_comma(instruction):
 
 
 def _sort_data(instruction, data):
+    if _uses_decimal_comma(instruction):
+        # A comma before a digit belongs to the number. Treat a final
+        # separator and a closing as formatting only for a numeric list.
+        numbers = _NUMERIC_CLOSING.sub('', data).rstrip('.!?')
+        fields = re.split(r'(?:[;\s]|,(?!\d))+', numbers)
+        values = tuple(value for value in fields if value)
+        if values and all(re.fullmatch(r'[+-]?\d+(?:,\d+)?', value) for value in values):
+            return values
     items = _CLOSING.sub('', data)
     numbers = items.rstrip('.!?')
     if re.fullmatch(r'[\d.,;+\s-]+', numbers):
-        # A decimal comma before a digit belongs to the number. A comma
-        # followed by whitespace can still separate two such numbers.
-        if _uses_decimal_comma(instruction):
-            values = re.split(r'(?:[;\s]|,(?!\d))+', numbers.rstrip(',; \t\r\n'))
-            if all(re.fullmatch(r'[+-]?\d+(?:,\d+)?', value) for value in values):
-                return tuple(values)
         return tuple(re.split(r'[,;\s]+', numbers))
     if ',' not in items and ';' not in items:
         return data
