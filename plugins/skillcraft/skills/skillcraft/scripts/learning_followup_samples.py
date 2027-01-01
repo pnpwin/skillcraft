@@ -245,20 +245,33 @@ def _quoted(text):
         return value
 
 
-# Look for a local format declaration. Other instructions in the same
-# sentence (such as "without rounding") do not change the decimal mark.
+# Match the entire instruction, including the numeric subject and optional
+# qualifier. A mention, prohibition or change of format is not a declaration.
+_NUMERIC_SORT = re.compile(
+    r'(?:(?:sort|arrange|reorder)(?: (?:these|the(?: following)?))?(?: (?:numbers|values|decimals))?'
+    r'(?: in (?:ascending|descending) order| without (?:rounding|units))?|'
+    r'(?:отсортируй|упорядочь)(?: (?:эти|следующие))?(?: (?:числа|значения))?'
+    r'(?: по (?:возрастанию|убыванию)| без округления)?)')
 _DECIMAL_COMMA = re.compile(
     r'\b(?:(?:with|using|use) (?:a |the )?(?:decimal[ -]commas?|'
     r'commas? (?:as (?:the |a )?)?decimal (?:separators?|marks?))|'
-    r'decimal[ -]comma (?:numbers|values|notation)|decimal (?:separator|mark) is (?:a |the )?comma|'
+    r'decimal[ -]comma (?:numbers|values|notation)|(?:the )?decimal (?:separator|mark) is (?:a |the )?comma|'
     r'(?:с|используй|используя) (?:десятичн\w* запят\w*|запят\w* как десятичн\w* разделител\w*)|'
     r'десятичн\w* разделител\w* ?[—-] ?запят\w*)\b')
-_DECLINED_FORMAT = re.compile(r"\b(?:no|not|never|avoid|without|instead of|don['’]t|без|не|вместо) \Z")
+_LIST_QUALIFIER = re.compile(
+    r'(?:and |и )?(?:(?:semicolons?|spaces?)(?: between (?:the )?(?:numbers|values|items)|'
+    r' as (?:separators?|delimiters?))?|'
+    r'(?:instead of|not) (?:a )?decimal points?|no (?:thousands|grouping) (?:marks?|separators?)|'
+    r'without rounding|do not round|без (?:округления|единиц))')
 
 
 def _uses_decimal_comma(instruction):
     text = ' '.join(instruction.casefold().split())
-    return any(not _DECLINED_FORMAT.search(text, 0, m.start()) for m in _DECIMAL_COMMA.finditer(text))
+    mark = _DECIMAL_COMMA.search(text)
+    if not mark or not _NUMERIC_SORT.fullmatch(text[:mark.start()].rstrip(' ,;.')):
+        return False
+    tail = text[mark.end():].strip(' ,;.')
+    return not tail or _LIST_QUALIFIER.fullmatch(tail) is not None
 
 
 def _sort_data(instruction, data):
@@ -267,8 +280,11 @@ def _sort_data(instruction, data):
     if re.fullmatch(r'[\d.,;+\s-]+', numbers):
         # A decimal comma before a digit belongs to the number. A comma
         # followed by whitespace can still separate two such numbers.
-        separators = r'(?:[;\s]|,(?!\d))+' if _uses_decimal_comma(instruction) else r'[,;\s]+'
-        return tuple(re.split(separators, numbers))
+        if _uses_decimal_comma(instruction):
+            values = re.split(r'(?:[;\s]|,(?!\d))+', numbers)
+            if all(re.fullmatch(r'[+-]?\d+(?:,\d+)?', value) for value in values):
+                return tuple(values)
+        return tuple(re.split(r'[,;\s]+', numbers))
     if ',' not in items and ';' not in items:
         return data
     # In a last item like "no thanks", the last word is data. Without

@@ -461,10 +461,12 @@ a closing after a list and equivalent separators between numbers. It
 recognizes common English and Russian format declarations such as “using a
 decimal comma” and “с десятичной запятой”. In that format, `7,5; 1,2` has
 two numbers and `7;5;1;2` has four. Spacing after a semicolon does not
-supply new data. With no recognized format declaration, the worker treats
-commas as list separators. It keeps sort direction and retains the supplied
-text for literal tasks such as counting characters or sorting phrases.
-For example, “no” and “no thanks”
+supply new data. This requires a simple numeric sorting instruction with
+an explicit format. It can include a list, grouping or rounding qualifier.
+More complex wording or an item with multiple commas keeps the usual list
+separators. The worker keeps sort direction and
+retains the supplied text for literal tasks such as counting characters
+or sorting phrases. For example, “no” and “no thanks”
 are different phrases. For a direct request to extract JSON values
 or a named top-level field, the worker compares decoded strings and keeps
 field boundaries. For example, in `Extract field "urn:key" from JSON :`

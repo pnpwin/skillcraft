@@ -268,6 +268,22 @@ class ChoiceTests(ReplayFixture):
         task = 'Sort integers. Decimal commas are prohibited: '
         self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
 
+    def test_a_withdrawn_format_cannot_give_a_copy_another_vote(self):
+        task = 'Sort numbers using a decimal comma, but use a decimal point instead: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2'], copies=True)
+
+    def test_a_ban_after_the_format_name_is_not_a_declaration(self):
+        task = 'Sort integers. Using a decimal comma is prohibited: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_repeated_commas_in_one_item_are_list_separators(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5,1,2', 'Please ' + task + '7, 5, 1, 2'], copies=True)
+
+    def test_a_rejected_alternative_does_not_declare_a_decimal_mark(self):
+        task = 'Sort numbers rather than using decimal commas: '
+        self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:
