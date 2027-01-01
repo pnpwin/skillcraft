@@ -476,16 +476,23 @@ instruction does not give a copy another trial. Requests for byte positions
 or original escape sequences keep the source text, as does a request for
 JSON output alone. Different inputs can have the same answer.
 
-This is an additional check on selected tasks. The earlier overlap check
-still excludes equal normalized prompt keys, even when case or punctuation
-would change the result. Neither check can establish independence for
-arbitrary paraphrases.
+Two requests can have the same words and digits after normalization.
+Learning checks their original inputs before treating them as separate
+trials. With the same instruction, sorting `-42, 16, 8` differs from
+sorting `42, 16, 8`. Sorting `+42; 16; 8` repeats the second task.
+Comparisons such as `> 5` and `< 5` differ. For a literal task, case,
+spaces and punctuation can be data. For example, counting question marks
+in `Are you coming?` differs from counting them in `Are you coming.`
+The worker checks all earlier matches, including retained tasks from an
+older publication. A missing, incomplete or inconsistent original, or a
+difference the worker cannot confirm, keeps the exclusion in place.
+These checks cannot establish independence for arbitrary paraphrases.
 
 The shared journal records references and fingerprints. It does not keep a
 second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
-approval and the matching mirror. To detect a repeat of an earlier Hermes
-import, it checks the request fingerprint in the approved original profile.
+approval and the matching mirror. For an earlier Hermes import with a
+matching word key, it compares the inputs in the approved original profile.
 This includes manual imports without a shared message sequence. Without
 current approval to check a required profile, the task cannot qualify.
 If a manual or automatic Hermes import adds feedback or observations

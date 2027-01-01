@@ -512,6 +512,44 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs([f'Please count these values: {42 + i}, 16, 8.' for i in range(7)], answer='3 values')
         self.assertEqual(self.choice('published')['groups'][0]['weakest_wins'], 7)
 
+    def test_confirmed_input_differences_survive_a_shared_word_key(self):
+        pairs = [
+            ('Sort these values:', '-42, 16, 8.', '42, 16, 8.'),
+            ('Sort these values:', '8.5, 16, 42.', '8, 5, 16, 42.'),
+            ('Count question marks in:', 'Are you coming?', 'Are you coming.'),
+            ('Return the exact text:', 'Title', 'TITLE'),
+            ('Count values:', '> 5', '< 5')]
+        for task, left, right in pairs:
+            self.assertEqual(learning.prompt_key(task + ' ' + left), learning.prompt_key(task + ' ' + right))
+        self.check_inputs([f'{task} {value}' for task, left, right in pairs for value in (left, right)])
+        self.assertEqual(self.choice('published', 'consistent_wins')['complete_tasks'], 10)
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(len(self.entered(assessment=True)), 10)
+
+    def test_shared_word_key_does_not_make_list_formatting_independent(self):
+        self.check_inputs(['Sort these values: 42, 16, 8.', 'Sort these values: 42; 16; 8',
+                           'Sort these values: 42 16 8', 'Sort these values: +42; 16; 8;'], copies=True)
+
+    def test_stored_numeric_difference_needs_the_original_before_reporting(self):
+        from scripts.learning_journal import _digest
+
+        before = self.series(['+--'] * 7)
+        with learning.connection(self.config) as db:
+            attempt, user, answer = db.execute(
+                'SELECT id,user_seq,answer_seq FROM outcome_attempts ORDER BY user_seq DESC LIMIT 1').fetchone()
+            text, reply = 'Sort these values: -500, 11, 165.', '-500, 11, 165'
+            key = learning.prompt_key(text)
+            db.execute('UPDATE messages SET excerpt=?,case_key=? WHERE seq=?', (text, key, user))
+            db.execute('UPDATE messages SET excerpt=? WHERE seq=?', (reply, answer))
+            db.execute('UPDATE followup_samples SET prompt_key=?,answer_key=?,dialogue_hash=? WHERE attempt=?',
+                       (key, learning.prompt_key(reply), _digest(text, reply), attempt))
+        self.choice('published', 'consistent_wins')
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE messages SET excerpt=NULL WHERE seq=?', (user,))
+        self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(len(self.calls), 28)
+
     def test_stored_copy_keeps_pairs_and_costs_without_an_independent_leader(self):
         from scripts.learning_journal import _digest
 

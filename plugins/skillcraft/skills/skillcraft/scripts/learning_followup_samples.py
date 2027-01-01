@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 import time
+from decimal import Decimal
 from hashlib import sha256
 
 from scripts import learning
@@ -70,7 +71,19 @@ def _standalone(prompt):
             r'сохрани\w*|файл\w*|вложени\w*|предыдущ\w*)\b|https?://|[/\\]\S+[/\\]', prompt, re.I))
 
 
-def _reason(db, config, row, window, started):
+def _overlap(db, seq, key, prompt, *, first_only=False):
+    # Keep the hook bounded to its existing one match. Before dispatch
+    # the worker must also rule out a copy behind a different input.
+    sql = """SELECT CASE WHEN m.excerpt=t.prompt THEN m.excerpt END
+             FROM messages m LEFT JOIN observed_turns t USING(harness,session,turn)
+             WHERE m.seq<? AND m.case_key=?"""
+    if first_only:
+        sql += " LIMIT 1"
+    return any(not different_input(prompt, earlier, key)
+               for earlier, in db.execute(sql, (seq, key)))
+
+
+def _reason(db, config, row, window, started, *, reserving=False):
     if (type(started) is not int or not window['opened_ms'] < started <= time.time_ns() // 1_000_000
             or row['ordinal'] != 1 or row['origin'] != 'live'
             or row['client'] not in ('codex_cli', 'codex_desktop', 'opencode', 'hermes')
@@ -95,8 +108,7 @@ def _reason(db, config, row, window, started):
             or '[redacted]' in prompt or learning.CASE_TAG.search(prompt) or observation_kind(prompt, config)
             or not _standalone(prompt)):
         return 'not_self_contained'
-    if db.execute("SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
-                  (row['user_seq'], row['case_key'])).fetchone():
+    if _overlap(db, row['user_seq'], row['case_key'], prompt, first_only=reserving):
         return 'overlap'
     return None
 
@@ -142,22 +154,18 @@ def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, 
     shared = _turn(db, attempt) if original is not None else row
     if not row or not shared or row['harness'] == 'hermes' and not profile_stamp:
         return
-    reason = _reason(source, config, row, window, started)
+    reason = _reason(source, config, row, window, started, reserving=True)
     if shared['user_seq'] <= window['after_seq'] or (received_ms is not None and received_ms <= window['opened_ms']):
         reason = 'not_a_new_session'
     if not reason and _exists(db, 'followup_last_import') and db.execute(
             "SELECT 1 FROM followup_last_import WHERE through_seq>=? OR imported_ms>=?",
             (shared['user_seq'], received_ms)).fetchone():
         reason = 'overlap'
-    if not reason and original is not None and db.execute(
-            "SELECT 1 FROM messages WHERE seq<? AND case_key=? LIMIT 1",
-            (shared['user_seq'], row['case_key'])).fetchone():
+    if not reason and original is not None and _overlap(
+            db, shared['user_seq'], row['case_key'], row['prompt'], first_only=True):
         reason = 'overlap'
     if not reason and _exists(db, 'followup_samples'):
-        if db.execute("SELECT 1 FROM followup_samples WHERE prompt_key=? AND attempt<>? LIMIT 1",
-                      (row['case_key'], attempt)).fetchone():
-            reason = 'overlap'
-        elif db.execute("""
+        if db.execute("""
                 SELECT 1 FROM followup_samples s JOIN outcome_attempts a ON a.id=s.attempt
                 JOIN outcome_tasks t ON t.id=a.task
                 WHERE s.grant_id=? AND s.source_id=? AND s.publication_id=? AND s.status='ready'
@@ -389,6 +397,37 @@ def _request_key(text):
     return instruction, data
 
 
+def _collision_input(text, key):
+    if (not isinstance(text, str) or len(text) >= LEGACY_EXCERPT_LIMIT or '[redacted]' in text
+            or learning.prompt_key(text) != key or not _standalone(text)):
+        return None
+    request = _request_key(text)
+    if not request:
+        return None
+    instruction, data = request
+    # Only use a difference that the task makes meaningful. In particular
+    # alternative list delimiters and an optional plus give no extra vote.
+    if isinstance(data, tuple) and _SORT.search(instruction):
+        numbers = tuple(n for n in data if n)
+        if numbers and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?', n) for n in numbers):
+            return instruction, tuple(Decimal(n.replace(',', '.')) for n in numbers)
+    elif (_TEXT_INPUT.search(instruction)
+          or re.search(r'\b(?:characters?|punctuation|spaces?|marks?|commas?|dots?|tabs?|newlines?|'
+                       r'символ\w*|пробел\w*|знак\w*|запят\w*|точк\w*)\b', instruction, re.I)):
+        return request
+    elif isinstance(data, str):
+        condition = re.fullmatch(r'\s*([<>]=?|!=|==?)\s*([+-]?\d+(?:\.\d+)?)\.?\s*', data)
+        if condition:
+            return instruction, (condition[1], Decimal(condition[2]))
+    return None
+
+
+def different_input(prompt, earlier, key):
+    """Resolve a word-key collision only with two confirmed inputs for the same task."""
+    left, right = _collision_input(prompt, key), _collision_input(earlier, key)
+    return bool(left and right and left[0] == right[0] and left[1] != right[1])
+
+
 def independent_requests(db, config, attempts, *, candidate=None):
     """Recheck the original input of each trial, including receipts from older workers."""
     from scripts.learning_followup_hermes import mirrored_prompts
@@ -408,6 +447,7 @@ def independent_requests(db, config, attempts, *, candidate=None):
     checks = []
     originals = mirrored_prompts(db, config, records, checks)
     seen = {_request_key(candidate)} if candidate is not None else set()
+    by_prompt = {learning.prompt_key(candidate): [candidate]} if candidate is not None else {}
     if None in seen:
         return False
     for row in records:
@@ -422,9 +462,12 @@ def independent_requests(db, config, attempts, *, candidate=None):
         key = _request_key(text)
         if key is None or key in seen:
             return False
+        if any(not different_input(text, prior, row['prompt_key']) for prior in by_prompt.get(row['prompt_key'], ())):
+            return False
         # Admission checks only the incoming request. Reporting checks every pair.
         if candidate is None:
             seen.add(key)
+            by_prompt.setdefault(row['prompt_key'], []).append(text)
     # A previous profile can change during the read of a later profile.
     for check in checks:
         check()
@@ -442,16 +485,19 @@ def request(db, config, sample, held=None, *, rejected=()):
         text = _request(db, config, sample, _turn(db, sample['attempt']), held)
     if not text or learning.prompt_key(text) != sample['prompt_key']:
         return None
+    if sample['profile_stamp'] and _overlap(db, sample['user_seq'], sample['prompt_key'], text):
+        return None
     # A delayed answer can belong to a prompt that predates a completed comparison.
-    # Earlier provisional entries count only if they survived this selection pass.
+    # Check retained word-key collisions even across publication changes.
     previous = [r[0] for r in db.execute("""
         SELECT s.attempt FROM followup_samples s JOIN outcome_attempts a ON s.attempt=a.id
-        WHERE s.grant_id=? AND s.source_id=? AND s.publication_id=?
-          AND (s.status='consumed' OR (s.status IN ('reserved','ready') AND a.user_seq<?))""",
-        (sample['grant_id'], sample['source_id'], sample['publication_id'], sample['user_seq']))
+        WHERE ((s.grant_id=? AND s.source_id=? AND s.publication_id=? AND s.status<>'excluded')
+               OR s.prompt_key=?)
+          AND (s.status='consumed' OR a.user_seq<?)""",
+        (sample['grant_id'], sample['source_id'], sample['publication_id'], sample['prompt_key'], sample['user_seq']))
         if r[0] not in rejected]
     if (independent_requests(db, config, previous, candidate=text)
-            and independent_of_mirrors(db, config, sample)):
+            and independent_of_mirrors(db, config, sample, text)):
         return text
     return None
 
