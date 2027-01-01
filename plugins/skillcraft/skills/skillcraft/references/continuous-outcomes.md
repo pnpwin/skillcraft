@@ -450,6 +450,14 @@ such as sorting a list. A missing input, attachment, prior conversation,
 additional tool action or overlap with a known case prevents selection.
 Such work still contributes ordinary observations where eligible.
 
+Before dispatch the worker checks the request against earlier selections
+and completed trials for that publication, including trials that finished
+while this answer was pending. It compares the transformation and supplied
+data after normalizing case and punctuation. For example, adding “Please”
+or quoting the original task does not earn another trial. Different inputs
+can have the same answer. The check covers recognizable copies and cannot
+establish independence for arbitrary paraphrases.
+
 The shared journal records references and fingerprints. It does not keep a
 second copy of the dialogue. For Hermes the original text stays in the
 approved profile. Learning rechecks that profile, the automatic import
@@ -542,8 +550,16 @@ publish, remove, retry or roll back a skill.
 `complete_tasks` counts tasks with known grades for **every** variant.
 Two wins against different controls on different incomplete tasks count as
 zero complete tasks. An incomplete or interrupted trial prevents selection.
-The report also abstains on repeated inputs or sessions, a stale publication,
-or lost history. An expired trial loses its publication link, so its loss
+The report rechecks the inputs of stored trials, including earlier results.
+If a request or session repeats, or the original inputs cannot establish
+independence, the decision is `abstain` with `dependent_inputs`. The report
+keeps the recorded pairs, complete trial counts and costs. It reports no
+group leader or probability bound for that decision. Checking a Hermes
+request requires the original profile and its current approval. No trial
+is repeated to fill a gap.
+
+The report also abstains on a stale publication or lost history.
+An expired trial loses its publication link, so its loss
 affects all sampling windows open in that journal at the time of the trial.
 Observed corrections or failures on the published version in its window
 veto a recommendation to keep it. A late Hermes import needs evidence

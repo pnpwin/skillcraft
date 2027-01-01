@@ -48,7 +48,7 @@ def status(db, config):
             return {}
 
     result.update(counts(db, identity))
-    result.update(learning_followup_results.status(db, identity, active))
+    result.update(learning_followup_results.status(db, identity, active, config))
     result.update(FOLLOWUP_LIMITS, status='awaiting_publication')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_publications'").fetchone():
         count = db.execute('SELECT count(*) FROM followup_publications WHERE grant_id=?', (identity,)).fetchone()[0]

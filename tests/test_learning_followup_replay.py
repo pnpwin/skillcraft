@@ -179,6 +179,107 @@ class ChoiceTests(ReplayFixture):
             db.execute("UPDATE followup_samples SET prompt_key=(SELECT min(prompt_key) FROM followup_samples)")
         self.choice('abstain', 'dependent_inputs')
 
+    def test_wrapped_requests_do_not_earn_extra_wins_or_spend_calls(self):
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prefix in enumerate(('Please ', 'Now ', '', 'Please just ', 'Также ', 'Kindly ', 'Also ')):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prefix + 'Sort these values: 42, 16, 8.', answer='8, 16, 42')
+                report = self.scheduled()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(report['matched_tasks'], 1)
+        self.assertEqual(sum(report['exclusions'].values()), 6)
+        self.assertEqual(self.choice('abstain', 'insufficient_evidence')['groups'][0]['weakest_wins'], 1)
+        self.assertEqual(self.entered(), [])
+
+    def test_longer_numeric_input_is_a_distinct_task(self):
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, values in enumerate(('42, 16, 8.', '42, 16, 8.5.', '42, 16, 8, 92.')):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', 'Sort these values: ' + values, answer='Sorted values')
+                self.assertEqual(self.scheduled()['matched_tasks'], i + 1)
+        self.assertEqual(len(self.calls), 12)
+
+    def test_late_answer_to_earlier_copy_cannot_repeat_a_consumed_trial(self):
+        self.open_window()
+        learning.observe(self.project, 'codex', 'earlier', 'first', 'user', 'Please ' + REQUEST, [],
+                         defer_feedback=True)
+        self.send('completed')
+        self.assertEqual(self.scheduled()['matched_tasks'], 1)
+        self.send('earlier', send_user=False)
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time() + 90000
+            report = self.scheduled()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual((report['matched_tasks'], report['ready']), (1, 0))
+
+    def test_distinct_inputs_can_have_identical_answers(self):
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i in range(7):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', f'Please count these values: {42 + i}, 16, 8.', answer='3 values')
+                self.scheduled()
+        self.assertEqual(self.choice('published')['groups'][0]['weakest_wins'], 7)
+        self.assertEqual(len(self.calls), 28)
+
+    def test_stored_copy_keeps_pairs_and_costs_without_an_independent_leader(self):
+        from scripts.learning_journal import _digest
+
+        before = self.series(['+--'] * 7)
+        self.choice('published')
+        # Reconstruct a trial admitted by an earlier release, including its original text binding.
+        with learning.connection(self.config) as db:
+            attempt, user, answer = db.execute(
+                'SELECT id,user_seq,answer_seq FROM outcome_attempts ORDER BY user_seq DESC LIMIT 1').fetchone()
+            text, reply = 'Please sort these values: 500, 11, 165.', '11, 165, 500'
+            key = learning.prompt_key(text)
+            db.execute('UPDATE messages SET excerpt=?,case_key=? WHERE seq=?', (text, key, user))
+            db.execute('UPDATE messages SET excerpt=? WHERE seq=?', (reply, answer))
+            db.execute('UPDATE followup_samples SET prompt_key=?,prompt_words=7,answer_key=?,dialogue_hash=? '
+                       'WHERE attempt=?', (key, learning.prompt_key(reply), _digest(text, reply), attempt))
+        stored = self.choice('abstain', 'dependent_inputs')
+        group, = stored['groups']
+        self.assertIsNone(group['leader'])
+        self.assertNotIn('error_bound', group)
+        self.assertNotIn('weakest_wins', group)
+        self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(len(self.calls), 28)
+
+    def test_withdrawn_hermes_profile_cannot_supply_stored_inputs(self):
+        from scripts import learning_profile
+        from tests.test_learning_followup_samples import ProfileSampleTests
+
+        self.rules['harnesses'] = {'hermes': {'model': 'synthetic:test'}}
+        self.enable()
+        profile = ProfileSampleTests.enroll(self)
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i in range(2):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', f'Sort these values: {42 + i}, 8.', answer=f'8, {42 + i}',
+                          client='hermes', profile=profile)
+                ProfileSampleTests.sync(self, profile, f'day{i}')
+                before = self.scheduled()
+        self.choice('abstain', 'insufficient_evidence')
+        ProfileSampleTests.enroll(self, automatic=False)
+        with patch.object(learning_profile, 'profile_database', side_effect=AssertionError('withdrawn profile')):
+            self.choice('abstain', 'dependent_inputs')
+            self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(len(self.calls), 8)
+
+    def test_changed_original_cannot_certify_stored_independence(self):
+        self.series(['+--'] * 2)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Other task' WHERE role='user' AND session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(len(self.calls), 8)
+
     def test_missing_grade_or_interrupted_run_cannot_be_skipped(self):
         self.series(['+--'] * 8)
         with learning.connection(self.config) as db:

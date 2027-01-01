@@ -11,6 +11,12 @@ from scripts.learning_journal import _digest, _metadata
 from scripts.learning_observations import LEGACY_EXCERPT_LIMIT, observation_kind
 from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped, WorkerInspection
 
+_TRANSFORM = re.compile(
+    r'\b(?:sort|format|convert|rewrite|categorize|classify|group|count|list|extract|summarize|translate|'
+    r'compute|calculate|total|normalize|reorder|return|render|transform|arrange|'
+    r'отсортируй|упорядочь|преобразуй|переведи|сгруппируй|посчитай|подсчитай|'
+    r'перепиши|выдели|извлеки|оформи|отформатируй|верни|классифицируй)\b', re.I)
+
 
 def _exists(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
@@ -56,11 +62,7 @@ def _standalone(prompt):
             r'\b\w+\.[a-z]+\b|\b(?:chat|conversation|discussion|dialogue|message|reply|session|last|'
             r'чат\w*|разговор\w*|бесед\w*|диалог\w*|сообщени\w*|прошл\w*|последн\w*)\b', instruction, re.I)):
         return False
-    return (re.search(
-        r'\b(?:sort|format|convert|rewrite|categorize|classify|group|count|list|extract|summarize|translate|'
-        r'compute|calculate|total|normalize|reorder|return|render|transform|arrange|'
-        r'отсортируй|упорядочь|преобразуй|переведи|сгруппируй|посчитай|подсчитай|'
-        r'перепиши|выдели|извлеки|оформи|отформатируй|верни|классифицируй)\b', instruction, re.I)
+    return (_TRANSFORM.search(instruction)
         and not re.search(
             r'\b(?:send|post|publish|upload|email|call|execute|deploy|run|update|delete|save|open|'
             r'file|attachment|previous|earlier|above|website|database|'
@@ -213,7 +215,57 @@ def _request(db, config, sample, row, held):
     return row['prompt']
 
 
-def request(db, config, sample, held=None):
+def _request_keys(text):
+    """Keep the transformation and its data together, independent of introductory words."""
+    from scripts.learning_history import _spellings
+
+    whole, quoted = set(), set()
+    for spelling in _spellings(text):
+        if match := _TRANSFORM.search(spelling):
+            task = spelling[match.start():]
+            whole.add(learning.prompt_key(task))
+            # A complete request may have trailing commentary. A word boundary
+            # alone would also merge different lists and decimal values.
+            for end in re.finditer(r'[.!?]["»”]*\s+', task):
+                quoted.add(learning.prompt_key(task[:end.start()]))
+            for block in re.findall(r'["«“]([^"»”]+)["»”]', task):
+                if embedded := _TRANSFORM.search(block):
+                    quoted.add(learning.prompt_key(block[embedded.start():]))
+    return whole, quoted
+
+
+def independent_requests(db, config, attempts, *, candidate=None):
+    """Recheck the original input of each trial, including receipts from older workers."""
+    from scripts.learning_followup_hermes import mirrored_prompts
+
+    if not attempts or (candidate is None and len(attempts) == 1):
+        return True
+    records = db.execute("""
+        SELECT s.attempt,s.prompt_key,s.profile_stamp,s.dialogue_hash,t.profile_id,t.harness,
+               u.excerpt AS prompt,m.owner FROM followup_samples s
+        JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
+        LEFT JOIN messages u ON u.seq=a.user_seq AND u.role='user'
+        LEFT JOIN outcome_mirrors m USING(scope_id,profile_id)
+        WHERE s.attempt IN (SELECT value FROM json_each(?))""", (json.dumps(attempts),)).fetchall()
+    if len(records) != len(attempts):
+        return False
+    originals = mirrored_prompts(db, config, records)
+    seen, quoted = _request_keys(candidate) if candidate is not None else (set(), set())
+    for row in records:
+        text = originals.get(row['attempt']) if row['harness'] == 'hermes' else row['prompt']
+        if not text or learning.prompt_key(text) != row['prompt_key']:
+            return False
+        keys, parts = _request_keys(text)
+        if not keys or seen.intersection(keys | parts) or quoted.intersection(keys):
+            return False
+        # Admission checks only the incoming request. Reporting checks every pair.
+        if candidate is None:
+            seen.update(keys)
+            quoted.update(parts)
+    return True
+
+
+def request(db, config, sample, held=None, *, rejected=()):
     """Rebuild from the approved original. Never reconstruct from mirrored message stubs."""
     from scripts.learning_followup_hermes import independent_of_mirrors, original_request
 
@@ -222,7 +274,18 @@ def request(db, config, sample, held=None):
         text = original_request(db, config, sample, held)
     else:
         text = _request(db, config, sample, _turn(db, sample['attempt']), held)
-    if text and learning.prompt_key(text) == sample['prompt_key'] and independent_of_mirrors(db, config, sample):
+    if not text or learning.prompt_key(text) != sample['prompt_key']:
+        return None
+    # A delayed answer can belong to a prompt that predates a completed comparison.
+    # Earlier provisional entries count only if they survived this selection pass.
+    previous = [r[0] for r in db.execute("""
+        SELECT s.attempt FROM followup_samples s JOIN outcome_attempts a ON s.attempt=a.id
+        WHERE s.grant_id=? AND s.source_id=? AND s.publication_id=?
+          AND (s.status='consumed' OR (s.status IN ('reserved','ready') AND a.user_seq<?))""",
+        (sample['grant_id'], sample['source_id'], sample['publication_id'], sample['user_seq']))
+        if r[0] not in rejected]
+    if (independent_requests(db, config, previous, candidate=text)
+            and independent_of_mirrors(db, config, sample)):
         return text
     return None
 
@@ -245,6 +308,7 @@ def _decisions(reader, config, identity):
     held = _protected_examples(config, reader)
     updates = []
     selected = set()
+    rejected = set()
     for sample in samples:
         reader.check()
         # A burst before the first worker pass must not consume every later
@@ -252,11 +316,13 @@ def _decisions(reader, config, identity):
         key = sample['source_id'], sample['client'], sample['profile_id']
         if key in selected:
             status, reason = 'excluded', 'already_selected'
-        elif request(reader, config, sample, held):
+        elif request(reader, config, sample, held, rejected=rejected):
             selected.add(key)
             status, reason = 'ready', None
         else:
             status, reason = 'excluded', 'unavailable_or_protected'
+        if status == 'excluded':
+            rejected.add(sample['attempt'])
         if status != sample['status']:
             updates.append((status, reason, sample))
     return updates

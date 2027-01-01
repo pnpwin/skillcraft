@@ -810,8 +810,12 @@ flowchart LR
     ONE_REPAIR --> CURRENT_REPAIR{"Current evidence, target, permission and attempt budget?"}
     CURRENT_REPAIR -->|Yes| REF
     CURRENT_REPAIR -->|No| WATCH_PROBLEM
-    OPTIONAL -->|Approved follow-up trials| PAIRS["Report pairs and costs separately"]
-    PAIRS --> COMPLETE{"Current publication, complete independent trials and consistent wins across groups?"}
+    OPTIONAL -->|Approved follow-up trials| UNIQUE_TASK{"Independent request for this publication?"}
+    UNIQUE_TASK -->|Yes| TRIAL["Compare in fresh sessions within the approved budget"]
+    UNIQUE_TASK -->|Copy or unavailable| NO_TRIAL["Skip dispatch and retain existing results"]
+    TRIAL --> PAIRS["Report pairs and costs separately"]
+    NO_TRIAL --> PAIRS
+    PAIRS --> COMPLETE{"Rechecked distinct inputs, current publication, complete trials and consistent wins across groups?"}
     COMPLETE -->|Yes, no observed veto| FOLLOWUP_CHOICE["Report the winning variant for forced use only"]
     COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]

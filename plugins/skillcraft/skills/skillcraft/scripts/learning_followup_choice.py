@@ -1,15 +1,20 @@
 """Report-only selection on prospective forced-use trials. Never authorizes a change."""
 from collections import defaultdict
+import sqlite3
 
+from scripts.learning_followup_samples import independent_requests
 from scripts.learning_journal import _digest
+from scripts.learning_scheduler_registry import EnrollmentUnavailable, InspectionStopped
 
 
-def _series(key, rows, arms):
+def _series(key, rows, arms, *, independent=True):
     """Check all competitors on the same tasks, including control vs control."""
     complete = [r['grades'] for r in rows if r['state'] == 'matched' and r['status'] == 'consumed'
                 and set(r['grades']) == set(arms) and all(v in ('pass', 'fail') for v in r['grades'].values())]
     stats = dict(zip(('client', 'profile_id', 'protocol'), key))
     stats.update(complete_tasks=len(complete), attempts=len(rows))
+    if not independent:
+        return stats, None, 'dependent_inputs'
     if len(complete) != len(rows):
         return stats, None, 'incomplete_comparison'
     successes = {arm: {i for i, g in enumerate(complete) if g[arm] == 'pass'} for arm in arms}
@@ -33,20 +38,26 @@ def _series(key, rows, arms):
     return stats, best, 'consistent_wins'
 
 
-def _independent(rows):
+def _independent(db, config, rows):
     if any(not r['first_attempt'] or not r['prompt_key'] or not r['session_id']
            or not r['protocol'] or not r['client'] or r['profile_id'] is None for r in rows):
         return False
-    return (len({r['prompt_key'] for r in rows}) == len(rows)
-            and len({r['task'] for r in rows}) == len(rows)
-            and len({(r['harness'], r['profile_id'], r['session_id']) for r in rows}) == len(rows))
+    if (len({r['prompt_key'] for r in rows}) != len(rows)
+            or len({r['task'] for r in rows}) != len(rows)
+            or len({(r['harness'], r['profile_id'], r['session_id']) for r in rows}) != len(rows)):
+        return False
+    try:
+        return independent_requests(db, config, [r['attempt'] for r in rows])
+    except (InspectionStopped, EnrollmentUnavailable, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return False
 
 
-def _choose(series, event, erased, regression):
+def _choose(db, config, series, event, erased, regression):
     rows = [r for _, group in series for r in group]
     first = rows[0]
     arms = ('published', 'without_skill') + (('previous_skill',) if first['previous_version'] else ())
-    scores = [_series(key, group, arms) for key, group in series]
+    independent = _independent(db, config, rows)
+    scores = [_series(key, group, arms, independent=independent) for key, group in series]
     report = {k: first[k] for k in ('source_id', 'publication_id', 'version', 'previous_version')}
     report.update(choice='abstain', action='none', discovery='not_measured', net_savings=None,
                   complete_tasks=sum(s['complete_tasks'] for s, _, _ in scores),
@@ -57,7 +68,7 @@ def _choose(series, event, erased, regression):
         return dict(report, reason='stale_publication')
     if erased is not None and erased * 1000 >= first['opened_ms']:
         return dict(report, reason='incomplete_history')
-    if not _independent(rows):
+    if not independent:
         return dict(report, reason='dependent_inputs')
     reasons = {reason for _, choice, reason in scores if not choice}
     for reason in ('incomplete_comparison', 'conflicting_results', 'no_success',
@@ -73,7 +84,7 @@ def _choose(series, event, erased, regression):
     return dict(report, choice=winner, reason='consistent_wins')
 
 
-def decisions(db, identity, groups, active):
+def decisions(db, identity, groups, active, config):
     if not groups:
         return []
     by_publication = defaultdict(list)
@@ -98,5 +109,5 @@ def decisions(db, identity, groups, active):
           AND e.origin IN ('feedback','task_check','artifact') AND e.status IN ('failure','correction')
         """, (identity,))}
     current = active()
-    return [_choose(series, current.get(source), erased, source in regressions)
+    return [_choose(db, config, series, current.get(source), erased, source in regressions)
             for (source, _), series in sorted(by_publication.items())]
