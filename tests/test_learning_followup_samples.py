@@ -397,6 +397,35 @@ class SampleTests(SampleFixture):
         self.assertEqual(report['ready'], 0)
         self.assertEqual(report['exclusions']['overlap'], 1)
 
+    def test_earlier_full_prompt_and_literal_data_take_precedence_over_the_preview(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        self.rules['permissions'] = {'capture': True}
+        self.enable()
+        self.inventory = learning.source_inventory(self.config)
+        earlier = 'Please ' * (LEGACY_EXCERPT_LIMIT // len('Please ') + 1)
+        self.send('ordinary', earlier + 'Return the exact text: Title')
+        self.assertEqual(self.entered(), [('ordinary', 'first')])
+        self.open_window()
+        self.send('copy', 'Kindly return the exact text: Title')
+        self.send('other', 'Kindly return the exact text: TITLE')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            kept, = db.execute("""SELECT m.session FROM followup_samples s
+                                  JOIN outcome_attempts a ON s.attempt=a.id
+                                  JOIN messages m ON m.seq=a.user_seq WHERE s.status='ready'""")
+            self.assertEqual(kept[0], 'other')
+
+    def test_ordinary_request_uses_the_same_field_identity_as_a_trial(self):
+        self.inventory = learning.source_inventory(self.config)
+        data = '{"part": 23, "Part": 23}'
+        self.send('ordinary', 'Extract field part from JSON: ' + data)
+        self.open_window()
+        self.send('copy', r'Extract field "\u0070art" from JSON: ' + data)
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('other', 'Extract field Part from JSON: ' + data)
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_worker_checks_more_than_the_first_matching_word_key(self):
         self.inventory = learning.source_inventory(self.config)
         self.send('one', 'Return the exact text: Title')
@@ -770,6 +799,36 @@ class ProfileSampleTests(SampleFixture):
         self.sync(profile)
         self.assertEqual(self.assess()['exclusions'], {'overlap': 1})
         self.assertEqual(self.status()['ready'], 0)
+
+    def test_earlier_project_transform_blocks_a_reworded_hermes_copy(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('ordinary', 'Could you ' + REQUEST)
+        self.open_window()
+        self.send('same', REQUEST, client='hermes', profile=profile)
+        self.sync(profile)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_earlier_manual_import_blocks_reworded_request_without_sharing_text(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self._import_correction(profile, 'imported-', 'Please ' + REQUEST, automatic=False)
+        self.open_window()
+        self.send('copy', REQUEST)
+        self.assertEqual(self.assess()['ready'], 0)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM messages WHERE harness='hermes'").fetchone())
+
+    def test_same_profile_unimported_ordinary_input_is_checked_locally(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('private', 'Please ' + REQUEST, client='hermes', profile=profile)
+        self.open_window()
+        self.send('same', REQUEST, client='hermes', profile=profile)
+        self.sync(profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outcome_attempts").fetchone()[0], 1)
+        self.assertEqual(self.assess()['ready'], 0)
 
     def test_withdrawal_between_profile_read_and_shared_commit(self):
         self._withdraw_before_result(ready=False)

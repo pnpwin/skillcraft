@@ -231,6 +231,8 @@ def _request(db, config, sample, row, held):
             or details.get('answer') != row['answer'] or _judge_text(row['prompt'], held) != row['prompt']
             or not _judge_text(row['answer'], held)):
         return None
+    if _earlier_request(db, row['user_seq'], row['prompt']):
+        return None
     return row['prompt']
 
 
@@ -433,6 +435,29 @@ def _request_key(text):
     return next(_request_keys(text), None)
 
 
+def prior_prompt_sql(db):
+    """Reconstruct completed inputs as seen by Reflect, including long prompts."""
+    joins = """LEFT JOIN observed_turns t ON t.harness=u.harness
+               AND t.session=u.session AND t.turn=u.turn"""
+    prompt = 't.prompt'
+    if _exists(db, 'task_prompts'):
+        joins += ' LEFT JOIN task_prompts p ON p.seq=u.seq AND p.pending_since IS NULL'
+        prompt = 'coalesce(p.excerpt,t.prompt)'
+    return f'CASE WHEN u.excerpt=t.prompt THEN {prompt} END', joins
+
+
+def _earlier_request(db, before, prompt):
+    """Worker only. A pending question by itself has not supplied a training turn."""
+    key = _request_key(prompt)
+    if key is None:
+        return True
+    text, joins = prior_prompt_sql(db)
+    rows = db.execute(f"""
+        SELECT {text} FROM messages u {joins}
+        WHERE u.seq<? AND u.role='user' AND u.excerpt IS NOT NULL""", (before,))
+    return any(earlier and _request_key(earlier) == key for earlier, in rows)
+
+
 _NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
 _RELATION = rf'([<>]=?|!=|==?)\s*({_NUMBER})'
 _MATH_SIGNS = str.maketrans({'−': '-', '×': '*', '÷': '/', '≤': '<=', '≥': '>=', '≠': '!='})
@@ -575,7 +600,8 @@ def request(db, config, sample, held=None, *, rejected=()):
         text = _request(db, config, sample, _turn(db, sample['attempt']), held)
     if not text or learning.prompt_key(text) != sample['prompt_key']:
         return None
-    if sample['profile_stamp'] and _overlap(db, sample['user_seq'], sample['prompt_key'], text):
+    if sample['profile_stamp'] and (_overlap(db, sample['user_seq'], sample['prompt_key'], text)
+                                    or _earlier_request(db, sample['user_seq'], text)):
         return None
     # A delayed answer can belong to a prompt that predates a completed comparison.
     # Check retained word-key collisions even across publication changes.

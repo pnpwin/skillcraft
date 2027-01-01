@@ -793,6 +793,52 @@ class HermesResponseTests(ReplayFixture):
 
 
 class ReplayTests(ReplayFixture):
+    def test_ordinary_input_before_publication_cannot_spend_followup_budget(self):
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('earlier', 'Kindly Sort these values: 42, 16, 8.', answer='incorrect')
+        self.assertEqual(self.entered(), [('earlier', 'first')])
+        self.rules.update(ab_before_apply=True, followup_comparisons=True)
+        self.enable()
+        self.open_window()
+        self.send('copy', 'Please sort these values: 42, 16, 8.', client='codex_desktop')
+        self.assertEqual(self.status()['reserved'], 1)
+        first = self.scheduled()
+        self.assertEqual((first['matched_tasks'], first['calls_24h'], len(self.calls)), (0, 0, 0))
+        self.send('different', 'Please sort these values: -42, 16, 8.')
+        second = self.scheduled()
+        self.assertEqual((second['matched_tasks'], len(self.calls)), (1, 4))
+        self.assertTrue(all(call[3]['request'].endswith('-42, 16, 8.') for call in self.calls))
+
+    def test_excluded_ordinary_turn_still_counts_after_renewal(self):
+        self.open_window()
+        self.send('ordinary', 'Please ' + REQUEST, client='opencode', start=None)
+        self.assertEqual(self.status()['exclusions'], {'not_a_new_session': 1})
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.assertEqual(self.entered(), [('ordinary', 'first')])
+        self.rules.update(ab_before_apply=True, followup_comparisons=True)
+        self.enable()
+        self.assess()
+        window, = self.opened()
+        while time.time_ns() // 1_000_000 <= window['opened_ms']:
+            time.sleep(.001)
+        self.send('copy', 'Kindly ' + REQUEST, answer='different response')
+        self.assertEqual(self.status()['reserved'], 1)
+        self.assertEqual(self.scheduled()['matched_tasks'], 0)
+        self.assertEqual(self.calls, [])
+
+    def test_completed_earlier_request_is_rechecked_before_trial(self):
+        self.open_window()
+        learning.observe(self.project, 'codex', 'earlier', 'first', 'user', 'Kindly ' + REQUEST, [],
+                         defer_feedback=True)
+        self.send('candidate')
+        self.assertEqual(self.assess()['ready'], 1)
+        self.send('earlier', send_user=False, start=None)
+        self.assertEqual(self.scheduled()['matched_tasks'], 0)
+        self.assertEqual(self.calls, [])
+
     def test_scheduled_worker_measures_a_revision_once_without_training_on_the_task(self):
         self.rules['harnesses']['codex']['judge_model'] = 'other-model#low'
         self.enable()

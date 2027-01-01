@@ -8,7 +8,9 @@ import time
 from scripts import learning, learning_profile, learning_scheduler_registry
 from scripts.learning_automation import permits
 from scripts.learning_followup import grant
-from scripts.learning_followup_samples import _exists, _reads, _request, _turn, different_input, reserve
+from scripts.learning_followup_samples import (
+    _exists, _reads, _request, _request_key, _turn, different_input, prior_prompt_sql, reserve,
+)
 from scripts.learning_journal import _digest
 from scripts.learning_journal_hermes import _profile
 from scripts.learning_scheduler import _journal_signature, timer_target
@@ -134,6 +136,7 @@ def _checked_source(db, original, scope, config, stamp):
 
 def independent_of_mirrors(db, config, sample, prompt):
     """Include evidence-only imports. A missing sequence cannot establish that work was later."""
+    request_key = _request_key(prompt)
     # A later auto-import can add message sequences to an earlier manual
     # receipt. Treat earlier insertions as a reason to check for duplicates
     # as well. Never persist a rowid or use it to authorize a comparison.
@@ -158,15 +161,17 @@ def independent_of_mirrors(db, config, sample, prompt):
             # A restored journal can keep its identity while losing recent
             # attempts. Compare only the imported receipts and require all of them.
             found = 0
-            for key, earlier in source.execute("""
-                SELECT u.case_key,CASE WHEN u.excerpt=t.prompt THEN u.excerpt END FROM outcome_attempts a
+            text, joins = prior_prompt_sql(source)
+            for key, earlier in source.execute(f"""
+                SELECT u.case_key,{text} FROM outcome_attempts a
                 JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
-                LEFT JOIN observed_turns t ON u.case_key=? AND u.harness=t.harness
-                      AND u.session=t.session AND u.turn=t.turn
+                {joins}
                 WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'
                   AND u.harness='hermes' AND v.harness=u.harness AND u.role='user' AND v.role='assistant'
-                  AND u.session=v.session AND u.turn=v.turn""", (sample['prompt_key'], json.dumps(attempts))):
+                  AND u.session=v.session AND u.turn=v.turn""", (json.dumps(attempts),)):
                 if key == sample['prompt_key'] and not different_input(prompt, earlier, key):
+                    return False
+                if earlier and _request_key(earlier) == request_key:
                     return False
                 found += 1
             if found != len(attempts):
