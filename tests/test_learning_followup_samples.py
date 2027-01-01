@@ -229,6 +229,21 @@ class SampleTests(SampleFixture):
             repeated = history._repeated_evidence(self.config, db, sessions, selected)
             self.assertEqual([r['turn'] for r in repeated], ['other'])
 
+    def test_json_log_decodes_the_envelope_separately_from_the_selector(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        self.send('held', 'Please extract field code from JSON: {"code":"A"}', answer='A')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            held = protected(db)
+            for name in ('code', r'"c\u006fde"'):
+                log = 'Log\nUser: Kindly extract field ' + name + ' from JSON: {"code":"A"}\nAssistant: B'
+                self.assertTrue(held('codex', None, [json.dumps(log)]))
+                self.assertTrue(held('codex', None, [json.dumps({'log': log})]))
+            other = r'Kindly extract field "c\\u006fde" from JSON: {"c\\u006fde":"A"}'
+            self.assertFalse(held('codex', None, [json.dumps({'log': other})]))
+
     def test_json_holdout_does_not_decode_a_literal_field_twice(self):
         from scripts.learning_followup_holdout import protected
 

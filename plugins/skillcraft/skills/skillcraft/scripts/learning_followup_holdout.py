@@ -117,6 +117,21 @@ def _requests(text):
                 yield body.partition(':')[2]
 
 
+def _encoded_messages(text):
+    """Unwrap complete JSON strings, leaving escapes inside their payload intact."""
+    from scripts.learning_history_patterns import JSON_STRING
+
+    for token in JSON_STRING.finditer(text):
+        if '\\' not in token[1]:
+            continue
+        try:
+            message = json.loads(token[0])
+        except ValueError:
+            continue
+        if ':' in message or '\n' in message:
+            yield message
+
+
 def _matcher(retained):
     from scripts.learning import sanitize
     from scripts.learning_followup_samples import _INTRO, _INTRODUCTIONS, _request_keys
@@ -160,6 +175,9 @@ def _matcher(retained):
             if not isinstance(field, str) or not field:
                 continue
             for spelling in _spellings(field):
+                if requests and spelling != field:
+                    for message in _encoded_messages(field):
+                        yield from copies(message, original=True)
                 if ':' in spelling or '\n' in spelling:
                     yield from copies(spelling, original=spelling == field)
                 words = re.findall(r'\w+', sanitize(spelling, limit=None).casefold())
