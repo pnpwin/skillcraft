@@ -452,6 +452,48 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs([r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
                            'Please extract field k from JSON: {"k":"A","K":"z"}'], copies=True, answer='A')
 
+    def test_equivalent_selector_cannot_supply_a_deciding_vote(self):
+        requests = [f'Extract field code from JSON: {json.dumps({"code": v})}' for v in range(6)]
+        before = self.check_inputs(requests)
+        self.choice('abstain', 'insufficient_evidence')
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time() + 8 * 90000
+            self.send('alias', r'Extract field "c\u006fde" from JSON: {"code": 0}')
+            after = self.scheduled()
+        self.assertEqual(after['matched_tasks'], 6)
+        self.assertEqual(after['comparisons'], before['comparisons'])
+        self.choice('abstain', 'insufficient_evidence')
+        self.assertEqual(len(self.calls), 24)
+
+    def test_escaped_selector_with_a_colon_matches_only_its_own_name(self):
+        self.check_inputs([r'Извлеки поле "часть\u003a 2" из JSON: {"часть: 2":"A"}',
+                           'Пожалуйста, извлеки поле «часть: 2» из JSON: {"часть: 2":"A"}'],
+                          copies=True, answer='A')
+
+    def test_field_extraction_preserves_the_document_task_and_literal_spelling(self):
+        document = '{"path":"A","Path":"B"}'
+        self.check_inputs([r'Extract field "p\u0061th" from JSON: ' + document,
+                           'Extract field Path from JSON: ' + document,
+                           'Extract field path from JSON: {"path":"B","Path":"A"}',
+                           'Extract the raw spelling of field path from JSON: ' + document,
+                           r'Extract the raw spelling of field "p\u0061th" from JSON: ' + document])
+
+    def test_stored_selector_alias_keeps_costs_without_an_independent_leader(self):
+        from scripts import learning_followup_samples as samples
+
+        # An older worker compared the original instruction and the parsed document.
+        requests = [f'Extract JSON key city: {json.dumps({"city": v})}' for v in range(6)]
+        requests.append(r'Extract JSON key "cit\u0079": {"city": 0}')
+        with patch.object(samples, '_request_key', lambda text: samples._request_parts(text)[:2]):
+            before = self.check_inputs(requests)
+            self.choice('published', 'consistent_wins')
+        group, = self.choice('abstain', 'dependent_inputs')['groups']
+        self.assertIsNone(group['leader'])
+        self.assertNotIn('error_bound', group)
+        self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(self.scheduled()['matched_tasks'], 7)
+        self.assertEqual(len(self.calls), 28)
+
     def test_a_different_field_can_supply_an_independent_input(self):
         self.check_inputs([r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
                            'Please extract field K from JSON: {"k":"A","K":"z"}'])

@@ -471,8 +471,11 @@ or sorting phrases. For example, “no” and “no thanks”
 are different phrases. For a direct request to extract JSON values
 or a named top-level field, the worker compares decoded strings and keeps
 field boundaries. For example, in `Extract field "urn:key" from JSON :`
-the first colon belongs to the field name. Spacing between words in this
-instruction does not give a copy another trial. Requests for byte positions
+the first colon belongs to the field name. If that field exists, writing
+its name as `"urn\u003akey"` in the same request selects it again. Neither
+this spelling change nor spacing between instruction words adds a trial.
+If an older series already includes both spellings, the report keeps the
+comparisons and their costs and abstains. Requests for byte positions
 or original escape sequences keep the source text, as does a request for
 JSON output alone. Different inputs can have the same answer.
 

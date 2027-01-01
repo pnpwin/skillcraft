@@ -108,7 +108,7 @@ def _requests(text):
 
 def _matcher(retained):
     from scripts.learning import sanitize
-    from scripts.learning_followup_samples import _INTRO, _INTRODUCTIONS
+    from scripts.learning_followup_samples import _INTRO, _INTRODUCTIONS, _request_keys
     from scripts.learning_history import _spellings
 
     prompts, lengths = defaultdict(set), defaultdict(lambda: defaultdict(set))
@@ -129,7 +129,9 @@ def _matcher(retained):
             if ':' not in task and '\n' not in task:
                 continue
             if requests:
-                yield from requests.get(_request_digest(task), ())
+                # A profile can be offline, leaving only a pre-upgrade digest.
+                for key in _request_keys(task):
+                    yield from requests.get(_digest(key), ())
             if legacy:
                 # Old mirrors can only recognize a normalized prompt. Compare
                 # the incoming task with each supported single introduction.

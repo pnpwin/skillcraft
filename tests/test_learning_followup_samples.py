@@ -862,6 +862,26 @@ class ProfileSampleTests(SampleFixture):
         with learning.connection(self.config) as db:
             self.assertEqual(db.execute('SELECT count(excerpt) FROM messages').fetchone()[0], 0)
 
+    def test_json_holdout_recognizes_the_decoded_selector_and_older_mirror_digest(self):
+        from scripts.learning_followup_holdout import protected
+        from scripts.learning_followup_samples import _request_parts
+        from scripts.learning_journal import _digest
+
+        profile = self.enroll()
+        self.open_window()
+        original = r'Extract field "c\u006fde" from JSON: {"code":"A"}'
+        self.send('held', 'Please ' + original, client='hermes', profile=profile, answer='A')
+        self.sync(profile, 'held')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            held = protected(db)
+            self.assertTrue(held('codex', 'alias', ['Kindly extract field code from JSON: {"code":"A"}']))
+            self.assertFalse(held('codex', 'other', ['Kindly extract field code from JSON: {"code":"B"}']))
+            # The old mirror may be all that is available after a profile is withdrawn.
+            legacy = _digest(_request_parts(original)[:2])
+            db.execute("UPDATE followup_hermes_requests SET digest=?", (legacy,))
+            self.assertTrue(protected(db)('codex', 'copy', ['Kindly ' + original]))
+
     def test_hermes_holdout_tracks_only_retained_attempts_and_repairs_on_reimport(self):
         from scripts.learning_followup_holdout import protected
         from scripts.learning_profile import profile_context, profile_database
