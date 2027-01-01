@@ -503,12 +503,35 @@ Check the selection counts before interpreting results.
 
 The selected session, retries, recognized copies and quoted exchanges
 remain separate from optimizer inputs, including later history imports.
+Learning uses the same request comparison described above to recognize
+copies in complete messages and quoted requests in later history. It keeps
+multiline input together when a message is a block quote or uses explicit
+speaker labels such as `User:` and `Assistant:`. It does not interpret words
+inside a literal input as instructions to split the message.
+It checks before planning and again before dispatch. For example, changing
+“Please sort” to “Kindly sort” and giving a different answer does not
+release a copy for training. Other tasks in the same batch can still
+train. These exclusions continue after comparison permission ends.
+
 Checks include complete redacted messages when already retained. When
 importing feedback from Hermes, Learning checks the corresponding session
 in the profile. For a match, it links the profile and session identifiers
 to the selected attempt in the project journal. The link expires with the
 attempt. A repeated import can restore a missing link. Matching native
 session IDs remain separate when the turn identifies a unique profile.
+An approved Hermes import also stores a fingerprint of the compared request
+with the retained attempt. This lets Learning recognize a copy even if
+the profile is later unavailable. Releasing a provisional task for training
+or deleting its attempt removes that fingerprint. For older mirrors,
+Learning can use a matching original during a local pass or import.
+An approved repeat import can restore the fingerprint. If neither source
+is available, the old prompt fingerprint can still match a change of a
+single supported introduction with the same normalized task. This older
+fingerprint cannot prove a difference in case, punctuation or spacing.
+Learning keeps that ambiguous match out of training. With a verified
+original or a new request fingerprint, the additional comparison preserves
+those distinctions for literal inputs. Existing whole-prompt exclusions still apply.
+These checks do not establish equivalence for arbitrary rewrites.
 The original observations and linked feedback remain available for
 assessment. Renewing permission cannot reuse old selections.
 

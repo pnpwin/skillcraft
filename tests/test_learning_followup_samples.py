@@ -187,6 +187,79 @@ class SampleTests(SampleFixture):
                     self.assertEqual(history._repeated_evidence(self.config, db, sessions, ['later']), [])
         self.assertEqual(len(self.entered(assessment=True)), 5)
 
+    def test_waiting_copies_stay_out_of_reflect_after_selection(self):
+        self.open_window()
+        self.send('held', 'Please ' + REQUEST)
+        self.send('batch', 'Kindly ' + REQUEST, answer='wrong order')
+        self.send('control', 'Sort these animals: hare, fox.', answer='fox, hare')
+        self.assertEqual(self.assess()['exclusions'], {'already_selected': 2})
+        self.send('after', 'Can you ' + REQUEST, answer='different response')
+        self.send('after', 'Return the second item.', turn='later', start=None, answer='elm')
+        self.assertEqual(self.status()['exclusions'], {'already_selected': 3, 'not_a_new_session': 1})
+        self.assertEqual(len(self.entered(assessment=True)), 5)
+        self.assertEqual(self.entered(), [('control', 'first')])
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.assertEqual(self.entered(), [('control', 'first')])
+        with learning.connection(self.config) as db:
+            group, = learning_tasks.plan(db, self.config)
+            rows = learning_tasks.validate(db, self.config, group['rows'], for_dispatch=True)
+            self.assertEqual([r['session'] for r in rows], ['control'])
+
+    def test_copy_in_earlier_history_turn_excludes_later_examples(self):
+        from scripts import learning_history as history
+
+        self.open_window()
+        self.send('held', 'Please ' + REQUEST)
+        self.assertEqual(self.assess()['ready'], 1)
+        sessions = [
+            dict(session=name, harness='codex', history_profile='a' * 64, turns=[
+                dict(id=name + '-first', user=prompt, assistant='A different answer.'),
+                dict(id=name, user='Return the middle label.', assistant='elm')])
+            for name, prompt in [('copy', 'Kindly ' + REQUEST), ('quoted', f'Earlier task: «Kindly {REQUEST}»'),
+                                 ('role', f'User: Kindly {REQUEST}\nAssistant: Another response.'),
+                                 ('reply', f'Reply to "Kindly {REQUEST}".'),
+                                 ('block', f'> Kindly {REQUEST}'),
+                                 ('line', f'First request:\nKindly {REQUEST}\nEnd of request.'),
+                                 ('other', 'Sort these values: 1, 2.')]]
+        with learning.connection(self.config) as db:
+            selected = [s['session'] for s in sessions]
+            rows, _ = history._observations_for(self.config, db, sessions, selected, True)
+            self.assertEqual([r['feedback_turn'] for r in rows], ['other'])
+            repeated = history._repeated_evidence(self.config, db, sessions, selected)
+            self.assertEqual([r['turn'] for r in repeated], ['other'])
+
+    def test_history_boundaries_preserve_the_complete_literal_input(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        request = 'Count characters in this text: I’m ready'
+        self.send('held', 'Please ' + request, answer='9')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'quote', [f'Earlier task: ‘Kindly {request}’']))
+            self.assertTrue(blocked('codex', 'list', [f'List the errors in the earlier task: «Kindly {request}»']))
+            self.assertFalse(blocked('codex', 'line', [f'Kindly {request}\nfor more']))
+            self.assertFalse(blocked('codex', 'data', [f'Kindly {request}\nopen']))
+            self.assertFalse(blocked('codex', 'wrapped', [f'Kindly\n{request}\nopen']))
+            self.assertFalse(blocked('codex', 'label', [f'> Kindly {request}\n> Assistant: blue']))
+            self.assertFalse(blocked('codex', 'role', [f'User: Kindly {request}\nblue\nAssistant: 12']))
+            self.assertFalse(blocked('codex', 'space', ['Kindly ' + request.replace('ready', ' ready')]))
+
+    def test_multiline_transcript_preserves_a_complete_request(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        request = 'Count characters in this text: red\nblue'
+        self.send('held', 'Please ' + request, answer='8')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'user', [f'User: Kindly {request}\nAssistant: 7']))
+            self.assertTrue(blocked('codex', 'block', ['> Kindly Count characters in this text: red\n> blue']))
+            self.assertFalse(blocked('codex', 'other', [f'User: Kindly {request}berry\nAssistant: 13']))
+
     def test_select_one_pending_task_without_withholding_the_rest_of_learning(self):
         self.open_window()
         self.send('first')
@@ -698,6 +771,61 @@ class ProfileSampleTests(SampleFixture):
         self.enroll()
         self.sync(profile)
         self.assertEqual(self.assess()['ready'], 0)
+
+    def test_changed_intro_and_answer_stay_held_after_hermes_import(self):
+        from scripts.learning_profile import profile_context, profile_policy
+
+        profile = self.enroll()
+        self.open_window()
+        self.send('held', 'Please ' + REQUEST, client='hermes', profile=profile)
+        self.sync(profile, 'held')
+        self.assertEqual(self.assess()['ready'], 1)
+        for name, prompt in [('copy', 'Kindly ' + REQUEST), ('control', 'Sort these animals: hare, fox.')]:
+            self.send(name, prompt, client='hermes', profile=profile, answer='fox, hare' if name == 'control' else 'elm')
+            self.sync(profile, name)
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.enroll()
+        local = profile_policy(profile_context(self.project, profile))
+        with learning.connection(local) as db:
+            self.assertEqual(len(learning_tasks._entries(db, local, assessment=True)), 3)
+            self.assertEqual([r['session'] for r in learning_tasks._entries(db, local)], ['control'])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT count(excerpt) FROM messages').fetchone()[0], 0)
+
+    def test_hermes_holdout_tracks_only_retained_attempts_and_repairs_on_reimport(self):
+        from scripts.learning_followup_holdout import protected
+        from scripts.learning_profile import profile_context, profile_database
+
+        profile = self.enroll()
+        self.open_window()
+        for session, prompt in [('held', 'Please ' + REQUEST), ('other', 'Sort these animals: hare, fox.')]:
+            self.send(session, prompt, client='hermes', profile=profile, answer=session)
+            self.sync(profile, session)
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            # One request survived selection. Model an older project mirror.
+            (digest,), = db.execute("SELECT digest FROM followup_hermes_requests")
+            self.assertRegex(digest, '^[0-9a-f]{64}$')
+            db.execute("DROP TRIGGER followup_request_removed")
+            db.execute("DROP TRIGGER followup_request_released")
+            db.execute("DROP TABLE followup_hermes_requests")
+        copy = 'Kindly ' + REQUEST
+        local = profile_context(self.project, profile)
+        with profile_database(local, scan_only=True) as db:
+            self.assertTrue(protected(db, local)('hermes', 'new', [copy]))
+        with learning.connection(self.config) as db:
+            # Only the old fingerprints are available in the shared journal.
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'new', [copy]))
+            self.assertTrue(blocked('codex', 'later', [f'Earlier task: “{copy}”']))
+            self.assertFalse(blocked('codex', 'different', [copy.replace('elm', 'oak')]))
+        self.sync(profile, 'held')
+        self.enroll(automatic=False)
+        with learning.connection(self.config) as db:
+            self.assertTrue(protected(db)('codex', 'new', [copy]))
+            db.execute("DELETE FROM outcome_attempts WHERE id IN (SELECT attempt FROM followup_samples)")
+            self.assertEqual(db.execute("SELECT count(*) FROM followup_hermes_requests").fetchone()[0], 0)
 
     def test_cross_profile_prompt_copy_is_not_a_second_trial(self):
         first, second = self.enroll(), self.enroll('second')

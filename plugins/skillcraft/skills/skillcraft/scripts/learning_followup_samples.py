@@ -119,6 +119,12 @@ def _store(db, row, window, started, reason, *, profile_stamp=None):
                (row['id'], window['source_id'], window['publication_id'], window['grant_id'],
                 started if type(started) is int and 0 < started < 2**63 else None,
                 'excluded' if reason else 'reserved', reason, profile_stamp, *keys))
+    # A repeat import can supply a missing fingerprint for an older mirror.
+    if profile_stamp and db.execute("""
+            SELECT 1 FROM followup_samples WHERE attempt=? AND profile_stamp=? AND prompt_key IS NOT NULL
+            AND dialogue_hash=?""", (row['id'], profile_stamp, _digest(row['prompt'], row['answer']))).fetchone():
+        from scripts.learning_followup_holdout import remember_mirrored_request
+        remember_mirrored_request(db, row)
 
 
 def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, received_ms=None):
@@ -217,9 +223,10 @@ def _request(db, config, sample, row, held):
 
 # Strip conversational framing only. An instruction before a verb, a
 # closing sentence or punctuation inside the supplied text can be data.
-_INTRO = re.compile(
-    r'^(?:(?:hi|hello|hey|please|kindly|now|also|just|quickly|(?:can|could|would) you|'
-    r'привет|здравствуйте|пожалуйста|также|теперь|прошу|будь добр)[,!\s]+)+', re.I)
+_INTRODUCTIONS = ('hi', 'hello', 'hey', 'please', 'kindly', 'now', 'also', 'just', 'quickly',
+                  'can you', 'could you', 'would you', 'привет', 'здравствуйте', 'пожалуйста',
+                  'также', 'теперь', 'прошу', 'будь добр')
+_INTRO = re.compile(r'^(?:(?:' + '|'.join(_INTRODUCTIONS) + r')[,!\s]+)+', re.I)
 _ANSWER_WRAPPER = re.compile(
     r'(?:(?:return|render|format)\s+(?:(?:the|an?|this|following)\s+)*(?:answer|response|result|output)'
     r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'
