@@ -228,9 +228,9 @@ _ANSWER_WRAPPER = re.compile(
 _SORT = re.compile(r'(?:sort|reorder|arrange|отсортируй|упорядочь)\b', re.I)
 # A comma in a sentence is not evidence that the sentence is a list.
 _TEXT_INPUT = re.compile(
-    r'\b(?:text|prose|sentence|paragraph|passage|literal|verbatim|'
+    r'\b(?:text|prose|sentences?|paragraphs?|passages?|phrases?|strings?|literal|verbatim|'
     r'(?:words|letters|characters|tokens|lines)\s+(?:in|of|from|within)|'
-    r'текст\w*|предложени\w*|абзац\w*|буквально|дословно|(?:слова|буквы|символы|строки)\s+(?:в|из))\b', re.I)
+    r'текст\w*|предложени\w*|абзац\w*|фраз\w*|буквально|дословно|(?:слова|буквы|символы|строки)\s+(?:в|из))\b', re.I)
 _QUOTES = dict(zip("«“‘\"'`", "»”’\"'`"))
 _CLOSING = re.compile(
     r'(?<=[\w.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
@@ -243,6 +243,23 @@ def _quoted(text):
     value = _CLOSING.sub('', text).rstrip(' .!?')
     if len(value) > 1 and _QUOTES.get(value[0]) == value[-1]:
         return value
+
+
+def _sort_data(data):
+    items = _CLOSING.sub('', data)
+    numbers = items.rstrip('.!?')
+    # Only numeric lists have unambiguous interchangeable separators.
+    if re.fullmatch(r'[\d.,;+\s-]+', numbers):
+        return tuple(re.split(r'[,;\s]+', numbers))
+    if ',' not in items and ';' not in items:
+        return data
+    # In a last item like "no thanks", the last word is data. Without
+    # a sentence boundary, only remove a separate exclamation.
+    if items != data and items[-1].isalpha():
+        closing = data[len(items):].strip()
+        if not (closing[0].isupper() and closing.endswith('!')):
+            return data
+    return items.removesuffix('.')
 
 
 def _request_keys(text):
@@ -267,13 +284,7 @@ def _request_keys(text):
         if quoted := _quoted(data):
             data = quoted
         elif operation and _SORT.fullmatch(operation[0]) and not _TEXT_INPUT.search(instruction):
-            items = _CLOSING.sub('', data)
-            # Only numeric lists have unambiguous interchangeable separators.
-            numbers = items.rstrip('.!?')
-            if re.fullmatch(r'[\d.,;+\s-]+', numbers):
-                data = tuple(re.split(r'[,;\s]+', numbers))
-            elif ',' in items or ';' in items:
-                data = items.removesuffix('.')
+            data = _sort_data(data)
         keys.add((' '.join(instruction.casefold().split()), data))
     return keys
 

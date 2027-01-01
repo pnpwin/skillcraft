@@ -457,8 +457,9 @@ the supplied data. Adding “Please” or asking for the answer to the same
 quoted sorting task does not earn another trial. The worker recognizes
 common introductions and acknowledgements outside quotes. For simple sorting
 requests such as “Sort numbers” it also recognizes a closing after a list
-and equivalent separators between numbers. It retains instructions about
-sort direction and the supplied text in tasks such as counting characters.
+and equivalent separators between numbers. It retains sort direction and
+the supplied text for literal tasks such as counting characters or sorting
+phrases. For example, “no” and “no thanks” are different phrases.
 Different inputs can have the same answer.
 
 This is an additional check on selected tasks. The earlier overlap check

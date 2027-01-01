@@ -323,6 +323,13 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs(['Sort numbers: 3, 1, 2 ' + s for s in endings], copies=True, answer='1, 2, 3')
         self.assertEqual(self.choice('abstain', 'insufficient_evidence')['complete_tasks'], 1)
 
+    def test_polite_words_can_be_part_of_the_last_list_item(self):
+        self.check_inputs(['Sort these two-word phrases: Good bye, Yes please',
+                           'Please sort these two-word phrases: Good bye, Yes thanks',
+                           'Sort these comma-separated phrases: yes, no',
+                           'Sort these comma-separated phrases: yes, no thanks',
+                           'Sort items: first, no', 'Sort items: first, no thanks'])
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',
