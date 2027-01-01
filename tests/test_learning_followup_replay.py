@@ -362,6 +362,20 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs([r'Count backslashes and return the count as JSON: "\u0041"',
                            'Please count backslashes and return the count as JSON: "A"'])
 
+    def test_extracting_a_named_field_compares_values(self):
+        self.check_inputs([r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
+                           'Please extract field k from JSON: {"k":"A","K":"z"}'], copies=True, answer='A')
+
+    def test_a_different_field_can_supply_an_independent_input(self):
+        self.check_inputs([r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
+                           'Please extract field K from JSON: {"k":"A","K":"z"}'])
+
+    def test_explicit_raw_extraction_keeps_json_escape_sequences(self):
+        self.check_inputs([r'Extract the raw spelling of field k from JSON: {"k":"\u0041"}',
+                           'Please extract the raw spelling of field k from JSON: {"k":"A"}',
+                           r'Extract backslashes from JSON: {"k":"\u0041"}',
+                           'Please extract backslashes from JSON: {"k":"A"}'])
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',

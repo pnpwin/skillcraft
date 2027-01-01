@@ -262,6 +262,17 @@ def _sort_data(data):
     return items.removesuffix('.')
 
 
+def _extracts_json(instruction):
+    # A request for source spelling needs the original escapes.
+    if re.search(r'\b(?:raw (?:spelling|text|field|value)|literal|verbatim|backslashes?|escape sequences?|'
+                 r'дословно|буквально|экранировани\w*)\b', instruction, re.I):
+        return False
+    # The field name is a parameter. It need not be adjacent to "JSON".
+    return (re.search(r'\bjson\b', instruction, re.I) and re.search(
+        r'\b(?:fields?|values?|keys?|поле|поля|ключи?|значени[ея])\b|'
+        r'\b(?:from|из)\s+(?:(?:the|this|following|этого|следующего)\s+)*json\b', instruction, re.I))
+
+
 def _json_input(data):
     """Compare decoded strings with decoded strings, never with raw escape sequences."""
     from scripts.learning_history_patterns import JSON_STRING
@@ -296,7 +307,7 @@ def _request_key(text):
         data = _sort_data(data.strip())
     elif operation and operation[0].lower() in ('translate', 'переведи'):
         data = _quoted(data.strip()) or data
-    elif re.fullmatch(r'extract (?:the )?(?:keys?|values?|fields?) (?:as|from) json', instruction, re.I):
+    elif operation and operation[0].lower() in ('extract', 'извлеки', 'выдели') and _extracts_json(instruction):
         data = _json_input(data)
     # A courtesy can change the capitalization of an opening verb or
     # preposition. Preserve literal arguments, including those before the verb.
