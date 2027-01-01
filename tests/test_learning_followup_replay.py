@@ -284,6 +284,15 @@ class ChoiceTests(ReplayFixture):
         task = 'Sort numbers rather than using decimal commas: '
         self.check_inputs([task + '7,5; 1,2', 'Please ' + task + '7;5;1;2'], copies=True)
 
+    def test_a_final_separator_does_not_split_decimals(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2;', 'Please ' + task + '7;5;1;2;'])
+
+    def test_a_final_separator_does_not_add_a_vote(self):
+        task = 'Sort numbers using a decimal comma: '
+        self.check_inputs([task + '7,5; 1,2;', 'Please ' + task + '7,5; 1,2',
+                           'Kindly ' + task + '7,5, 1,2,'], copies=True)
+
     def test_one_unavailable_original_has_no_bound(self):
         self.series(['+--'])
         with learning.connection(self.config) as db:

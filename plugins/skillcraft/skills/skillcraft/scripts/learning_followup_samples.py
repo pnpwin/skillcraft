@@ -281,7 +281,7 @@ def _sort_data(instruction, data):
         # A decimal comma before a digit belongs to the number. A comma
         # followed by whitespace can still separate two such numbers.
         if _uses_decimal_comma(instruction):
-            values = re.split(r'(?:[;\s]|,(?!\d))+', numbers)
+            values = re.split(r'(?:[;\s]|,(?!\d))+', numbers.rstrip(',; \t\r\n'))
             if all(re.fullmatch(r'[+-]?\d+(?:,\d+)?', value) for value in values):
                 return tuple(values)
         return tuple(re.split(r'[,;\s]+', numbers))
