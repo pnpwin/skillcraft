@@ -215,44 +215,60 @@ def _request(db, config, sample, row, held):
     return row['prompt']
 
 
-# Only remove a separate acknowledgement. Other trailing sentences can
-# change either the supplied text or what the user wants done with it.
+# Strip conversational framing only. An instruction before a verb, a
+# closing sentence or punctuation inside the supplied text can be data.
+_INTRO = re.compile(
+    r'^(?:(?:hi|hello|hey|please|kindly|now|also|just|quickly|(?:can|could|would) you|'
+    r'привет|здравствуйте|пожалуйста|также|теперь|прошу|будь добр)[,!\s]+)+', re.I)
+_ANSWER_WRAPPER = re.compile(
+    r'(?:(?:return|render|format)\s+(?:(?:the|an?|this|following)\s+)*(?:answer|response|result|output)'
+    r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'
+    r'(?:do|perform)\s+the following (?:sort|task)|'
+    r'(?:верни|оформи)\s+(?:ответ|результат)(?:\s+(?:на|для|этот|запрос|вопрос|задачу))*)\b', re.I)
+_LIST = re.compile(r'(?:sort|reorder|arrange|отсортируй|упорядочь)\b', re.I)
+_QUOTES = dict(zip("«“‘\"'`", "»”’\"'`"))
 _CLOSING = re.compile(
-    r'(?<=[.!?"»”’\'])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
+    r'(?<=[.!?"»”’\'`])\s+(?:(?:many\s+)?thank(?:s|\s+you)(?:\s+(?:very much|in advance))?|'
     r'(?:much\s+)?appreciated|cheers|please(?: help)?|all good|take care|'
     r'(?:заранее\s+)?спасибо(?: большое)?|благодарю|пожалуйста)[.!\s]*\Z', re.I)
-_ANSWER_WRAPPER = re.compile(
-    r'(?:return|render|format)\s+(?:(?:the|an?|this|following)\s+)*(?:answer|response|result|output|task|request)'
-    r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'
-    r'(?:верни|оформи)\s+(?:ответ|результат)(?:\s+(?:на|для|этот|запрос|вопрос|задачу))*', re.I)
-_PROSE = re.compile(r'(?:translate|rewrite|summarize|переведи|перепиши)', re.I)
+
+
+def _quoted(text):
+    """Recognize a closing outside a pair of quotes, preserving everything inside."""
+    value = _CLOSING.sub('', text).rstrip(' .!?')
+    if len(value) > 1 and _QUOTES.get(value[0]) == value[-1]:
+        return value
 
 
 def _request_keys(text):
-    """Match the operation and supplied data. A quote alone does not make two tasks the same."""
+    """Compare complete requests. Unwrap only an explicit request for the answer."""
     from scripts.learning_history import _spellings
 
     keys = set()
     for spelling in _spellings(text):
-        operation = _TRANSFORM.search(spelling)
-        if not operation:
-            continue
-        task = spelling[operation.start():]
-        # An instruction inside the data still belongs to the outer operation,
-        # unless all the outer request asks for is the answer to that instruction.
-        if not _PROSE.match(task) and (inner := _TRANSFORM.search(task, len(operation[0]))):
-            prefix = task[:inner.start()].rstrip(" \t\r\n:«“‘\"'`")
-            wrapper = _ANSWER_WRAPPER.fullmatch(prefix) or prefix.casefold() == inner[0].casefold()
-            if wrapper and re.search(r'[:\n]', task[inner.end():]):
-                task = task[inner.start():]
-        if not _PROSE.match(task):
-            task = _CLOSING.sub('', task)
+        task = _INTRO.sub('', spelling.strip())
+        while wrapper := _ANSWER_WRAPPER.match(task):
+            value = task[wrapper.end():].lstrip(" \t\r\n:")
+            inner = _quoted(value)
+            nested = _INTRO.sub('', inner[1:-1].strip() if inner else value)
+            if not _TRANSFORM.match(nested) or not re.search(r'[:\n]', nested):
+                break
+            task = nested
         parts = re.split(r'[:\n]', task, maxsplit=1)
         if len(parts) != 2:
             continue
-        value = parts[1].rstrip(" \t\r\n.!?\"'»”’`").casefold()
-        # Punctuation can separate list items, but a sign or decimal point changes a number.
-        keys.add((learning.prompt_key(parts[0]), tuple(re.findall(r'\w+|[^\w\s,;]', value))))
+        instruction, data = parts[0], parts[1].strip()
+        if quoted := _quoted(data):
+            data = quoted
+        elif _LIST.match(instruction):
+            items = _CLOSING.sub('', data)
+            # Only numeric lists have unambiguous interchangeable separators.
+            numbers = items.rstrip('.!?')
+            if re.fullmatch(r'[\d.,;+\s-]+', numbers):
+                data = tuple(re.split(r'[,;\s]+', numbers))
+            elif ',' in items or ';' in items:
+                data = items.removesuffix('.')
+        keys.add((' '.join(instruction.casefold().split()), data))
     return keys
 
 

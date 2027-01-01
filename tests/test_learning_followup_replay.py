@@ -276,9 +276,37 @@ class ChoiceTests(ReplayFixture):
 
     def test_wrapper_does_not_need_an_extra_colon_before_a_quoted_task(self):
         self.check_inputs(['Sort numbers: 3, 1, 2', 'Return the answer to “Sort numbers: 3, 1, 2”',
-                           'Please return this task: “Sort numbers: 3, 1, 2”',
+                           'Please return the answer to this task: “Sort numbers: 3, 1, 2”',
                            'Please do the following sort: "Sort numbers: 3, 1, 2." Thanks.'],
                           copies=True, answer='1, 2, 3')
+
+    def test_literal_text_and_word_counts_keep_their_data(self):
+        self.check_inputs(['Count question marks: Are you coming?', 'Please count question marks: Are you coming.',
+                           'Count words: Hello.', 'Count words: Hello. Please help!',
+                           'Count values > 5: 1, 5, 6, 8', 'Please count values < 5: 1, 5, 6, 8',
+                           'Sort the words in this text: Hello.', 'Please sort the words in this text: Hello. Please help!',
+                           'Count commas: first second', 'Please count commas: first, second',
+                           'Return the exact text: Title', 'Please return the exact text: TITLE',
+                           'Return the exact text: Hello. Thanks!', 'Please return the exact text: Hello. Cheers!'])
+
+    def test_returning_a_task_is_different_from_answering_it(self):
+        self.check_inputs(['Sort numbers: 3, 1, 2', 'Return the task: Sort numbers: 3, 1, 2',
+                           'Please return this task: “Sort numbers: 3, 1, 2”'])
+
+    def test_qualifier_before_the_action_changes_the_task(self):
+        self.check_inputs(['В порядке возрастания отсортируй: 3, 1, 2', 'В порядке убывания отсортируй: 3, 1, 2',
+                           'In descending order, sort numbers: 3, 1, 2', 'In ascending order, sort numbers: 3, 1, 2'])
+
+    def test_quoted_request_can_itself_start_with_a_courtesy(self):
+        self.check_inputs(['Please sort numbers: 3, 1, 2', 'Return the answer to “Please sort numbers: 3, 1, 2”',
+                           'Hello, please sort numbers: 3, 1, 2!',
+                           'Format the answer to this request: “Kindly sort numbers: 3, 1, 2”',
+                           'Return the answer to this task: “Return the answer to ‘Please sort numbers: 3, 1, 2’”. Thank you!'],
+                          copies=True, answer='1, 2, 3')
+
+    def test_acknowledgement_outside_a_quotation_is_not_new_data(self):
+        self.check_inputs(['Translate to French: “Hello!”', 'Please translate to French: “Hello!” Thanks!'],
+                          copies=True, answer='Bonjour !')
 
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
