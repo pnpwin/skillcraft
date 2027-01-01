@@ -526,6 +526,15 @@ OpenCode requires a catalog free of file-backed skills. The OpenCode server
 can retain its archived sessions under its own history policy.
 This tests the instructions when supplied. It cannot measure discovery.
 
+For Hermes, all solver arms must report the same responding model.
+The grader can use another model. A switch between solver arms stops
+the trial with `environment_changed`. If a call reports several different
+models or any reply lacks a model ID, the trial stops with
+`unconfirmed_environment`. Calls already made still count. Repeated
+replies naming the same model are compatible. A switch in either role
+between tasks starts a separate group, even on the same requested route.
+The journal stores a protocol fingerprint without the responding IDs.
+
 Read `current_assessment.followup_comparisons` in `status`.
 
 - `comparisons` groups results by publication, versions, client, profile
@@ -572,6 +581,12 @@ keeps the recorded pairs, complete trial counts and costs. It reports no
 group leader or probability bound for that decision. Checking a Hermes
 request requires the original profile and its current approval. No trial
 is repeated to fill a gap.
+
+Earlier Hermes fingerprints cannot prove which models answered. The
+recorded grades, pairs and costs remain visible. A complete group with
+such a fingerprint has no leader or error bound and prevents a choice
+for that publication (`unconfirmed_response_models`). New trials cannot
+lend it support. A new publication has its own window.
 
 The report also abstains on a stale publication or lost history.
 An expired trial loses its publication link, so its loss

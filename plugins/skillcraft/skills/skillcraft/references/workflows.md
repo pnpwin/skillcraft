@@ -813,9 +813,12 @@ flowchart LR
     OPTIONAL -->|Approved follow-up trials| UNIQUE_TASK{"Independent request for this publication?"}
     UNIQUE_TASK -->|Yes| TRIAL["Compare in fresh sessions within the approved budget"]
     UNIQUE_TASK -->|Copy or unavailable| NO_TRIAL["Skip dispatch and retain existing results"]
-    TRIAL --> PAIRS["Report pairs and costs separately"]
+    TRIAL --> MODEL_MATCH{"Each Hermes call identified and solver arms matched?"}
+    MODEL_MATCH -->|No| MODEL_STOP["Stop the trial and retain charges"]
+    MODEL_MATCH -->|Yes or another client| PAIRS["Report pairs and costs by solver and grader protocol"]
+    MODEL_STOP --> PAIRS
     NO_TRIAL --> PAIRS
-    PAIRS --> COMPLETE{"Rechecked distinct inputs, current publication, complete trials and consistent wins across groups?"}
+    PAIRS --> COMPLETE{"Independent inputs, current publication, confirmed protocols, complete trials and consistent wins across groups?"}
     COMPLETE -->|Yes, no observed veto| FOLLOWUP_CHOICE["Report the winning variant for forced use only"]
     COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]

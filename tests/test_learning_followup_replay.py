@@ -57,6 +57,8 @@ class ReplayFixture(SampleFixture):
                'profile': {'controlled': True}, 'status': 'completed', 'thread_id': sid, 'session_id': sid,
                'environment': {'controlled': True, 'background': [], 'plugins': [], 'server_version': 'one',
                                'candidate': None, 'isolated_dynamic_tools': True, 'configuration_fingerprint': 'b' * 64}}
+        if harness == 'hermes':
+            run['response_models'] = ['synthetic-served']
         folder.mkdir(parents=True)
         write_json(folder / 'usage.json', {'executor': {'total_tokens': 10, 'cost': 0.125}})
         self.modify(run, reply, folder)
@@ -499,6 +501,100 @@ class ChoiceTests(ReplayFixture):
         report = self.series(['+++'])
         self.assertLess(report['comparisons'][0]['comparisons'][0]['resource_delta']['cost_usd']['total'], 0)
         self.choice('abstain', 'quality_parity_unproven')
+
+
+class HermesResponseTests(ReplayFixture):
+    def setUp(self):
+        super().setUp()
+        from tests.test_learning_followup_samples import ProfileSampleTests
+        self.rules['harnesses'] = {'hermes': {'model': 'synthetic:test'}}
+        self.enable()
+        self.profile = ProfileSampleTests.enroll(self)
+        self.open_window()
+        self.clock = self.enterContext(patch.object(results, 'time'))
+        self.clock.time.return_value = time.time()
+        self.enterContext(patch.object(scoring, 'shuffled', side_effect=list))
+
+    def trial(self, day, **receipts):
+        from tests.test_learning_followup_samples import ProfileSampleTests
+
+        def respond(run, reply, folder):
+            arm = self.calls[-1][0]
+            default = 'served-grader' if arm == 'judge' else 'served-solver'
+            run.pop('response_models', None)
+            key = 'solver' if arm != 'judge' and arm not in receipts else arm
+            run.update(receipts.get(key, {'response_models': [default]}))
+
+        self.modify = respond
+        self.clock.time.return_value += 90000
+        session = f'day{day}'
+        self.send(session, f'Sort these values: {day + 42}, 8.', answer=f'8, {day + 42}',
+                  client='hermes', profile=self.profile)
+        ProfileSampleTests.sync(self, self.profile, session)
+        return self.scheduled()
+
+    def test_equal_solvers_can_use_a_distinct_judge(self):
+        report = self.trial(0)
+        self.assertEqual(report['matched_tasks'], 1)
+        self.assertNotIn('served-', json.dumps(report))
+        self.assertEqual(len(self.calls), 4)
+
+    def test_changed_solver_stops_before_further_arms_and_preserves_usage(self):
+        report = self.trial(0, published={'response_models': ['fallback']})
+        self.assertEqual(report['dispatch'], 'environment_changed')
+        self.assertEqual((report['calls_24h'], report['matched_tasks']), (2, 0))
+        group, = report['comparisons']
+        self.assertEqual(set(group['usage']), {'without_skill', 'published'})
+        self.assertEqual(group['usage']['published']['cost_usd']['total'], .125)
+        self.assertEqual(self.scheduled()['dispatch'], 'idle')
+        self.assertEqual(len(self.calls), 2)
+
+    def assert_split(self, role):
+        self.trial(0)
+        report = self.trial(1, **{role: {'response_models': ['fallback']}})
+        self.assertEqual(report['matched_tasks'], 2)
+        self.assertEqual([g['matched_tasks'] for g in report['comparisons']], [1, 1])
+        decision, = self.status()['decisions']
+        self.assertEqual((decision['choice'], decision['reason']), ('abstain', 'insufficient_evidence'))
+        self.assertEqual(len(self.calls), 8)
+
+    def test_solver_switch_does_not_pool_wins(self):
+        self.assert_split('solver')
+
+    def test_judge_switch_does_not_pool_wins(self):
+        self.assert_split('judge')
+
+    def test_missing_ambiguous_or_partial_solver_identity_cannot_supply_a_pair(self):
+        cases = [{}, {'response_models': []}, {'response_models': [' ']}, {'response_models': 'served'},
+                 {'response_models': ['a', 'b']}, {'response_models': ['a'], 'partial_response_models': True}]
+        for i, receipt in enumerate(cases):
+            report = self.trial(i, solver=receipt)
+            self.assertEqual(report['dispatch'], 'unconfirmed_environment', receipt)
+            self.assertEqual((report['calls_24h'], report['matched_tasks']), (1, 0))
+
+    def test_missing_judge_identity_preserves_all_charges_but_no_grades(self):
+        report = self.trial(0, judge={'response_models': []})
+        self.assertEqual(report['dispatch'], 'unconfirmed_environment')
+        self.assertEqual((report['calls_24h'], report['matched_tasks']), (4, 0))
+        self.assertEqual(report['comparisons'][0]['graded_tasks'], 0)
+        self.assertEqual(self.scheduled()['dispatch'], 'idle')
+        self.assertEqual(len(self.calls), 4)
+
+    def test_legacy_pairs_keep_their_grades_and_costs_without_a_recommendation(self):
+        for day in range(7):
+            report = self.trial(day)
+        self.assertEqual(self.status()['decisions'][0]['choice'], 'published')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE followup_runs SET protocol=?", ('e' * 64,))
+        saved = self.status()
+        self.assertEqual(saved['matched_tasks'], 7)
+        self.assertEqual(saved['comparisons'], [dict(report['comparisons'][0], protocol='e' * 64)])
+        decision, = saved['decisions']
+        self.assertEqual((decision['choice'], decision['reason']), ('abstain', 'unconfirmed_response_models'))
+        self.assertIsNone(decision['groups'][0]['leader'])
+        self.assertNotIn('error_bound', decision['groups'][0])
+        self.assertEqual(self.scheduled()['dispatch'], 'idle')
+        self.assertEqual(len(self.calls), 28)
 
 
 class ReplayTests(ReplayFixture):

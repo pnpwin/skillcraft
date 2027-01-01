@@ -134,13 +134,21 @@ already delivered work in a connected profile. It uses a fresh one-turn
 profile with `platform_toolsets.cli` set to an empty list. It omits the
 toolset flag. The native receipt must report an empty catalog and zero
 tool definitions. A tool attempt invalidates the response. Hermes file
-evaluation and blind comparison retain their existing restrictions.
+evaluation retains its existing restrictions.
+
+The separately approved [Learning follow-up](continuous-outcomes.md#blind-comparisons)
+uses fresh text-only sessions for both the solutions and their blind
+grading. The native proof lists distinct responding model IDs. If only
+some responses identify their model, `run.json` also records
+`partial_response_models: true`. A request without a response does not
+count as an unlabelled reply. The runtime verifies both fields against
+the receipts. Archived runs can lack fields introduced after collection.
 
 ## Deterministic paired evaluation
 
-Every Hermes expectation must be covered by deterministic file checks; Hermes
-does not support judge-model grading, standalone grading, blind comparison, or
-custom permission profiles. Use checks that validate
+In paired file evaluation every Hermes expectation needs a deterministic
+file check. That workflow does not support judge-model grading, standalone
+grading, blind comparison or custom permission profiles. Use checks that validate
 actual files under `outputs/`, not just the response prose. Keep prompts and
 checks identical for both arms. SkillCraft stages one immutable candidate and
 fixture snapshot before dispatch.
