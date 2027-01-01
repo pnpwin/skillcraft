@@ -480,11 +480,14 @@ Two requests can have the same words and digits after normalization.
 Learning checks their original inputs before treating them as separate
 trials. With the same instruction, sorting `-42, 16, 8` differs from
 sorting `42, 16, 8`. Sorting `+42; 16; 8` repeats the second task.
-Comparisons such as `> 5` and `< 5` differ. For a literal task, case,
-spaces and punctuation can be data. For example, counting question marks
+The worker also distinguishes simple numeric expressions such as
+`8 + 5` and `8 - 5`, comparisons such as `> 5` and `< 5`, and explicit
+case-sensitive targets. For a literal task, case, spaces and punctuation
+can be data. For example, counting question marks
 in `Are you coming?` differs from counting them in `Are you coming.`
-The worker checks all earlier matches, including retained tasks from an
-older publication. A missing, incomplete or inconsistent original, or a
+The worker checks earlier matches, including retained tasks from an
+older publication. It checks matching words against the recorded turn
+again before reporting a winner. A missing, incomplete or inconsistent original, or a
 difference the worker cannot confirm, keeps the exclusion in place.
 These checks cannot establish independence for arbitrary paraphrases.
 

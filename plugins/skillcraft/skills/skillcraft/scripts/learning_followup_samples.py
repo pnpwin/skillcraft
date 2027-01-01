@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter, defaultdict
 from decimal import Decimal
 from hashlib import sha256
 
@@ -71,19 +72,16 @@ def _standalone(prompt):
             r'сохрани\w*|файл\w*|вложени\w*|предыдущ\w*)\b|https?://|[/\\]\S+[/\\]', prompt, re.I))
 
 
-def _overlap(db, seq, key, prompt, *, first_only=False):
-    # Keep the hook bounded to its existing one match. Before dispatch
-    # the worker must also rule out a copy behind a different input.
+def _overlap(db, seq, key, prompt):
+    # Stop at the first exclusion. A different input can precede a copy.
     sql = """SELECT CASE WHEN m.excerpt=t.prompt THEN m.excerpt END
              FROM messages m LEFT JOIN observed_turns t USING(harness,session,turn)
              WHERE m.seq<? AND m.case_key=?"""
-    if first_only:
-        sql += " LIMIT 1"
     return any(not different_input(prompt, earlier, key)
                for earlier, in db.execute(sql, (seq, key)))
 
 
-def _reason(db, config, row, window, started, *, reserving=False):
+def _reason(db, config, row, window, started):
     if (type(started) is not int or not window['opened_ms'] < started <= time.time_ns() // 1_000_000
             or row['ordinal'] != 1 or row['origin'] != 'live'
             or row['client'] not in ('codex_cli', 'codex_desktop', 'opencode', 'hermes')
@@ -108,7 +106,7 @@ def _reason(db, config, row, window, started, *, reserving=False):
             or '[redacted]' in prompt or learning.CASE_TAG.search(prompt) or observation_kind(prompt, config)
             or not _standalone(prompt)):
         return 'not_self_contained'
-    if _overlap(db, row['user_seq'], row['case_key'], prompt, first_only=reserving):
+    if _overlap(db, row['user_seq'], row['case_key'], prompt):
         return 'overlap'
     return None
 
@@ -154,7 +152,7 @@ def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, 
     shared = _turn(db, attempt) if original is not None else row
     if not row or not shared or row['harness'] == 'hermes' and not profile_stamp:
         return
-    reason = _reason(source, config, row, window, started, reserving=True)
+    reason = _reason(source, config, row, window, started)
     if shared['user_seq'] <= window['after_seq'] or (received_ms is not None and received_ms <= window['opened_ms']):
         reason = 'not_a_new_session'
     if not reason and _exists(db, 'followup_last_import') and db.execute(
@@ -162,7 +160,7 @@ def reserve(db, config, attempt, started, *, original=None, profile_stamp=None, 
             (shared['user_seq'], received_ms)).fetchone():
         reason = 'overlap'
     if not reason and original is not None and _overlap(
-            db, shared['user_seq'], row['case_key'], row['prompt'], first_only=True):
+            db, shared['user_seq'], row['case_key'], row['prompt']):
         reason = 'overlap'
     if not reason and _exists(db, 'followup_samples'):
         if db.execute("""
@@ -397,6 +395,14 @@ def _request_key(text):
     return instruction, data
 
 
+_NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
+_RELATION = rf'([<>]=?|!=|==?)\s*({_NUMBER})'
+_LITERAL_COUNT = re.compile(
+    r'(?:count|посчитай|подсчитай) (?:the )?(?:number of )?(?:characters?|punctuation|spaces?|'
+    r'(?:question|exclamation) marks?|commas?|dots?|tabs?|newlines?|'
+    r'символ\w*|пробел\w*|(?:вопросительн\w* )?знак\w*|запят\w*|точк\w*)\b', re.I)
+
+
 def _collision_input(text, key):
     if (not isinstance(text, str) or len(text) >= LEGACY_EXCERPT_LIMIT or '[redacted]' in text
             or learning.prompt_key(text) != key or not _standalone(text)):
@@ -405,20 +411,36 @@ def _collision_input(text, key):
     if not request:
         return None
     instruction, data = request
-    # Only use a difference that the task makes meaningful. In particular
-    # alternative list delimiters and an optional plus give no extra vote.
-    if isinstance(data, tuple) and _SORT.search(instruction):
-        numbers = tuple(n for n in data if n)
-        if numbers and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?', n) for n in numbers):
-            return instruction, tuple(Decimal(n.replace(',', '.')) for n in numbers)
-    elif (_TEXT_INPUT.search(instruction)
-          or re.search(r'\b(?:characters?|punctuation|spaces?|marks?|commas?|dots?|tabs?|newlines?|'
-                       r'символ\w*|пробел\w*|знак\w*|запят\w*|точк\w*)\b', instruction, re.I)):
+    # A request for text output does not make input formatting literal.
+    if _SORT.match(instruction):
+        if isinstance(data, str):
+            data = _sort_data(instruction, data.strip())
+        if isinstance(data, tuple):
+            numbers = tuple(n.replace(',', '.') for n in data if n)
+            if numbers and all(re.fullmatch(_NUMBER, n) for n in numbers):
+                return instruction, tuple(map(Decimal, numbers))
+        return None
+    if not isinstance(data, str):
+        return None
+    if (re.match(r'(?:return (?:the )?(?:exact|literal|verbatim) (?:text|string)|'
+                 r'верни (?:точный текст|текст дословно))\b', instruction, re.I)
+            or _LITERAL_COUNT.match(instruction)):
         return request
-    elif isinstance(data, str):
-        condition = re.fullmatch(r'\s*([<>]=?|!=|==?)\s*([+-]?\d+(?:\.\d+)?)\.?\s*', data)
+    if re.match(r'(?:translate|переведи)\b', instruction, re.I) and (value := _quoted(data.strip())):
+        return instruction, value[1:-1]
+    selector = re.fullmatch(r'(count case-sensitive occurrences of )(\w+)( in .+)', instruction, re.I)
+    if selector:
+        return (selector[1], selector[3]), (selector[2], data)
+    if re.match(r'(?:count|посчитай|подсчитай)\b', instruction, re.I):
+        condition = re.fullmatch(rf'{_RELATION}\.?', data.strip())
         if condition:
-            return instruction, (condition[1], Decimal(condition[2]))
+            return instruction, (condition[1].replace('==', '='), Decimal(condition[2]))
+        if condition := re.fullmatch(rf'count values {_RELATION}', instruction, re.I):
+            return ('count values', data), (condition[1].replace('==', '='), Decimal(condition[2]))
+    if re.match(r'(?:calculate|compute|посчитай|подсчитай)\b', instruction, re.I):
+        expression = re.fullmatch(rf'({_NUMBER})(?:\s*([-+*/])\s*({_NUMBER}))?\.?', data.strip())
+        if expression:
+            return instruction, (Decimal(expression[1]), expression[2], expression[3] and Decimal(expression[3]))
     return None
 
 
@@ -436,18 +458,25 @@ def independent_requests(db, config, attempts, *, candidate=None):
         return True
     records = db.execute("""
         SELECT s.attempt,s.prompt_key,s.profile_stamp,s.dialogue_hash,t.profile_id,t.harness,
-               u.excerpt AS prompt,v.excerpt AS answer,m.owner FROM followup_samples s
+               u.excerpt AS prompt,v.excerpt AS answer,m.owner,
+               u.excerpt=o.prompt AND u.case_key=s.prompt_key AS confirmed FROM followup_samples s
         JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
         LEFT JOIN messages u ON u.seq=a.user_seq AND u.role='user'
         LEFT JOIN messages v ON v.seq=a.answer_seq AND v.role='assistant'
+        LEFT JOIN observed_turns o ON o.harness=u.harness AND o.session=u.session AND o.turn=u.turn
         LEFT JOIN outcome_mirrors m USING(scope_id,profile_id)
         WHERE s.attempt IN (SELECT value FROM json_each(?))""", (json.dumps(attempts),)).fetchall()
     if len(records) != len(attempts):
         return False
+    if candidate is not None:
+        collisions = {learning.prompt_key(candidate)}
+    else:
+        words = Counter(r['prompt_key'] for r in records)
+        collisions = {key for key, n in words.items() if n > 1}
     checks = []
-    originals = mirrored_prompts(db, config, records, checks)
+    originals = mirrored_prompts(db, config, records, checks, collisions)
     seen = {_request_key(candidate)} if candidate is not None else set()
-    by_prompt = {learning.prompt_key(candidate): [candidate]} if candidate is not None else {}
+    inputs = defaultdict(list)
     if None in seen:
         return False
     for row in records:
@@ -462,12 +491,22 @@ def independent_requests(db, config, attempts, *, candidate=None):
         key = _request_key(text)
         if key is None or key in seen:
             return False
-        if any(not different_input(text, prior, row['prompt_key']) for prior in by_prompt.get(row['prompt_key'], ())):
-            return False
+        word_key = row['prompt_key']
+        if word_key in collisions:
+            if row['harness'] != 'hermes' and not row['confirmed']:
+                return False
+            inputs[word_key].append(text)
         # Admission checks only the incoming request. Reporting checks every pair.
         if candidate is None:
             seen.add(key)
-            by_prompt.setdefault(row['prompt_key'], []).append(text)
+    for word_key, prompts in inputs.items():
+        if candidate is not None:
+            if not all(different_input(candidate, prompt, word_key) for prompt in prompts):
+                return False
+        else:
+            items = [_collision_input(prompt, word_key) for prompt in prompts]
+            if None in items or len(set(items)) != len(items) or len({i[0] for i in items}) != 1:
+                return False
     # A previous profile can change during the read of a later profile.
     for check in checks:
         check()

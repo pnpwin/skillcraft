@@ -530,22 +530,26 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs(['Sort these values: 42, 16, 8.', 'Sort these values: 42; 16; 8',
                            'Sort these values: 42 16 8', 'Sort these values: +42; 16; 8;'], copies=True)
 
-    def test_stored_numeric_difference_needs_the_original_before_reporting(self):
-        from scripts.learning_journal import _digest
+    def test_returning_text_does_not_make_list_separators_literal(self):
+        instruction = 'Sort numbers and return the result as plain text: '
+        self.check_inputs([instruction + '42, 16, 8.', instruction + '+42; 16; 8.'], copies=True)
 
-        before = self.series(['+--'] * 7)
-        with learning.connection(self.config) as db:
-            attempt, user, answer = db.execute(
-                'SELECT id,user_seq,answer_seq FROM outcome_attempts ORDER BY user_seq DESC LIMIT 1').fetchone()
-            text, reply = 'Sort these values: -500, 11, 165.', '-500, 11, 165'
-            key = learning.prompt_key(text)
-            db.execute('UPDATE messages SET excerpt=?,case_key=? WHERE seq=?', (text, key, user))
-            db.execute('UPDATE messages SET excerpt=? WHERE seq=?', (reply, answer))
-            db.execute('UPDATE followup_samples SET prompt_key=?,answer_key=?,dialogue_hash=? WHERE attempt=?',
-                       (key, learning.prompt_key(reply), _digest(text, reply), attempt))
+    def test_delimiters_around_a_translation_are_not_part_of_the_quoted_text(self):
+        instruction = 'Translate the text inside the quotes to French: '
+        self.check_inputs([instruction + '"Good morning"', instruction + '“Good morning”'], copies=True)
+
+    def test_numeric_operators_and_explicit_literal_selectors_are_data(self):
+        self.check_inputs(['Calculate: 8 + 5', 'Calculate: 8 - 5', 'Calculate: -42', 'Calculate: 42',
+                           'Sort numbers: .5, 16, 8', 'Sort numbers: 5, 16, 8',
+                           'Count case-sensitive occurrences of A in this text: A A a',
+                           'Count case-sensitive occurrences of a in this text: A A a'])
+
+    def test_stored_numeric_difference_needs_the_original_before_reporting(self):
+        before = self.check_inputs(['Sort these values: -42, 16, 8.',
+                                    *(f'Sort these values: {42 + i}, 16, 8.' for i in range(6))])
         self.choice('published', 'consistent_wins')
         with learning.connection(self.config) as db:
-            db.execute('UPDATE messages SET excerpt=NULL WHERE seq=?', (user,))
+            db.execute("UPDATE observed_turns SET prompt='Sort these values: 42, 16, 8.' WHERE session='day0'")
         self.choice('abstain', 'dependent_inputs')
         self.assertEqual(self.status()['comparisons'], before['comparisons'])
         self.assertEqual(len(self.calls), 28)

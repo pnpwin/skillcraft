@@ -175,12 +175,12 @@ def independent_of_mirrors(db, config, sample, prompt):
     return True
 
 
-def mirrored_prompts(db, config, records, checks):
+def mirrored_prompts(db, config, records, checks, collisions):
     """Read only the selected inputs in each still-approved profile. Never fill shared stubs."""
     profiles = defaultdict(dict)
     for row in records:
         if row['harness'] == 'hermes':
-            profiles[row['profile_id'], row['owner'], row['profile_stamp']][row['attempt']] = row['dialogue_hash']
+            profiles[row['profile_id'], row['owner'], row['profile_stamp']][row['attempt']] = row
     prompts = {}
     for (profile, owner, stamp), attempts in profiles.items():
         scope = _scope(config, owner)
@@ -191,13 +191,17 @@ def mirrored_prompts(db, config, records, checks):
             original.execute('BEGIN')
             if _profile(source) != profile:
                 return {}
-            for attempt, prompt, answer in source.execute("""
-                    SELECT a.id,u.excerpt,v.excerpt FROM outcome_attempts a
+            for attempt, prompt, answer, case_key, confirmed in source.execute("""
+                    SELECT a.id,u.excerpt,v.excerpt,u.case_key,u.excerpt=o.prompt FROM outcome_attempts a
                     JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+                    LEFT JOIN observed_turns o ON o.harness=u.harness AND o.session=u.session AND o.turn=u.turn
                     WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'
                       AND u.harness='hermes' AND v.harness=u.harness AND u.role='user' AND v.role='assistant'
                       AND u.session=v.session AND u.turn=v.turn""", (json.dumps(list(attempts)),)):
-                if prompt and answer and _digest(prompt, answer) == attempts[attempt]:
+                row = attempts[attempt]
+                if row['prompt_key'] in collisions and (not confirmed or case_key != row['prompt_key']):
+                    return {}
+                if prompt and answer and _digest(prompt, answer) == row['dialogue_hash']:
                     prompts[attempt] = prompt
             source.check()
             checks.append(source.check)
