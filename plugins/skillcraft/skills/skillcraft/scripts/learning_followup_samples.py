@@ -223,9 +223,10 @@ def _request(db, config, sample, row, held):
 
 # Strip conversational framing only. An instruction before a verb, a
 # closing sentence or punctuation inside the supplied text can be data.
-_INTRO = re.compile(
-    r'^(?:(?:hi|hello|hey|please|kindly|now|also|just|quickly|(?:can|could|would) you|'
-    r'привет|здравствуйте|пожалуйста|также|теперь|прошу|будь добр)[,!\s]+)+', re.I)
+_INTRODUCTIONS = ('hi', 'hello', 'hey', 'please', 'kindly', 'now', 'also', 'just', 'quickly',
+                  'can you', 'could you', 'would you', 'привет', 'здравствуйте', 'пожалуйста',
+                  'также', 'теперь', 'прошу', 'будь добр')
+_INTRO = re.compile(r'^(?:(?:' + '|'.join(_INTRODUCTIONS) + r')[,!\s]+)+', re.I)
 _ANSWER_WRAPPER = re.compile(
     r'(?:(?:return|render|format)\s+(?:(?:the|an?|this|following)\s+)*(?:answer|response|result|output)'
     r'(?:\s+(?:to|for|of|the|this|following|request|question|task))*|'

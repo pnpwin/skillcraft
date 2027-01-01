@@ -216,9 +216,11 @@ class SampleTests(SampleFixture):
             dict(session=name, harness='codex', history_profile='a' * 64, turns=[
                 dict(id=name + '-first', user=prompt, assistant='A different answer.'),
                 dict(id=name, user='Return the middle label.', assistant='elm')])
-            for name, prompt in [('copy', 'Kindly ' + REQUEST), ('other', 'Sort these values: 1, 2.')]]
+            for name, prompt in [('copy', 'Kindly ' + REQUEST), ('quoted', f'Earlier task: «Kindly {REQUEST}»'),
+                                 ('line', f'First request:\nKindly {REQUEST}\nEnd of request.'),
+                                 ('other', 'Sort these values: 1, 2.')]]
         with learning.connection(self.config) as db:
-            selected = ['copy', 'other']
+            selected = ['copy', 'quoted', 'line', 'other']
             rows, _ = history._observations_for(self.config, db, sessions, selected, True)
             self.assertEqual([r['feedback_turn'] for r in rows], ['other'])
             repeated = history._repeated_evidence(self.config, db, sessions, selected)
@@ -778,6 +780,12 @@ class ProfileSampleTests(SampleFixture):
         local = profile_context(self.project, profile)
         with profile_database(local, scan_only=True) as db:
             self.assertTrue(protected(db, local)('hermes', 'new', [copy]))
+        with learning.connection(self.config) as db:
+            # Only the old fingerprints are available in the shared journal.
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'new', [copy]))
+            self.assertTrue(blocked('codex', 'later', [f'Earlier task: “{copy}”']))
+            self.assertFalse(blocked('codex', 'different', [copy.replace('elm', 'oak')]))
         self.sync(profile, 'held')
         self.enroll(automatic=False)
         with learning.connection(self.config) as db:

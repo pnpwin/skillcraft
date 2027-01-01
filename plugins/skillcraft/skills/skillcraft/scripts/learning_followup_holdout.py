@@ -66,20 +66,51 @@ def _fingerprints(db, source=None):
     return result
 
 
+def _requests(text):
+    """The request may be a complete field, a quoted exchange or a line of history."""
+    from scripts.learning_followup_samples import _QUOTES
+
+    yield text
+    if '\n' in text:
+        yield from text.splitlines()
+    for left, right in _QUOTES.items():
+        if left in text:
+            for match in re.finditer(rf'{left}([^{left}{right}]+){right}', text):
+                yield match[1]
+
+
 def _matcher(retained):
     from scripts.learning import sanitize
+    from scripts.learning_followup_samples import _INTRO, _INTRODUCTIONS
     from scripts.learning_history import _spellings
 
     prompts, lengths = defaultdict(set), defaultdict(lambda: defaultdict(set))
-    requests = defaultdict(set)
-    for _, prompt, answer, n, m, _, attempt, _, request in retained:
+    requests, legacy = defaultdict(set), defaultdict(set)
+    for _, prompt, answer, n, m, harness, attempt, _, request in retained:
         if request:
             requests[request].add(attempt)
+        elif harness == 'hermes':
+            legacy[prompt].add(attempt)
         prompts[prompt].add(attempt)
         lengths[n][prompt].add(attempt)
         # Common one-word replies such as "OK" cannot identify a copied task.
         if answer and m > 1:
             lengths[m][answer].add(attempt)
+
+    def copies(text):
+        for task in _requests(text):
+            if ':' not in task and '\n' not in task:
+                continue
+            if requests:
+                yield from requests.get(_request_digest(task), ())
+            if legacy:
+                # Old mirrors can only recognize a normalized prompt. Compare
+                # the incoming task with each supported single introduction.
+                body = _INTRO.sub('', task.strip())
+                words = ' '.join(re.findall(r'\w+', sanitize(body, limit=None).casefold()))
+                for intro in _INTRODUCTIONS:
+                    digest = sha256(f'{intro} {words}'.encode()).hexdigest()
+                    yield from legacy.get(digest, ())
 
     def matches(fields, keys=()):
         for key in keys:
@@ -88,8 +119,8 @@ def _matcher(retained):
             if not isinstance(field, str) or not field:
                 continue
             for spelling in _spellings(field):
-                if requests and (':' in spelling or '\n' in spelling):
-                    yield from requests.get(_request_digest(spelling), ())
+                if ':' in spelling or '\n' in spelling:
+                    yield from copies(spelling)
                 words = re.findall(r'\w+', sanitize(spelling, limit=None).casefold())
                 for n, ids in lengths.items():
                     for offset in range(len(words) - n + 1):

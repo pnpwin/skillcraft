@@ -504,7 +504,8 @@ Check the selection counts before interpreting results.
 The selected session, retries, recognized copies and quoted exchanges
 remain separate from optimizer inputs, including later history imports.
 Learning uses the same request comparison described above to recognize
-copies before planning and again before dispatch. For example, changing
+copies in complete messages, quotes and individual lines of later history.
+It checks before planning and again before dispatch. For example, changing
 “Please sort” to “Kindly sort” and giving a different answer does not
 release a copy for training. Other tasks in the same batch can still
 train. These exclusions continue after comparison permission ends.
@@ -520,8 +521,10 @@ with the retained attempt. This lets Learning recognize a copy even if
 the profile is later unavailable. Releasing a provisional task for training
 or deleting its attempt removes that fingerprint. For older mirrors,
 Learning can use a matching original during a local pass or import.
-An approved repeat import can restore the fingerprint. Without either
-source, only the previously retained identifiers and fingerprints apply.
+An approved repeat import can restore the fingerprint. If neither source
+is available, the old prompt fingerprint can still match a change of a
+single supported introduction with the same normalized task. It cannot
+establish equivalence for arbitrary rewrites.
 The original observations and linked feedback remain available for
 assessment. Renewing permission cannot reuse old selections.
 
