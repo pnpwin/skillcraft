@@ -538,7 +538,9 @@ with the retained attempt. This lets Learning recognize a copy even if
 the profile is later unavailable. Releasing a provisional task for training
 or deleting its attempt removes that fingerprint. For older mirrors,
 Learning can use a matching original during a local pass or import.
-An approved repeat import can restore the fingerprint. If neither source
+An approved repeat import can restore or refresh the fingerprint. An old
+fingerprint alone can recognize the original spelling of a JSON field but
+cannot establish every equivalent spelling without the original. If neither source
 is available, the old prompt fingerprint can still match a change of a
 single supported introduction with the same normalized task. This older
 fingerprint cannot prove a difference in case, punctuation or spacing.

@@ -229,6 +229,17 @@ class SampleTests(SampleFixture):
             repeated = history._repeated_evidence(self.config, db, sessions, selected)
             self.assertEqual([r['turn'] for r in repeated], ['other'])
 
+    def test_json_holdout_does_not_decode_a_literal_field_twice(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        self.send('held', 'Extract field a from JSON: {"a":1}', answer='1')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            held = protected(db)
+            self.assertTrue(held('codex', 'alias', [r'Extract field "\u0061" from JSON: {"a":1}']))
+            self.assertFalse(held('codex', 'other', [r'Extract field "\\u0061" from JSON: {"\\u0061":1}']))
+
     def test_history_boundaries_preserve_the_complete_literal_input(self):
         from scripts.learning_followup_holdout import protected
 
@@ -866,21 +877,34 @@ class ProfileSampleTests(SampleFixture):
         from scripts.learning_followup_holdout import protected
         from scripts.learning_followup_samples import _request_parts
         from scripts.learning_journal import _digest
+        from scripts.learning_profile import profile_context, profile_database
 
         profile = self.enroll()
         self.open_window()
         original = r'Extract field "c\u006fde" from JSON: {"code":"A"}'
+        alias = 'Kindly extract field code from JSON: {"code":"A"}'
         self.send('held', 'Please ' + original, client='hermes', profile=profile, answer='A')
         self.sync(profile, 'held')
         self.assertEqual(self.assess()['ready'], 1)
         with learning.connection(self.config) as db:
             held = protected(db)
-            self.assertTrue(held('codex', 'alias', ['Kindly extract field code from JSON: {"code":"A"}']))
+            self.assertTrue(held('codex', 'alias', [alias]))
             self.assertFalse(held('codex', 'other', ['Kindly extract field code from JSON: {"code":"B"}']))
             # The old mirror may be all that is available after a profile is withdrawn.
             legacy = _digest(_request_parts(original)[:2])
             db.execute("UPDATE followup_hermes_requests SET digest=?", (legacy,))
             self.assertTrue(protected(db)('codex', 'copy', ['Kindly ' + original]))
+        local = profile_context(self.project, profile)
+        with profile_database(local, scan_only=True) as db:
+            self.assertTrue(protected(db, local)('hermes', 'local', [alias]))
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT digest FROM followup_hermes_requests").fetchone()[0], legacy)
+        self.sync(profile, 'held')
+        self.enroll(automatic=False)
+        with learning.connection(self.config) as db:
+            self.assertTrue(protected(db)('codex', 'reimported', [alias]))
+            self.assertTrue(protected(db)('codex', 'same', ['Kindly ' + original]))
+            self.assertEqual(db.execute("SELECT count(excerpt) FROM messages").fetchone()[0], 0)
 
     def test_hermes_holdout_tracks_only_retained_attempts_and_repairs_on_reimport(self):
         from scripts.learning_followup_holdout import protected

@@ -419,12 +419,12 @@ def _request_parts(text):
     return instruction, data, selector
 
 
-def _request_keys(text):
+def _request_keys(text, *, original=True):
     """Current identity first, then the original spelling for saved holdouts."""
     parts = _request_parts(text)
     if parts:
         instruction, data, selector = parts
-        if selector is not None:
+        if original and selector is not None:
             yield selector.instruction_key(instruction), data
         yield instruction, data
 
