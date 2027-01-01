@@ -48,8 +48,7 @@ def _independent(db, config, rows):
     if any(not r['first_attempt'] or not r['prompt_key'] or not r['session_id']
            or not r['protocol'] or not r['client'] or r['profile_id'] is None for r in rows):
         return False
-    if (len({r['prompt_key'] for r in rows}) != len(rows)
-            or len({r['task'] for r in rows}) != len(rows)
+    if (len({r['task'] for r in rows}) != len(rows)
             or len({(r['harness'], r['profile_id'], r['session_id']) for r in rows}) != len(rows)):
         return False
     try:

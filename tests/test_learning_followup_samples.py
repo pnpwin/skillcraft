@@ -348,6 +348,39 @@ class SampleTests(SampleFixture):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attempts WHERE state='completed'").fetchone()[0], 14)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 28)
 
+    def test_different_input_after_replacement_keeps_the_old_task_held(self):
+        self.open_window()
+        self.send('held', 'Sort these values: -42, 16, 8.')
+        self.assertEqual(self.assess()['ready'], 1)
+        self.open_window(uid='second')
+        self.send('copy', 'Sort these values: -42, 16, 8.')
+        self.send('different', 'Sort these values: 42, 16, 8.')
+        report = self.assess()
+        self.assertEqual(report['ready'], 1)
+        self.assertEqual(report['exclusions'], {'overlap': 1})
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(len(self.entered(assessment=True)), 3)
+
+    def test_missing_earlier_input_keeps_the_word_key_exclusion(self):
+        self.open_window()
+        self.send('old', 'Return the exact text: Title', start=None)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt=NULL WHERE role='user' AND session='old'")
+        self.send('next', 'Return the exact text: TITLE')
+        report = self.assess()
+        self.assertEqual(report['ready'], 0)
+        self.assertEqual(report['exclusions']['overlap'], 1)
+
+    def test_worker_checks_more_than_the_first_matching_word_key(self):
+        self.inventory = learning.source_inventory(self.config)
+        self.send('one', 'Return the exact text: Title')
+        self.send('two', 'Return the exact text: TITLE')
+        self.open_window()
+        self.send('copy', 'Return the exact text: TITLE')
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('new', 'Return the exact text: title')
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_selected_copies_and_followups_stay_out_of_training(self):
         self.open_window()
         self.send('chosen')
@@ -636,6 +669,42 @@ class ProfileSampleTests(SampleFixture):
 
     def test_prior_auto_import_blocks_replay_in_codex(self):
         self._prior_auto_import('codex_cli')
+
+    def test_prior_manual_import_can_confirm_different_punctuation(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self._import_correction(profile, 'imported-', 'Count question marks in: Are you coming?', automatic=False)
+        self.open_window()
+        self.send('copy', 'Count question marks in: Are you coming?')
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('other', 'Count question marks in: Are you coming.')
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_inconsistent_prior_handoff_cannot_make_a_copy_look_different(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        text = 'Sort these values: 42, 16, 8.'
+        self._import_correction(profile, 'imported-', text, automatic=False)
+        with learning.connection(learning.config_for(self.project, hermes_home=profile)) as db:
+            changed = db.execute("UPDATE messages SET excerpt=? WHERE role='user' AND excerpt=?",
+                                 (text.replace('42', '-42'), text))
+            self.assertEqual(changed.rowcount, 1)
+        self.open_window()
+        self.send('copy', text)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_prior_auto_import_in_another_profile_can_confirm_different_signs(self):
+        first, second = self.enroll(), self.enroll('second')
+        self.inventory = learning.source_inventory(self.config)
+        self.send('old', 'Sort these values: -42, 16, 8.', client='hermes', profile=first)
+        self.sync(first, 'old')
+        self.open_window()
+        self.send('new', 'Sort these values: 42, 16, 8.', client='hermes', profile=second)
+        self.sync(second, 'new')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("""SELECT 1 FROM messages WHERE harness='hermes'
+                                           AND (excerpt IS NOT NULL OR case_key IS NOT NULL)""").fetchone())
 
     def test_prior_auto_import_blocks_replay_in_another_hermes_profile(self):
         self._prior_auto_import('hermes')

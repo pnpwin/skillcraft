@@ -471,7 +471,7 @@ flowchart TD
     WINDOW --> LATER_TASK{"New live session, first complete text task and exact published read?"}
     LATER_TASK -->|No| OBSERVE_ONLY["Keep eligible observations and report exclusions"]
     LATER_TASK -->|Yes| RESERVE["Reserve the task and exclude related training inputs"]
-    RESERVE --> INDEPENDENT{"Still approved, independent of protected cases and available in the original journal?"}
+    RESERVE --> INDEPENDENT{"Still approved, clear of protected cases and confirmed distinct by the original inputs?"}
     INDEPENDENT -->|No| OBSERVE_ONLY
     INDEPENDENT -->|Yes| SAMPLE_READY["Keep one ready task per publication, client and profile"]
     SAMPLE_READY --> LATER_CHECK{"Same task, grant, snapshots and route, with budget for the group?"}

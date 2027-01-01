@@ -512,6 +512,75 @@ class ChoiceTests(ReplayFixture):
         self.check_inputs([f'Please count these values: {42 + i}, 16, 8.' for i in range(7)], answer='3 values')
         self.assertEqual(self.choice('published')['groups'][0]['weakest_wins'], 7)
 
+    def test_confirmed_input_differences_survive_a_shared_word_key(self):
+        pairs = [
+            ('Sort these values:', '-42, 16, 8.', '42, 16, 8.'),
+            ('Sort these values:', '8.5, 16, 42.', '8, 5, 16, 42.'),
+            ('Count question marks in:', 'Are you coming?', 'Are you coming.'),
+            ('Return the exact text:', 'Title', 'TITLE'),
+            ('Count values:', '> 5', '< 5')]
+        for task, left, right in pairs:
+            self.assertEqual(learning.prompt_key(task + ' ' + left), learning.prompt_key(task + ' ' + right))
+        self.check_inputs([f'{task} {value}' for task, left, right in pairs for value in (left, right)])
+        self.assertEqual(self.choice('published', 'consistent_wins')['complete_tasks'], 10)
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(len(self.entered(assessment=True)), 10)
+
+    def test_shared_word_key_does_not_make_list_formatting_independent(self):
+        self.check_inputs(['Sort these values: 42, 16, 8.', 'Sort these values: 42; 16; 8',
+                           'Sort these values: 42 16 8', 'Sort these values: +42; 16; 8;'], copies=True)
+
+    def test_returning_text_does_not_make_list_separators_literal(self):
+        instruction = 'Sort numbers and return the result as plain text: '
+        self.check_inputs([instruction + '42, 16, 8.', instruction + '+42; 16; 8.'], copies=True)
+
+    def test_delimiters_around_a_translation_are_not_part_of_the_quoted_text(self):
+        instruction = 'Translate the text inside the quotes to French: '
+        self.check_inputs([instruction + '"Good morning"', instruction + '“Good morning”'], copies=True)
+
+    def test_only_the_text_inside_the_quotes_is_counted(self):
+        self.check_inputs(['Count characters inside the quotes: "Hello"',
+                           'Count characters inside the quotes: “Hello”'], copies=True)
+
+    def test_explicit_inclusion_keeps_the_quote_characters(self):
+        instruction = 'Return the exact text including the quotes: '
+        self.check_inputs([instruction + '"Hello"', instruction + '“Hello”'])
+
+    def test_existing_json_field_names_can_differ_only_in_case(self):
+        requests = [r'Extract field k from JSON: {"k":"\u0041","K":"z"}',
+                    'Please extract field k from JSON: {"k":"A","K":"z"}',
+                    'Please extract field K from JSON: {"k":"A","K":"z"}',
+                    'Now extract field K from JSON: {"k":"A","K":"z"}']
+        self.open_window()
+        with patch.object(results, 'time') as clock:
+            clock.time.return_value = time.time()
+            for i, prompt in enumerate(requests):
+                clock.time.return_value += 90000
+                self.send(f'day{i}', prompt, answer='A' if i < 2 else 'z')
+                self.assertEqual(self.scheduled()['matched_tasks'], 1 if i < 2 else 2)
+        self.assertEqual(len(self.calls), 8)
+
+    def test_numeric_operators_and_explicit_literal_selectors_are_data(self):
+        self.check_inputs(['Calculate: 8 + 5', 'Calculate: 8 - 5', 'Calculate: -42', 'Calculate: 42',
+                           'Calculate: 8 × 5', 'Calculate: 8 ÷ 5',
+                           'Sort numbers: .5, 16, 8', 'Sort numbers: 5, 16, 8',
+                           'Count case-sensitive occurrences of A in this text: A A a',
+                           'Count case-sensitive occurrences of a in this text: A A a'])
+
+    def test_stored_numeric_difference_needs_the_original_before_reporting(self):
+        before = self.check_inputs(['Sort these values: -42, 16, 8.',
+                                    *(f'Sort these values: {42 + i}, 16, 8.' for i in range(6))])
+        self.choice('published', 'consistent_wins')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE observed_turns SET prompt='Sort these values: 42, 16, 8.' WHERE session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE observed_turns SET prompt='Sort these values: -42, 16, 8.',answer='Changed' "
+                       "WHERE session='day0'")
+        self.choice('abstain', 'dependent_inputs')
+        self.assertEqual(self.status()['comparisons'], before['comparisons'])
+        self.assertEqual(len(self.calls), 28)
+
     def test_stored_copy_keeps_pairs_and_costs_without_an_independent_leader(self):
         from scripts.learning_journal import _digest
 
