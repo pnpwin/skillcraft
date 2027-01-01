@@ -376,6 +376,17 @@ class ChoiceTests(ReplayFixture):
                            r'Extract backslashes from JSON: {"k":"\u0041"}',
                            'Please extract backslashes from JSON: {"k":"A"}'])
 
+    def test_field_named_literal_is_still_a_json_value(self):
+        self.check_inputs([r'Extract field "literal" from JSON: {"literal":"\u0041"}',
+                           'Please extract field "literal" from JSON: {"literal":"A"}'], copies=True, answer='A')
+
+    def test_json_source_offsets_and_escape_spellings_are_literal(self):
+        instruction = 'Extract the zero-based byte offset of the opening quote of field k from JSON: '
+        self.check_inputs([instruction + r'{"p":"\u0041","k":"z"}',
+                           'Please ' + instruction + '{"p":"A","k":"z"}',
+                           r'Extract field k from JSON preserving escapes: {"k":"\u0041"}',
+                           'Please extract field k from JSON preserving escapes: {"k":"A"}'])
+
     def test_distinct_requirements_and_quoted_data_survive_copy_matching(self):
         self.check_inputs(['Sort these values: 42, 16, 8. Use descending order.',
                            'Please sort these values: 42, 16, 8. Use ascending order.',
