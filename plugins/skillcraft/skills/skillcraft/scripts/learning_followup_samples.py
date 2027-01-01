@@ -436,7 +436,7 @@ def _request_key(text):
 
 
 def prior_turns_sql(db):
-    """Keep the original word-key check separate from complete requests seen by Reflect."""
+    """Keep the word-key check separate from complete inputs in earlier answered turns."""
     join = ''
     prompt = f'CASE WHEN length(u.excerpt)<{LEGACY_EXCERPT_LIMIT} THEN u.excerpt END'
     if _exists(db, 'task_prompts'):

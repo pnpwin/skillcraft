@@ -427,6 +427,19 @@ class SampleTests(SampleFixture):
         self.send('different', original.removeprefix('Please '))
         self.assertEqual(self.assess()['ready'], 1)
 
+    def test_completed_input_counts_even_when_only_an_answer_preview_remains(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        self.inventory = learning.source_inventory(self.config)
+        prompt = 'Sort these values: 42, 16, 8.'
+        self.send('ordinary', 'Please ' + prompt, answer='x' * (LEGACY_EXCERPT_LIMIT + 1))
+        self.assertEqual(self.entered(), [])
+        self.open_window()
+        self.send('copy', prompt)
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('different', 'Sort these values: -42, 16, 8.')
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_blank_reply_cannot_establish_a_completed_training_turn(self):
         self.inventory = learning.source_inventory(self.config)
         self.send('ordinary', 'Please ' + REQUEST, answer='')
