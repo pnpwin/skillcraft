@@ -979,6 +979,25 @@ class PeriodicLibraryTests(JournalFixture):
             path.write_bytes(original)
         self.assertEqual(len(self.maintain()['automatic_archives']), 1)
 
+    def test_curator_evidence_rechecks_the_parent_directory_after_reading(self):
+        directory = self.root / 'approved'
+        directory.mkdir()
+        path = directory / 'data.txt'
+        path.write_bytes(b'Approved data')
+        saved = self.root / 'prior'
+        calculate = learning_merge_evaluation.file_digest
+
+        def relocated(stream, algorithm):
+            directory.rename(saved)
+            directory.symlink_to(saved, target_is_directory=True)
+            return calculate(stream, algorithm)
+
+        with patch.object(learning_merge_evaluation, 'file_digest', relocated):
+            with self.assertRaises(OSError):
+                learning_merge_evaluation._evidence_digest(path)
+        with self.assertRaises(OSError):
+            learning_merge_evaluation._evidence_digest(path)
+
     def test_replacement_is_bound_to_the_actual_post_move_catalog(self):
         for package in self.original, self.replacement:
             path = package / 'references' / 'rules.md'

@@ -1,14 +1,18 @@
 """Repeated quality and native selection checks for Curator retirement plans."""
 
-from hashlib import sha256
+from contextlib import ExitStack
+from hashlib import file_digest
+import os
 from pathlib import Path
 import re
+import stat
 from tempfile import mkdtemp
 
 from scripts import learning_curator as curator
-from scripts.learning import SECRET, approval_still_current, local_path, read_regular, require_model_approval
+from scripts.learning import SECRET, approval_still_current, read_regular, relative_path, require_model_approval
 from scripts.learning_candidates import _evaluation_hash
 from scripts.learning_experience import holdout_resource_guard
+from scripts.learning_observations import _open_artifact_directories
 from scripts.learning_periodic_evaluation import review_inputs
 from scripts.learning_promotion import tree_modes
 from scripts.learning_resources import _attempts, _eval_attempts
@@ -17,6 +21,29 @@ from scripts.learning_worker import approved_runner, families, fingerprint
 from scripts.run_eval import run_eval
 from scripts.runtime import guard_model_input, model_inputs, require_model_consent
 from scripts.utils import copy_tree, digest, read_json
+
+
+def _evidence_digest(path):
+    """Hash a regular file through pinned directories without loading it into memory."""
+    if (not path.is_absolute() or '..' in path.parts or not path.name
+            or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
+            or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks):
+        raise ValueError('Curator needs a pinned evidence path')
+    with ExitStack() as descriptors:
+        parent = _open_artifact_directories(path.parent.parts, descriptors)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError('Curator needs a regular evidence file')
+            result = file_digest(stream, 'sha256').hexdigest()
+            current = _open_artifact_directories(path.parent.parts, descriptors)
+            after = os.stat(path.name, dir_fd=current, follow_symlinks=False)
+            if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+                raise ValueError('Curator evidence changed while reading')
+            return result
 
 
 def approved_skill_files(entry):
@@ -255,9 +282,8 @@ class MergeEvaluation:
         # datasets and fixtures, however, must remain at their project paths.
         for name, approval in self._skill_approvals():
             for record in approved_skill_files(approval[name]):
-                path = local_path(self.config['root'], record['path'])
-                contents, _ = read_regular(path, missing_ok=False)
-                if sha256(contents).hexdigest() != record['sha256']:
+                path = self.config['root'] / relative_path(record['path'])
+                if _evidence_digest(path) != record['sha256']:
                     raise ValueError('Curator approved input changed during archival')
 
     def verify_current(self):
