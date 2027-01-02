@@ -273,8 +273,8 @@ def _automatic_publication(item, state, path, live_hash):
     version = item.get('candidate_hash')
     if (not has_automatic_origin(item)
             or not isinstance(catalog, dict) or catalog.get('verified') is not True
-            or catalog.get('target_path', path) != path or catalog.get('loaded_path', path) != path
-            or catalog.get('loaded_hash', version) != version):
+            or catalog.get('target_path') != path or catalog.get('loaded_path') != path
+            or catalog.get('loaded_hash') != version):
         return None, False
     window = publication_window_ms(item)
     if not window or window[1] is None:

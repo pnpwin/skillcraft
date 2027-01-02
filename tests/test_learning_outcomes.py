@@ -624,6 +624,14 @@ class PeriodicLibraryTests(JournalFixture):
                                                    'finished_at_ms': 21000}})
         return pair
 
+    def publication_catalog(self):
+        from scripts.learning_candidates import verify_catalog
+
+        def loaded(path, *, harness):
+            return {'harness': harness, 'path': str(path), 'hash': tree_hash(path)}
+
+        return verify_catalog(self.original, harness='codex', catalog_probe=loaded)
+
     def record_publication(self):
         from scripts import learning_publications
 
@@ -633,7 +641,7 @@ class PeriodicLibraryTests(JournalFixture):
             'id': 'automatic', 'name': self.original.name, 'kind': 'new',
             'status': 'applied_checked', 'candidate_hash': version,
             'candidate_modes': tree_modes(self.original), 'target_path': str(self.original), 'created_at': 10,
-            'catalog': {'verified': True, 'target_hash': version, 'target_path': str(self.original)},
+            'catalog': self.publication_catalog(),
             'promotion': {'created': True, 'source': str(self.original), 'after_hash': version, 'timestamp': 10,
                           'directory_identity': directory_identity(self.original)},
         }
@@ -801,6 +809,19 @@ class PeriodicLibraryTests(JournalFixture):
                 write_json(self.record, record)
                 self.recommend_only()
 
+    def test_catalog_receipt_must_include_exact_target_and_loaded_version(self):
+        record = json.loads(self.record.read_text())
+        for field in ('target_path', 'loaded_path', 'target_hash', 'loaded_hash'):
+            for missing in (True, False):
+                with self.subTest(field=field, missing=missing), patch.dict(record['catalog']):
+                    if missing:
+                        del record['catalog'][field]
+                    else:
+                        record['catalog'][field] = 'other'
+                    write_json(self.record, record)
+                    publication, = learning_curator._candidate_provenance(self.root, self.state)
+                    self.assertIsNone(publication['automatic_confirmed_ms'])
+
     def test_only_automatic_exchanges_can_confirm_publication_origins(self):
         record = json.loads(self.record.read_text())
 
@@ -840,7 +861,7 @@ class PeriodicLibraryTests(JournalFixture):
                 'status': 'applied_verified', 'promotion': promotion, 'target_path': str(self.original),
                 'source_path': str(self.original), 'source_hash': first['candidate_hash'],
                 'candidate_hash': version, 'candidate_modes': tree_modes(self.original),
-                'catalog': {'verified': True, 'target_hash': version, 'target_path': str(self.original)},
+                'catalog': self.publication_catalog(),
             }
             learning_publications.record_publication(self.state, revision, origin='strict')
         write_json(self.state / 'candidates' / 'revision' / 'candidate.json', revision)
