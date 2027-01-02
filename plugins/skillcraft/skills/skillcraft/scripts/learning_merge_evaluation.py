@@ -1,11 +1,12 @@
 """Repeated quality and native selection checks for Curator retirement plans."""
 
+from hashlib import sha256
 from pathlib import Path
 import re
 from tempfile import mkdtemp
 
 from scripts import learning_curator as curator
-from scripts.learning import SECRET, approval_still_current, read_regular, require_model_approval
+from scripts.learning import SECRET, approval_still_current, local_path, read_regular, require_model_approval
 from scripts.learning_candidates import _evaluation_hash
 from scripts.learning_experience import holdout_resource_guard
 from scripts.learning_periodic_evaluation import review_inputs
@@ -16,6 +17,12 @@ from scripts.learning_worker import approved_runner, families, fingerprint
 from scripts.run_eval import run_eval
 from scripts.runtime import guard_model_input, model_inputs, require_model_consent
 from scripts.utils import copy_tree, digest, read_json
+
+
+def approved_skill_files(entry):
+    """Project files pinned by a skill's approval record."""
+    yield from entry.get('datasets', {}).values()
+    yield from entry.get('fixtures', ())
 
 
 def _probes(cases):
@@ -185,12 +192,9 @@ class MergeEvaluation:
             # The worker reloads consent and verifies the original approval map.
             # Recheck the approved files of both roles against that map as well.
             guard()
-            for target in self.items:
-                name = target['name']
-                if {'train', 'holdout'} <= config['skills'][name].keys():
-                    approval = require_model_approval(config, name=name)
-                    if not approval_still_current(config, approval, name=name):
-                        raise ValueError('Curator skill approval changed during evaluation')
+            for name, approval in self._skill_approvals():
+                if not approval_still_current(config, approval, name=name):
+                    raise ValueError('Curator skill approval changed during evaluation')
 
         self.guard = check_approvals
         self.guard()
@@ -239,6 +243,22 @@ class MergeEvaluation:
                     if receipts['selection_before']['environment'] != receipts['selection_after']['environment']:
                         raise ValueError('Curator native selection environment changed across arms')
         return passed
+
+    def _skill_approvals(self):
+        for item in self.items:
+            name = item['name']
+            if {'train', 'holdout'} <= self.config['skills'][name].keys():
+                yield name, require_model_approval(self.config, name=name)
+
+    def verify_after_move(self):
+        # Source discovery requires the package at its old path. The approved
+        # datasets and fixtures, however, must remain at their project paths.
+        for name, approval in self._skill_approvals():
+            for record in approved_skill_files(approval[name]):
+                path = local_path(self.config['root'], record['path'])
+                contents, _ = read_regular(path, missing_ok=False)
+                if sha256(contents).hexdigest() != record['sha256']:
+                    raise ValueError('Curator approved input changed during archival')
 
     def verify_current(self):
         self.guard()
