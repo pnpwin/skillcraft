@@ -1009,6 +1009,57 @@ class PeriodicLibraryTests(JournalFixture):
                 learning_merge_evaluation._evidence_digest(path, size)
             read.assert_not_called()
 
+    def test_catalog_probe_rechecks_the_exact_reports_in_the_prepared_archive(self):
+        self.allow_pair()
+
+        def prepared_report(arm):
+            entry, = learning_curator._manifest(self.root)[1]['archives'].values()
+            self.assertEqual(entry['status'], 'prepared')
+            reports = entry['verification']['reports']
+            path = next(Path(p) for p in reports if Path(p).parent.name == arm)
+            self.assertEqual(digest(path), reports[str(path)])
+            return path
+
+        def alter_quality():
+            path = prepared_report('quality')
+            data = path.read_bytes()
+            path.write_bytes(b'X' + data[1:])
+
+        reason = self.assert_probe_change_reverses_move(alter_quality)
+        self.assertIn('evaluation receipt changed', reason)
+        self.assert_probe_change_reverses_move(lambda: prepared_report('selection_before').unlink())
+        self.assert_probe_change_reverses_move(lambda: prepared_report('selection_after').write_bytes(b''))
+        entry, = self.maintain()['automatic_archives']
+        for path, expected in entry['verification']['reports'].items():
+            self.assertEqual(digest(path), expected)
+
+    def test_curator_reports_share_the_real_state_root_with_a_linked_ancestor(self):
+        self.allow_pair()
+        alias = Path(self.enterContext(TemporaryDirectory())).resolve() / 'linked-share'
+        alias.symlink_to(self.state.parent, target_is_directory=True)
+        self.config['state'] = alias / self.state.name
+        entry, = self.maintain()['automatic_archives']
+        reports = entry['verification']['reports']
+        self.assertTrue(reports)
+        for path, expected in reports.items():
+            self.assertTrue(Path(path).is_relative_to(self.state))
+            self.assertEqual(digest(path), expected)
+        learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'],
+                                  state_dir=self.config['state'])
+        self.assertTrue(self.original.is_dir())
+
+    def test_curator_rejects_a_link_inside_the_report_tree_before_evaluation(self):
+        self.allow_pair()
+        other = self.root / 'other'
+        other.mkdir()
+        (self.state / 'periodic-reviews').symlink_to(other, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'curator_symlink_denied'):
+            self.maintain()
+        self.assertEqual(list(other.iterdir()), [])
+        self.quality_calls.assert_not_called()
+        self.selection_calls.assert_not_called()
+        self.assertTrue(self.original.is_dir())
+
     def test_replacement_is_bound_to_the_actual_post_move_catalog(self):
         for package in self.original, self.replacement:
             path = package / 'references' / 'rules.md'

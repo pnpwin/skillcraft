@@ -315,7 +315,12 @@ def maintain(config, db, *, guard, now=None, directory=None):
 
     if not eligible:
         return report
+    # Quality and selection must refer to the same physical workspace even
+    # when an ancestor of the Learning state is a link.
     parent = (directory or state / 'periodic-reviews') / 'curator'
+    if parent.is_relative_to(state):
+        parent = parent.relative_to(state)
+    parent = curator._inside_no_links(curator._root(state), parent, exists=False)
     parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     retained, retired = set(), set()
     for source, choices in eligible.items():
