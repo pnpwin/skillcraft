@@ -1,5 +1,6 @@
 """Bind existing Reflect work to a current first-pass problem, without a second queue."""
 import json
+from contextlib import contextmanager, nullcontext
 
 from scripts.learning_after_turn import EXPERIENCE_WITNESS_PREFIX, witness_key
 from scripts.learning_automation import permits
@@ -178,7 +179,7 @@ def queue_states(db, problem_ids):
         WHERE j.problem_id IN (SELECT value FROM json_each(?)) ORDER BY q.id""", (json.dumps(problem_ids),))]
 
 
-def blocked(config, problem):
+def blocked(config, problem, *, before_exchange=True):
     from scripts.learning import skill_source
     from scripts.learning_curator import pinned_source
 
@@ -187,7 +188,7 @@ def blocked(config, problem):
     if (not settings or not permits(config, 'background') or not policy.get('reflect')
             or not policy.get('improve') or settings.get('auto_apply') is False):
         return 'improvement_disabled'
-    if pinned_source(config['root'], skill_source(config, settings)):
+    if before_exchange and pinned_source(config['root'], skill_source(config, settings)):
         return 'pinned'
     return None
 
@@ -646,6 +647,27 @@ def for_witness(db, witness):
     return None
 
 
+def exchanged_lesson(db, config, binding, batch_id, topic):
+    """Resume an exact published or exchanged lesson without admitting a new model input."""
+    from scripts.learning_candidates import load_candidate
+    from scripts.learning_reflection import _candidate_already_written
+
+    if not _table(db, 'learning_lessons'):
+        return None
+    rows = db.execute("""SELECT id, candidate_id, lesson FROM learning_lessons
+                         WHERE topic=? AND candidate_id IS NOT NULL AND json_valid(lesson)
+                           AND json_extract(lesson, '$.reflection_batch')=?""", (topic, batch_id))
+    for row in rows:
+        if json.loads(row['lesson']).get('problem') != binding:
+            continue
+        candidate, _ = load_candidate(candidate_id=row['candidate_id'], state_dir=config['state'])
+        lesson = candidate.get('lesson') or {}
+        if (lesson.get('lesson_id') == row['id'] and lesson.get('problem') == binding
+                and _candidate_already_written(config, candidate)):
+            return dict(status='already_reflected', lesson_id=row['id'], candidate_id=row['candidate_id'])
+    return None
+
+
 def guard_inputs(db, config, binding, **checks):
     """Recheck the original decision at each actual model admission."""
     from scripts.runtime import guard_model_input, ModelLaunchDenied
@@ -670,7 +692,34 @@ def require_before_write(db, config, binding, record):
         require(db, config, binding, candidate=record)
 
 
-def require(db, config, binding, *, rows=None, candidate=None, source='observation', session_checks=None):
+def confirmation_guard(db, config, candidate, enrollment):
+    """Keep repair evidence current through the final receipt, never across the catalog probe."""
+    binding = (candidate.get('lesson') or {}).get('problem')
+    if not binding:
+        return enrollment
+    if db is None:
+        raise ValueError('Repair confirmation requires the current evidence journal')
+
+    @contextmanager
+    def confirm():
+        from scripts.learning_candidates import load_candidate
+
+        own = not db.in_transaction
+        with db if own else nullcontext():
+            if own:
+                db.execute('BEGIN IMMEDIATE')
+            with enrollment():
+                pending, _ = load_candidate(candidate_id=candidate['id'], state_dir=config['state'])
+                if pending['status'] != 'applying' or pending['candidate_hash'] != candidate['candidate_hash']:
+                    raise ValueError('The pending repair changed during catalog verification')
+                require(db, config, binding, candidate=pending, confirming=True)
+                yield
+
+    return confirm
+
+
+def require(db, config, binding, *, rows=None, candidate=None, source='observation', session_checks=None,
+            confirming=False):
     """A problem is justification to reconsider a lesson, never approval to publish it."""
     from scripts.learning_reflection import _holdout_cases, _without_holdout
 
@@ -692,7 +741,8 @@ def require(db, config, binding, *, rows=None, candidate=None, source='observati
                 raise ValueError('The selected observations repeat an earlier repair input')
         return
     problem = current(db, config, binding, candidate=candidate)
-    if not problem or blocked(config, problem) or not _approved(db, config):
+    # A pin after the exchange still requires confirming or restoring the pending change.
+    if not problem or blocked(config, problem, before_exchange=not confirming) or not _approved(db, config):
         raise ValueError('The confirmed problem, permission or active version changed')
     job = _job(db, problem)
     if not job or json.loads(job['receipt']) != binding:

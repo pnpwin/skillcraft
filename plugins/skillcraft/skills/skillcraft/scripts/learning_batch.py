@@ -383,6 +383,11 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     else:
         write_consent = require_publication_policy(config)
         approval['confirmation_guard'] = lambda: confirmation_lock(config)
+    if repair:
+        from scripts.learning_repairs import confirmation_guard
+
+        approval['confirmation_guard'] = confirmation_guard(
+            experience_db, config, candidate, approval['confirmation_guard'])
     if publication_check is not None or repair:
         original_check = write_consent
 
@@ -1946,6 +1951,13 @@ def run_batch(config, db, *, update=None, reload_config=None, now=None, reflect_
             if not rows or (update is None and not profile_tasks):
                 status = "no_evidence" if not rows else "blocked"
                 result = {"status": status, "reason": "No eligible journal evidence" if not rows else "No update callback configured"}
+                if (not rows and item_row['status'] == 'running' and operation in {'reflect', 'reflect-verify'}
+                        and _table_exists(db, 'learning_lessons')):
+                    from scripts.learning_task_review import recover_revoked_item
+
+                    recovery = recover_revoked_item(config, db, item_row, missing_inputs=True)
+                    if recovery:
+                        result['recovery'] = recovery
                 db.execute(
                     "UPDATE learning_batch_items SET status=?,result=?,updated_at=? WHERE id=?",
                     ("done" if not rows else "blocked", _json(result), _stamp(), item_row["id"]),
