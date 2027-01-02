@@ -263,9 +263,9 @@ def _authorized_inventory(root: Path, inventory: dict[str, list[str]]) -> dict[s
     return authorized
 
 
-def _automatic_publication(item, state, path, live_hash):
+def _automatic_publication(item, state, path, live_hash, *, current=None):
     """Distinguish a verified automatic exchange from manual or incomplete provenance."""
-    from scripts.learning_promotion import _matches_tree
+    from scripts.learning_promotion import _matches_tree, directory_identity
     from scripts.learning_publications import _inside, has_automatic_origin, publication_window_ms
 
     event = item.get('publication') or {}
@@ -283,8 +283,12 @@ def _automatic_publication(item, state, path, live_hash):
     matches = False
     if live_hash == version and isinstance(snapshot, str):
         saved = Path(snapshot)
+        # A rename retains the installed directory, a copy does not. Older
+        # publications still supply the timeline after a legitimate revision.
+        live = Path(path) if current is None else current
         try:
-            matches = (saved.is_dir() and not saved.is_symlink()
+            matches = (directory_identity(live) == item['promotion']['directory_identity']
+                       and saved.is_dir() and not saved.is_symlink()
                        and _inside(saved, state / 'publications' / 'snapshots')
                        and _matches_tree(saved, version, item.get('candidate_modes')))
         except (OSError, ValueError, RuntimeError):
@@ -344,7 +348,8 @@ def _candidate_provenance(root: Path, state_dir: Path | None, *, moved=None) -> 
             current_hash = tree_hash(current) if current.is_dir() and not current.is_symlink() else None
         except (OSError, ValueError, RuntimeError):
             current_hash = None
-        confirmed_ms, snapshot_ok = _automatic_publication(item, Path(state_dir), str(package), current_hash)
+        confirmed_ms, snapshot_ok = _automatic_publication(
+            item, Path(state_dir), str(package), current_hash, current=current)
         records.append({"candidate_id": child.name, "name": item["name"], "kind": item.get("kind"),
                         "automatic_confirmed_ms": confirmed_ms, "snapshot_verified": snapshot_ok,
                         "status": item.get("status"), "source": package.relative_to(root).as_posix(),
