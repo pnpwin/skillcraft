@@ -703,6 +703,7 @@ def confirmation_guard(db, config, candidate, enrollment):
     @contextmanager
     def confirm():
         from scripts.learning_candidates import load_candidate
+        from scripts.learning_reflection import _publication_conflict
 
         own = not db.in_transaction
         with db if own else nullcontext():
@@ -713,6 +714,10 @@ def confirmation_guard(db, config, candidate, enrollment):
                 if pending['status'] != 'applying' or pending['candidate_hash'] != candidate['candidate_hash']:
                     raise ValueError('The pending repair changed during catalog verification')
                 require(db, config, binding, candidate=pending, confirming=True)
+                # The staged lesson predates the result that adds the target name.
+                conflict = _publication_conflict(db, config, {**pending['lesson'], 'name': pending['name']})
+                if conflict:
+                    raise ValueError(conflict)
                 yield
 
     return confirm

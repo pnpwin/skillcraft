@@ -235,17 +235,23 @@ class RepairTests(FollowupFixture):
         self.assertEqual(self.run_item(job)['status'], 'no_evidence')
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM observations WHERE kind='correction'").fetchone()[0], 1)
 
-    def respond(self, calls, *, before_reply=None, draft=True):
+    def respond(self, calls, *, before_reply=None, draft=True, script_changes=None):
         def model(prompt, attempt, _model, **options):
             data = json.JSONDecoder().raw_decode(prompt.split('\n', 1)[1])[0]
             calls.append(data)
             if before_reply:
                 before_reply()
-            write_json(attempt / 'response.txt', {
+            proposal = {
                 'decision': 'draft' if draft else 'skip', 'matches': ['ledger'], 'name': '', 'skill_md': '',
                 'rule': 'Always include every invoice.', 'applies_when': 'When preparing invoice totals.',
                 'source_ids': [r['id'] for r in data['turns']], 'reason': 'Missing invoices in the report.',
-                'old_text': 'Report the total.', 'new_text': 'Report the total. Include every invoice.'})
+                'old_text': 'Report the total.', 'new_text': 'Report the total. Include every invoice.'}
+            if script_changes:
+                proposal.update(old_text='', new_text='', script_changes=script_changes)
+                for key in ('script_templates', 'reference_changes'):
+                    if key in options['output_schema']['required']:
+                        proposal[key] = []
+            write_json(attempt / 'response.txt', proposal)
             return {'status': 'completed'}
         return patch('scripts.runtime.run_model', side_effect=model)
 
@@ -542,6 +548,52 @@ class RepairTests(FollowupFixture):
 
     def test_interrupted_repair_reuses_the_original_decision(self):
         self.publication(interrupt=True)
+
+    def test_related_feedback_during_catalog_restores_original(self):
+        self.publication(during_catalog=lambda: self.fact('later-feedback'), expect_rollback=True)
+
+    def test_related_feedback_before_resuming_catalog_restores_original(self):
+        self.publication(during_catalog=lambda: self.fact('later-feedback'), interrupt=True, expect_rollback=True)
+
+    def test_related_feedback_before_resuming_static_repair_restores_original(self):
+        from tests.revision_review_fixtures import approved_review_response
+
+        self.rules.update(auto_apply=True)
+        self.policy['skills'] = {'ledger': {'source': '.agents/skills/ledger', 'editable': ['scripts/*.py', 'SKILL.md'],
+                                           'harnesses': {'codex': {'model': 'test-model'}}}}
+        script = self.skill / 'scripts' / 'fixture.py'
+        script.parent.mkdir()
+        script.write_text('VALUE = "old"\n')
+        self.enable()
+        self.repeated()
+        self.review()
+        job, = self.pending()
+        before = tree_hash(self.skill)
+        calls = []
+
+        def review(prompt, output, *args, **kwargs):
+            self.assertTrue(kwargs['text_only'])
+            return approved_review_response(prompt, output)
+
+        def interrupt(target, *, harness):
+            raise KeyboardInterrupt
+
+        changes = [{'path': 'scripts/fixture.py', 'content': 'VALUE = "new"\n'}]
+        with (self.respond(calls, script_changes=changes),
+              patch('scripts.learning_promotion.verify_code', side_effect=AssertionError('unexpected execution')),
+              patch('scripts.learning_worker.run_model', side_effect=review) as checked,
+              patch('scripts.learning_candidates.native_catalog_probe', return_value=interrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_item(job)
+            self.assertNotEqual(before, tree_hash(self.skill))
+            self.fact('later-feedback')
+            self.run_item(job)
+        self.assertEqual(len(calls), 1)
+        checked.assert_called_once()
+        self.assertEqual(tree_hash(self.skill), before)
+        revision, = [r for r in learning.staged_candidates(self.state, limit=None) if r['id'] != 'fixture']
+        self.assertEqual(revision['status'], 'rolled_back')
+        self.assertFalse(revision['catalog']['verified'])
 
     def test_interrupted_repair_without_its_instruction_restores_original(self):
         def remove():
