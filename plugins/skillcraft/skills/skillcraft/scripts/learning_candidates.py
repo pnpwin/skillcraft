@@ -1371,6 +1371,9 @@ def _apply_candidate(*, candidate_id: str, state_dir: Path, project_root: Path,
                 if origin == "scheduled" and not manual and verified and not lesson and basic_review is None:
                     intent["origin"] = "scheduled"
                 if not manual:
+                    # Save the start of the exchange before a crash can separate
+                    # the rename from catalog confirmation.
+                    intent["timestamp"] = time.time()
                     # The directory retains its identity at both the target and
                     # the rollback archive because both moves are atomic renames.
                     intent["directory_identity"] = learning_promotion.directory_identity(staged)
