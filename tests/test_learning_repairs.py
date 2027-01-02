@@ -325,7 +325,8 @@ class RepairTests(FollowupFixture):
         self.assertEqual([r['id'] for r in learning.staged_candidates(self.state, limit=None)], ['fixture'])
         self.assertEqual(tree_hash(self.skill), before)
 
-    def publication(self, *, retract=False, instruction='Always also include every invoice in the selected report.'):
+    def publication(self, *, retract=False, instruction='Always also include every invoice in the selected report.',
+                    during_catalog=None, expect_rollback=False, interrupt=False, missing_instruction=False):
         from scripts.learning_basic import review
         from tests.test_learning_basic import BasicPublicationTests
 
@@ -352,14 +353,37 @@ class RepairTests(FollowupFixture):
                 db.execute("DELETE FROM observations WHERE session='support'")
             return proof
 
+        def probe(target, *, harness):
+            nonlocal interrupt
+            if during_catalog:
+                self.assertNotEqual(self.manifest.read_text(), before)
+                during_catalog()
+            if interrupt:
+                interrupt = False
+                raise KeyboardInterrupt
+            return BasicPublicationTests.native_probe(target, harness=harness)
+
         with (self.respond(calls),
               patch('scripts.learning_candidates.verify_candidate', side_effect=AssertionError('A/B not approved')),
               patch('scripts.learning_basic.review', side_effect=verify) as checked,
               patch('scripts.learning_worker.run_model', side_effect=AssertionError('unexpected model call')),
-              patch('scripts.learning_candidates.native_catalog_probe',
-                    return_value=BasicPublicationTests.native_probe) as catalog):
+              patch('scripts.learning_candidates.native_catalog_probe', return_value=probe) as catalog):
+            if interrupt:
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_item(job)
+                self.assertNotEqual(self.manifest.read_text(), before)
+                during_catalog = None
+                checked.assert_called_once()
+                checked.reset_mock()
+                catalog.reset_mock()
             report = self.run_item(job)
         self.assertEqual(len(calls), 1, report)
+        if missing_instruction:
+            checked.assert_not_called()
+            catalog.assert_not_called()
+            self.assertEqual(self.manifest.read_text(), before)
+            self.assertEqual(report['items'][0]['result']['recovery'], 'rolled_back')
+            return
         self.assertEqual(checked.call_count, 1, report)
         if retract:
             self.assertEqual(self.manifest.read_text(), before)
@@ -368,6 +392,13 @@ class RepairTests(FollowupFixture):
             return
         self.assertEqual(catalog.call_count, 1, report)
         result = report['items'][0]['result']['candidate']
+        if expect_rollback:
+            self.assertEqual(self.manifest.read_text(), before)
+            self.assertEqual(result['status'], 'needs_review', result)
+            revision, = [r for r in learning.staged_candidates(self.state, limit=None) if r['id'] != 'fixture']
+            self.assertEqual(revision['status'], 'rolled_back')
+            self.assertFalse(revision['catalog']['verified'])
+            return
         self.assertEqual(result['status'], 'applied_checked', result)
         self.assertEqual(result['ab'], 'skipped')
         self.assertIn(instruction, self.manifest.read_text())
@@ -485,6 +516,48 @@ class RepairTests(FollowupFixture):
 
     def test_retraction_during_exact_review_stops_the_write(self):
         self.publication(retract=True)
+
+    def test_retracted_support_during_catalog_restores_original(self):
+        def retract():
+            with learning.connection(self.config) as writer:
+                self.assertEqual(writer.execute("DELETE FROM observations WHERE session='support'").rowcount, 1)
+                writer.commit()
+
+        self.publication(during_catalog=retract, expect_rollback=True)
+
+    def test_changed_instruction_during_catalog_restores_original(self):
+        def change():
+            with learning.connection(self.config) as writer:
+                writer.execute("UPDATE observations SET excerpt='Other feedback' WHERE session='owner'")
+                writer.commit()
+
+        self.publication(during_catalog=change, expect_rollback=True)
+
+    def test_pin_after_repair_exchange_still_allows_confirmation(self):
+        def pin():
+            learning_curator.pin(root=self.project, skill='ledger', source='.agents/skills/ledger')
+
+        self.publication(during_catalog=pin)
+        self.assertTrue(learning_curator.pinned_source(self.project, self.skill))
+
+    def test_interrupted_repair_reuses_the_original_decision(self):
+        self.publication(interrupt=True)
+
+    def test_interrupted_repair_without_its_instruction_restores_original(self):
+        def remove():
+            with learning.connection(self.config) as writer:
+                self.assertEqual(writer.execute("DELETE FROM observations WHERE session='owner'").rowcount, 1)
+                writer.commit()
+
+        self.publication(during_catalog=remove, missing_instruction=True, interrupt=True)
+
+    def test_interrupted_repair_losing_support_restores_original(self):
+        def retract():
+            with learning.connection(self.config) as writer:
+                writer.execute("DELETE FROM observations WHERE session='support'")
+                writer.commit()
+
+        self.publication(during_catalog=retract, expect_rollback=True, interrupt=True)
 
     def test_new_independent_correction_before_launch_replaces_unstarted_work(self):
         self.repeated()

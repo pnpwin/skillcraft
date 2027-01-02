@@ -347,7 +347,7 @@ def validate_native(rows, lesson, candidate):
         raise ValueError('The cited native checks no longer support this task lesson')
 
 
-def recover_revoked_item(config, db, item, *, before_rollback=None):
+def recover_revoked_item(config, db, item, *, before_rollback=None, missing_inputs=False):
     """Undo an unverified swap even when the expired batch may no longer run."""
     from scripts.learning_candidates import load_candidate, rollback_candidate
     from scripts.learning_reflection import _candidate_already_written
@@ -356,19 +356,22 @@ def recover_revoked_item(config, db, item, *, before_rollback=None):
     # instead names its topic and includes all considered rows, even unused ones.
     verify = item['operation'] == 'reflect-verify'
     field = 'id' if verify else 'topic'
-    for row in db.execute(f'SELECT id, lesson, candidate_id FROM learning_lessons WHERE {field}=? '
+    for row in db.execute(f'SELECT id, lesson, candidate_id, source_rows FROM learning_lessons WHERE {field}=? '
                           'AND candidate_id IS NOT NULL', (item['topic'],)):
         lesson = json.loads(row['lesson'])
-        if not (lesson.get('task_evidence') or lesson.get('home_inference')):
+        repair = lesson.get('problem')
+        if not repair and (missing_inputs or not (lesson.get('task_evidence') or lesson.get('home_inference'))):
             continue
+        considered = json.loads(row['source_rows']) if repair else lesson.get('considered_task_ids', ())
         if not verify and (lesson.get('reflection_batch') != item['batch_id']
-                           or sorted(lesson.get('considered_task_ids', ())) != sorted(json.loads(item['row_ids']))):
+                           or sorted(considered) != sorted(json.loads(item['row_ids']))):
             continue
         try:
             candidate, _ = load_candidate(candidate_id=row['candidate_id'], state_dir=config['state'])
             if candidate['status'] not in {'applying', 'rolling_back'}:
                 return None
             if (candidate['project_root'] != str(config['root'])
+                    or candidate['lesson'].get('problem') != repair
                     or candidate['lesson'].get('home_inference') != lesson.get('home_inference')
                     or candidate['lesson']['lesson_id'] != row['id']
                     or candidate['candidate_hash'] != lesson['candidate_version']
@@ -382,8 +385,9 @@ def recover_revoked_item(config, db, item, *, before_rollback=None):
                                           require_directory_identity=True, before_rollback=before_rollback)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             return 'needs_review'
+        reason = ('Repair inputs disappeared' if missing_inputs else 'Approval changed')
         lesson.update(verification_status=restored['status'], verification_batch=item['batch_id'],
-                      verification_reason='Approval changed before the catalog check completed')
+                      verification_reason=reason + ' before the catalog check completed')
         db.execute('UPDATE learning_lessons SET lesson=? WHERE id=?',
                    (json.dumps(lesson, ensure_ascii=False), row['id']))
         return restored['status']

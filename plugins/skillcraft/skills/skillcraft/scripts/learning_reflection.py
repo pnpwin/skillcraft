@@ -1765,6 +1765,8 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
     problem = (learning_repairs.for_witness(db, early_witness) if early_witness
                else learning_repairs.for_batch(db, batch_id, slot, topic))
     try:
+        if problem and (saved := learning_repairs.exchanged_lesson(db, config, problem, batch_id, topic)):
+            return saved
         learning_repairs.guard_inputs(db, config, problem, rows=rows)
     except (OSError, KeyError, TypeError, ValueError):
         if not problem:
@@ -3146,7 +3148,7 @@ def reflect(config, db, topic, rows, batch_id, slot, *, early_witness=None,
                 lesson['reason'] = 'Rebuild the edit against the current enrolled instructions'
         except (OSError, KeyError, ValueError):
             lesson['recovery'] = 'owner'
-    if (tasks or home_inference) and candidate:
+    if (tasks or home_inference or problem) and candidate:
         lesson['before_version'] = candidate['source_hash']
         lesson['candidate_version'] = candidate['candidate_hash']
     result = {**lesson, 'name': name, 'status': status, 'candidate_id': candidate['id'] if candidate else None}
@@ -3556,11 +3558,12 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                         publication = publish_script_draft(
                             config, candidate, skill or {}, origin='reflect',
                             promotion_guard=publication_guard, review_evidence=evidence, ab_inputs=ab_inputs,
+                            repair_db=db,
                         )
                 else:
                     publication = publish_script_draft(
                         config, candidate, skill or {}, origin='reflect',
-                        promotion_guard=publication_guard, review_evidence=evidence,
+                        promotion_guard=publication_guard, review_evidence=evidence, repair_db=db,
                         **({'task_context': (db, rows, lesson)} if task_review else {}),
                     )
                 if strict_ab:

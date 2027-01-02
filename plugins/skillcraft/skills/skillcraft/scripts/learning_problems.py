@@ -74,8 +74,14 @@ def _snapshot(config, recheck, pending=None):
     candidates = (learning.staged_candidates(config['state'], limit=None, publication_times=True, recheck=recheck)
                   if config.get('state') else [])
     if pending:
-        # A writer records its own intent before the exchange. It has not
-        # started a new exposure period while the approved tree is still live.
+        # A pending repair must still justify changing its original version.
+        # Only the writer checking this exact exchange may project the old
+        # version while the native catalog sees the replacement.
+        name = pending.get('name')
+        path = pending.get('source_path')
+        if (pending.get('status') == 'applying' and pending.get('kind') == 'revision'
+                and path == pending.get('target_path') and targets.get(name) == (path, pending['candidate_hash'])):
+            targets[name] = (path, pending['source_hash'])
         candidates = [row for row in candidates if not (row['status'] == 'applying' and
                       all(row.get(k) == pending[k] for k in ('id', 'source_hash', 'candidate_hash')))]
     revisions = revision_groups(candidates)

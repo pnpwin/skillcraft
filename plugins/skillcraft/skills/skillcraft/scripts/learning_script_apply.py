@@ -223,13 +223,14 @@ def _qualify_ab(config, name, source, snapshot, record, directory, harnesses, in
 
 
 def publish_script_draft(config, candidate, settings, *, origin, promotion_guard=None, review_evidence=(),
-                         ab_inputs=None, task_context=None):
+                         ab_inputs=None, task_context=None, repair_db=None):
     """Apply one exact revision using the existing Learning approval and catalog gate."""
     from scripts.learning import approval_still_current, learning_state, require_model_approval
     from scripts.compliance import require_standard, runner_hash
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, _save_candidate, apply_candidate, load_candidate
     from scripts.learning_batch import approved_catalog_probe
+    from scripts.learning_repairs import confirmation_guard
     from scripts.learning_reflection import collision_roots
     from scripts.learning_worker import RUNNER_ENV, fingerprint, judge_revision, selected_files, source_identity, verify_revision_receipt
 
@@ -282,6 +283,7 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
     periodic_harnesses = (policy.get('periodic_review') or {}).get('harnesses') if origin == 'periodic' else None
     from scripts.learning_profile import confirmation_lock, reflection_harnesses, require_publication_policy
 
+    confirm = confirmation_guard(repair_db, config, record, lambda: confirmation_lock(config))
     harnesses = periodic_harnesses or reflection_harnesses(current, current_settings, skill_name=name)
     if not harnesses:
         raise ValueError('No approved harness for script review and catalog verification')
@@ -404,5 +406,5 @@ def publish_script_draft(config, candidate, settings, *, origin, promotion_guard
                            harness='hermes' if config.get('task_profile') is not None else next(iter(harnesses)),
                            promotion_guard=guard, revision_review=review, origin=origin, static_script_review=True,
                            write_consent=require_publication_policy(config),
-                           confirmation_guard=lambda: confirmation_lock(config),
+                           confirmation_guard=confirm,
                            publication_state=learning_state(config['root']))
