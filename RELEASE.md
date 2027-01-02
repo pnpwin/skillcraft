@@ -1,5 +1,56 @@
 # SkillCraft releases
 
+## SkillCraft 0.2.9
+
+Learning now tracks a problem from the first checked failure through a
+published repair and later use. Existing projects keep their settings and
+journals. This upgrade adds no required options or new permission to run
+comparisons.
+
+### Follow a repair
+
+- Run `learning.py status PROJECT` and look under
+  [current_assessment.problem_history](https://github.com/pnpwin/skillcraft/blob/v0.2.9/plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#problem-history).
+  The report shows the affected version, what supported the decision and
+  why a repair might be waiting. Reading the report makes no model calls.
+- With regression detection, Reflect and improvement already approved,
+  a confirmed problem can use the existing queue and attempt budget.
+  Repeated delivery of the same evidence keeps the same job. A confirmed
+  problem alone cannot authorize publication.
+- After publication, [repair status](https://github.com/pnpwin/skillcraft/blob/v0.2.9/plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#checking-a-published-repair)
+  starts at `awaiting_use`. A fresh task must check the original requirement
+  before the repair can count as observed. Later feedback can show that
+  the problem recurred.
+
+### Interpret comparisons
+
+- Periodic reviews compare uses from the same client, profile and task
+  family within the relevant publication periods. Returning to an earlier
+  version starts a new period. Verified Hermes imports retain their origin.
+- [Follow-up decisions](https://github.com/pnpwin/skillcraft/blob/v0.2.9/plugins/skillcraft/skills/skillcraft/references/continuous-outcomes.md#choosing-an-outcome)
+  can favor the published skill, its predecessor or the control without a
+  skill. They abstain when the trials cannot establish an independent
+  comparison. Prior results and costs remain visible. A recommendation
+  does not change installed skills.
+- Previously used requests and equivalent copies can no longer supply
+  extra votes. The checks distinguish changed values and fields. These
+  comparisons still require separate approval and can incur model costs.
+
+### Upgrade and limits
+
+Let active work finish. Follow the [installation instructions](https://github.com/pnpwin/skillcraft/blob/v0.2.9/README.md#install-and-configure)
+and start a fresh session. Review the five SkillCraft hooks in Codex.
+If you use the [macOS scheduler](https://github.com/pnpwin/skillcraft/blob/v0.2.9/plugins/skillcraft/skills/skillcraft/references/learning.md#resuming-after-login),
+check that its active version matches the installed plugin.
+
+Interrupted description confirmation and rollback reporting can resume.
+A [previously finalized blocked review](https://github.com/pnpwin/skillcraft/issues/357)
+can still leave a description pending. When two Hermes profiles reuse a
+[tool event ID](https://github.com/pnpwin/skillcraft/issues/346), some
+repair evidence can still be missed. The release checks used synthetic
+tasks and journals. They do not establish an overall gain in task quality
+or a reduction in model spending.
+
 ## SkillCraft 0.2.8
 
 Learning now reports what happened after a specific version of a skill

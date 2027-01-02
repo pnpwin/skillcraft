@@ -30,7 +30,8 @@ jobs:
     name: Python and skill validation
     # setup-python publishes the exact 3.14.0 build for Ubuntu 24.04.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Allow a full run on slower hosts without retrying a cancelled suite (#384).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,6 +51,10 @@ jobs:
         run: python -IB "$SKILLCRAFT/scripts/python_runtime.py"
       - name: Install Python dependencies
         run: python -m pip install -r "$SKILLCRAFT/requirements.txt"
+      # The tests launch fresh Python processes with -B. They can still read
+      # bytecode built here and will check it against the current source.
+      - name: Precompile skill modules for test subprocesses
+        run: python -I -m compileall -q -f --invalidation-mode checked-hash "$SKILLCRAFT/scripts"
       - name: Test Python
         run: python -B -m unittest discover -s tests -t . --durations 20
       - name: Validate the skill

@@ -147,7 +147,8 @@ class PeriodicReviewTest(unittest.TestCase):
                 staged = Path(os.environ['SKILLCRAFT_CODEX'])
                 self.assertNotEqual(staged, approved_binary)
                 self.assertEqual(staged.read_bytes(), approved_binary.read_bytes())
-            return lambda source, **_: {'path': str(source), 'hash': tree_hash(source), 'enabled': True}
+            return lambda source, *, harness: {
+                'harness': harness, 'path': str(source), 'hash': tree_hash(source), 'enabled': True}
 
         def revision_review(prompt, output, *_args, **_kwargs):
             self.assertIs(_kwargs.get('text_only'), True, 'Automated revision review must use only the supplied diff')
@@ -729,12 +730,14 @@ class PeriodicReviewTest(unittest.TestCase):
         })
 
         with (learning.connection(config) as db,
-              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]),
+              patch('scripts.learning_periodic.list_pending_publications', return_value=[group]) as publications,
               patch('scripts.learning_periodic._evidence') as evidence):
             periodic._ensure_review_state(db)
             self.assertEqual([], periodic._plans(config, db, config['automation']['periodic_review']))
             evidence.assert_not_called()
+            publications.reset_mock()
             report = periodic.run_review(config, db, 8)
+            publications.assert_not_called()
 
         self.assertEqual('blocked', report['items'][0]['status'])
         self.assertIn('excluded', report['items'][0]['reason'])
@@ -818,6 +821,185 @@ class PeriodicReviewTest(unittest.TestCase):
         with learning.connection(config) as db:
             with self.assertRaisesRegex(ValueError, 'snapshot changed'):
                 periodic._review_evidence(config, db, plan, {'name': 'fixture-skill'}, lambda: config)
+
+    def strict_periodic_repair(self, case, *, reflect=True, expected='applied', pin=False):
+        from scripts import learning_periodic_schedule, learning_problems
+        from scripts.learning_observations import write_observation
+        from tests.test_learning_basic import BasicPublicationTests
+
+        self.enterContext(patch.object(learning, 'wake'))
+        self.enterContext(patch.object(learning, 'register_enrollment'))
+        self.policy['automation'].update(reflect=reflect, continuous_learning={'rollback_on_regression': False})
+        self.enroll()
+        apply = candidates.apply_candidate
+
+        def manual(**kwargs):
+            return apply(harness='codex', catalog_probe=BasicPublicationTests.native_probe, **kwargs)
+
+        def scheduled_review():
+            active = learning.config_for(self.project)
+            with learning.connection(active) as db:
+                batch = learning_periodic_schedule.prepare(db, active, force=True)
+                db.commit()
+                report = self.review(batch['id'])
+                learning_periodic_schedule.mark_handled(db, batch['id'], active, report)
+                db.commit()
+                return report
+
+        with patch.object(candidates, 'apply_candidate', side_effect=manual):
+            self.publish('Use the word correct.')
+            scheduled_review()
+            before = self.publish('Use the word incorrect.')
+
+        config = learning.config_for(self.project)
+
+        def checked(session, kind, value):
+            pair = ('codex', session, 'first')
+            inventory = learning.source_inventory(config)
+            version = tree_hash(self.live)
+            latest = learning.staged_candidates(config['state'], limit=None, publication_times=True)[0]
+            start = latest['publication_ms'][1] + 10
+            learning.observe(self.project, *pair, 'user', 'Sort the selected names.', [], defer_feedback=True)
+            learning.observe(self.project, *pair, 'assistant', 'A sorted report.', inventory,
+                             capture_facts={'journal': {'client': 'codex_cli', 'reads': inventory,
+                                                        'started_at_ms': start, 'finished_at_ms': start + 1}})
+            with learning.connection(config) as db:
+                proof = {'provenance': 'native', 'case_id': case, 'skill': 'fixture-skill',
+                         'version': version, 'input_hash': value, 'artifacts': {'result': 'a' * 64},
+                         'dataset_sha256': sha256((self.project / 'train.json').read_bytes()).hexdigest(),
+                         'tool_event_hashes': ['1' * 64]}
+                write_observation(db, *pair, 'example', kind, 'invoice', session, case_id=case,
+                                  bindings={'fixture-skill': version}, excerpt='Checked output.',
+                                  details={'proof': proof})
+                db.commit()
+                row, = learning_problems.status(db, config)['problems']
+                return row
+
+        current = checked('broken', 'failure', 'a' * 64)
+        self.assertEqual(current['state'], 'confirmed')
+        if pin:
+            from scripts.learning_curator import dispatch
+
+            dispatch('pin', root=self.project, skill=self.live.name,
+                     source=self.live.relative_to(self.project).as_posix())
+        result = scheduled_review()
+        item, = result['items']
+        self.assertEqual(item['status'], expected, item.get('reason'))
+        if not pin:
+            self.assertEqual(item['optimizer']['training_case_ids'], ['train'])
+        return before, result, item, checked
+
+    def test_strict_pin_precedes_any_reflect_queue_reason(self):
+        before, report, _, _ = self.strict_periodic_repair('train', reflect=False, expected='pinned', pin=True)
+        self.assertEqual(self.optimizer_calls, [])
+        self.assertEqual(tree_hash(self.live), before['candidate_hash'])
+        self.assertIn('problem_history', report)
+        row, = report['problem_history']['overview']
+        self.assertEqual(row['decision'], 'pinned')
+        wait, = report['problem_history']['waiting']
+        self.assertEqual((wait['kind'], wait['reason']), ('permission', 'pinned'))
+
+    def test_strict_comparison_wait_is_independent_of_reflect(self):
+        from scripts import learning_assessment, learning_curator
+
+        evaluate = periodic._cached_evaluation
+
+        def partial(config, name, current, previous, cases, evals, workspace, *args, **kwargs):
+            result = evaluate(config, name, current, previous, cases, evals, workspace, *args, **kwargs)
+            if workspace.name.startswith('verify-'):
+                result['complete'] = False
+            return result
+
+        with patch.object(periodic, '_cached_evaluation', side_effect=partial):
+            before, report, item, _ = self.strict_periodic_repair(
+                'train', reflect=False, expected='incomplete_candidate')
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertEqual(tree_hash(self.live), before['candidate_hash'])
+        self.assertIn('problem_history', report)
+        row, = report['problem_history']['overview']
+        self.assertEqual(row['candidate_id'], item['candidate_id'])
+        wait, = report['problem_history']['waiting']
+        self.assertEqual((wait['kind'], wait['reason']), ('ab', 'incomplete_comparison'))
+        self.assertEqual(row['decision_source'], 'periodic')
+
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            learning_curator.pin(root=self.project, skill=self.live.name,
+                                 source=self.live.relative_to(self.project).as_posix())
+            before_reads = db.total_changes
+            history = learning_assessment.current_assessment(db, config)['problem_history']
+            self.assertEqual(db.total_changes, before_reads)
+        wait, = history['waiting']
+        self.assertEqual((wait['kind'], wait['reason']), ('permission', 'pinned'))
+        self.assertEqual(self.review(3)['items'][0]['status'], wait['reason'])
+        self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_independent_periodic_fix_does_not_claim_a_different_defect(self):
+        _, report, entry, checked = self.strict_periodic_repair('invoice-lines')
+        self.assertNotIn('problem', entry)
+        self.assertFalse(report.get('repairs'))
+        self.assertNotIn('repair', checked('invoice-exercise', 'success', 'b' * 64))
+
+    def test_changed_artifact_requirement_under_the_same_id_needs_new_proof(self):
+        from scripts import learning_problems
+
+        _, _, _, checked = self.strict_periodic_repair('train')
+        self.assertEqual(checked('exercise', 'success', 'b' * 64)['repair']['status'], 'observed')
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            db.execute("UPDATE observations SET details=json_set(details,'$.case.checks',json(?)) "
+                       "WHERE session='exercise' AND kind='success'", (json.dumps([{'type': 'exists'}]),))
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+
+    def test_partial_artifact_metadata_cannot_replace_the_approved_check(self):
+        from scripts import learning_problems
+
+        _, _, _, checked = self.strict_periodic_repair('train')
+        checked('exercise', 'success', 'b' * 64)
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            db.execute("UPDATE observations SET details=json_set(details,'$.proof.artifacts.second',?) "
+                       "WHERE session='exercise' AND kind='success'", ('b' * 64,))
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'observed')
+            db.execute("UPDATE observations SET details=json_remove(details,'$.proof.dataset_sha256')")
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+
+    def test_an_artifact_failure_cannot_answer_a_separate_user_correction(self):
+        from scripts import learning_problems
+
+        _, _, _, checked = self.strict_periodic_repair('train')
+        checked('exercise', 'success', 'b' * 64)
+        key = ('codex', 'broken', 'later')
+        learning.observe(self.project, *key, 'user', 'Fix the missing explanation in your answer.', [],
+                         target_turn='first', defer_feedback=True)
+        learning.observe(self.project, *key, 'assistant', 'I received the correction.', [],
+                         capture_facts={'journal': {'client': 'codex_cli', 'reads': {}}})
+        config = learning.config_for(self.project)
+        with learning.connection(config) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM outcome_events WHERE origin='feedback'").fetchone())
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+            # Learning retains the observed correction even when reuse
+            # measurement is paused and cannot supply its own event.
+            db.execute("DELETE FROM outcome_events WHERE origin='feedback'")
+            row, = learning_problems.status(db, config)['problems']
+            self.assertEqual(row['repair']['status'], 'awaiting_use')
+
+    def test_strict_periodic_repair_waits_for_an_independent_checked_use(self):
+        before, result, item, checked = self.strict_periodic_repair('train')
+        self.assertEqual(item['problem']['version'], before['candidate_hash'])
+        self.assertEqual(len(self.optimizer_calls), 1)
+        self.assertIn('repairs', result)
+        self.assertEqual(len(result['repairs']), 1)
+        self.assertEqual(result['repairs'][0]['status'], 'awaiting_use')
+        row = checked('exercise', 'success', 'b' * 64)
+        self.assertEqual(row['repair']['status'], 'observed')
+        self.assertEqual(row['repair']['candidate_id'], item['candidate_id'])
+        self.assertEqual(row['repair']['version'], tree_hash(self.live))
+        self.assertEqual(len(self.optimizer_calls), 1)
 
     def test_audit_and_automatic_successor_with_approved_ab(self):
         prior = self.publish('Use the word correct.')
@@ -1292,6 +1474,71 @@ class PeriodicReviewTest(unittest.TestCase):
             write_json(fixture, data)
         self.enroll()
 
+    def add_existing_skill(self, name='another-skill'):
+        other = self.skill(self.live.with_name(name), 'Review each total.') / 'SKILL.md'
+        other.write_text(other.read_text().replace('name: fixture-skill', f'name: {name}'))
+        return other.parent
+
+    def test_publication_and_description_rotate_without_repeating_a_finished_review(self):
+        automation = self.policy['automation']
+        automation['periodic_review']['max_skills_per_batch'] = 1
+        automation['cases']['another-skill'] = dict(automation['cases']['fixture-skill'])
+        self.enable_description(include_existing=True)
+        self.publish('Use the word correct.')
+        other = self.add_existing_skill()
+
+        def no_miss(config, db, plan, entry, *args):
+            self.assertEqual(plan['description']['target'], str(other))
+            entry['status'] = 'selection_no_repeated_miss'
+            return False
+
+        with patch('scripts.learning_description.review', side_effect=no_miss) as probe:
+            first, = self.review(1)['items']
+            self.assertEqual((first['name'], first['status']), (self.live.name, 'audited'))
+            self.review(1)
+            self.assertEqual(len(self.quality_calls), 1)
+            second, = self.review(2)['items']
+            self.assertEqual((second['name'], second['status']), (other.name, 'selection_no_repeated_miss'))
+            self.review(2)
+            probe.assert_called_once()
+
+    def test_publication_without_cases_and_existing_evidence_share_a_review(self):
+        self.policy['automation']['cases'] = {}
+        self.enroll()
+        self.publish('Use the word correct.')
+        other = self.add_existing_skill()
+        config = learning.config_for(self.project)
+        policy = config['automation']['periodic_review']
+        with learning.connection(config) as db:
+            periodic._ensure_review_state(db)
+            published, existing = periodic._plans(config, db, policy)
+            self.assertEqual(published['name'], self.live.name)
+            self.assertTrue(published['events'])
+            self.assertEqual(existing['name'], other.name)
+            self.assertTrue(existing['evidence_review'])
+            periodic._record_target(db, str(self.live), 'visit', 1)
+            next_plan, = periodic._plans(config, db, {**policy, 'max_skills_per_batch': 1})
+            self.assertEqual(next_plan['name'], other.name)
+            periodic._record_target(db, str(other), 'visit', 1)
+            self.assertEqual(periodic._plans(config, db, policy), [published, existing])
+
+    def test_tied_publications_keep_chronological_order_ahead_of_undated_work(self):
+        self.policy['automation']['cases'] = {}
+        self.enroll()
+        self.publish('Use the word correct.')
+        other = self.add_existing_skill()
+        third = self.add_existing_skill('z-skill')
+        config = learning.config_for(self.project)
+        groups = periodic.list_pending_publications(config['state'])
+        event = groups[0]['events'][0]
+        earlier = {**event, 'event_id': 'earlier', 'name': third.name,
+                   'after_hash': tree_hash(third), 'created_at': event['created_at'] - 1}
+        groups.append({'target': str(third), 'events': [earlier]})
+        with learning.connection(config) as db, patch.object(periodic, 'list_pending_publications', return_value=groups):
+            periodic._ensure_review_state(db)
+            plans = periodic._plans(config, db, config['automation']['periodic_review'])
+            self.assertEqual([p['name'] for p in plans], [third.name, self.live.name, other.name])
+
     def test_partial_description_review_does_not_repeat_the_first_probe(self):
         from scripts import learning_dispatch
 
@@ -1671,6 +1918,24 @@ class PeriodicReviewTest(unittest.TestCase):
 
         self.assertEqual(self.review(4)['status'], 'empty')
         self.assertEqual(len(self.optimizer_calls), 1)
+
+    def test_saved_audit_does_not_run_on_a_later_publication_of_the_same_content(self):
+        self.policy['automation']['periodic_review']['mode'] = 'audit'
+        self.enroll()
+        self.skill(self.live, 'Start with fixture A.')
+        first = self.publish('Use the word correct.')
+        self.interrupt_audit(1)
+        self.publish('Review fixture C.')
+        latest = self.publish('Use the word correct.')
+        self.assertEqual(first['candidate_hash'], latest['candidate_hash'])
+        self.assertNotEqual(first['id'], latest['id'])
+
+        item = self.review(1)['items'][0]
+        self.assertEqual(self.quality_calls, [])
+        self.assertEqual(item['status'], 'blocked')
+        self.assertIn('publication', item['reason'])
+        self.assertEqual(self.review(2)['items'][0]['status'], 'audited')
+        self.assertEqual(len(self.quality_calls), 1)
 
     def test_multiple_publications_compare_the_entire_window(self):
         older = self.publish('Use the word correct.')

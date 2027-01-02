@@ -196,6 +196,8 @@ flowchart TD
     CURRENT_ESTIMATE --> OBS_ONLY["Report keep, monitor or improve. No automatic action from status"]
     ASSESS -.->|Complete saved verification pairs| PUBLISHED_PAIRS["Report publication deltas separately from later observations"]
     PUBLISHED_PAIRS --> OBS_ONLY
+    ASSESS -.->|Read only| OBSERVED_PROBLEMS["Project first-pass problems for the enrolled versions"]
+    OBSERVED_PROBLEMS --> OBS_ONLY
     INTAKE -->|Completed A/B or reviewed feedback| I["Import verified evidence for the matching runs"]
     INTAKE -->|Selected history from any caller| HISTORY{"Approved project and profile for this source?"}
     HISTORY -->|No| HISTORY_STOP["Reject before saving"]
@@ -233,7 +235,9 @@ flowchart TD
     J -->|Yes, with shared enrollment| PROFILE_ID{"Copy of a journal already bound to another location?"}
     PROFILE_ID -->|Yes| SKIP_COPY["Skip this delivery and preserve any source deletions"]
     PROFILE_ID -->|No| L["Import feedback only when scope, source, skill version, and completed turn match"]
-    PROFILE_ID -->|No, both scopes use automation| U["Import completed observations with binding when available"]
+    PROFILE_ID -->|No, both scopes use automation| HERMES_NOTE{"Clipped version-bound correction missing a matching receipt?"}
+    HERMES_NOTE -->|Yes| K
+    HERMES_NOTE -->|No| U["Import completed observations and distinguish corrections by version, case and retained text"]
     U --> MIRROR["Reconcile approved profile receipts by original attempt ID"]
     MIRROR -->|Interrupted automatic sync| RETRY_PROFILE["Retry on resume of the same session"]
     U --> UQ{"Owner-approved deterministic case or proof?"}
@@ -467,7 +471,7 @@ flowchart TD
     WINDOW --> LATER_TASK{"New live session, first complete text task and exact published read?"}
     LATER_TASK -->|No| OBSERVE_ONLY["Keep eligible observations and report exclusions"]
     LATER_TASK -->|Yes| RESERVE["Reserve the task and exclude related training inputs"]
-    RESERVE --> INDEPENDENT{"Still approved, independent of protected cases and available in the original journal?"}
+    RESERVE --> INDEPENDENT{"Still approved, clear of protected cases and confirmed distinct by the original inputs?"}
     INDEPENDENT -->|No| OBSERVE_ONLY
     INDEPENDENT -->|Yes| SAMPLE_READY["Keep one ready task per publication, client and profile"]
     SAMPLE_READY --> LATER_CHECK{"Same task, grant, snapshots and route, with budget for the group?"}
@@ -483,7 +487,7 @@ flowchart TD
     RECEIPT_MATCH -->|Yes| LESSON
     RECEIPT_MATCH -->|Incomplete or mismatched| REFLECT_BLOCKED["Keep any local charge and hold the unresolved inputs across model changes"]
     REFLECT -->|No approved model before dispatch| REFLECT_WAIT["Recheck eligible work on a later approved schedule"]
-    REFLECT -->|First task request or follow-up| TASK_ADMISSION{"Tasks and prepared inputs still eligible after waiting?"}
+    REFLECT -->|First task request or follow-up| TASK_ADMISSION{"Still eligible after waiting, including a fresh check for copies of held tasks?"}
     TASK_ADMISSION -->|No| TASK_WITHHELD["Withhold request and preserve any earlier admission"]
     TASK_WITHHELD --> REFLECT_REPORT
     TASK_ADMISSION -->|Yes| SAME_INPUT["Compare distinct outcomes for one input and cite it at most once"]
@@ -531,11 +535,21 @@ flowchart TD
     AUDIT --> REUSE["Check reuse, first-pass outcomes and regressions"]
     REUSE -->|New evidence| QUEUE
     REUSE -->|Protected regression| MAINTAIN["Recheck approval, hashes and pins before rollback"]
-    AUDIT -->|Eligible unused skill and ab_before_apply true| MERGE["Compare both roles on approved training inputs at least three times"]
+    MAINTAIN -->|Automatic rollback| RECEIPT["Save the audit receipt with the restored candidate"]
+    RECEIPT -->|Resume after interruption| MATCH{"Same audit, publication and intact unpinned predecessor?"}
+    MATCH -->|Yes| ROLLED_BACK_REPORT["Finish the report and missing journal entry once"]
+    MATCH -->|No| ROLLBACK_CHECK["Preserve the current skill for owner review"]
+    RECEIPT -->|Normal completion| ROLLED_BACK_REPORT
+    AUDIT -->|Curator enabled| LIBRARY_CHECK{"Unused automatic publication, checked alternative, no open problem, grants and A/B enabled?"}
+    LIBRARY_CHECK -->|No| LIBRARY_REPORT["Report coverage, conflict or recommendation"]
+    LIBRARY_CHECK -->|Yes| MERGE["Compare both roles on approved training inputs at least three times"]
     MERGE -->|Complete training loss| ALT["Consider one independent alternate replacement"]
     MERGE -->|Pass| HELD["Test quality and selection on both holdouts"]
     ALT -->|Training passes| HELD
     HELD -->|All checks pass| ARCHIVE["Recheck evidence, pins, archive protection and approval before reversible archival"]
+    ARCHIVE -->|Moved| KEPT_CATALOG{"Native catalogs confirm the retained skill?"}
+    KEPT_CATALOG -->|Yes| LIBRARY_REPORT
+    KEPT_CATALOG -->|No| RETURN_SKILL["Return the original package if the source path is free"]
     CHOOSE -->|Personal| OWNER_CHECK
     COVERAGE -->|Personal skill| OWNER_CHECK{"Both scopes allow background work, current version, portable rule and independent project approval?"}
     OWNER_CHECK -->|No| PREVIEW
@@ -680,7 +694,10 @@ gain, protected-case checks, and natural-selection checks with `ab_before_apply:
 Automatic A/B stages, including audit, post-publication review, selection,
 description and Curator consolidation, require that flag. A
 [blind comparison on a later task](continuous-outcomes.md#blind-comparisons)
-also requires separate approval. When required A/B is
+also requires separate approval. Its
+[choice report](continuous-outcomes.md#choosing-an-outcome) uses complete
+trials without triggering another run or a change to the installation.
+When required A/B is
 disabled, candidates remain drafts. Ordinary drafts remain
 available for explicit verification with zero automatic A/B calls. A focused
 review in strict mode keeps a
@@ -726,8 +743,15 @@ flowchart TD
     CHECK -->|Yes| INPUTS{"New selection or matching approval digest?"}
     INPUTS -->|Changed or missing digest| RECOVER["Record completed rollback or restore an unconfirmed swap if still authorized and unchanged"]
     RECOVER --> STALE["Keep finished work, flag conflicts for review, close as stale_inputs and select again next review"]
-    INPUTS -->|Yes| P["Select targets or resume unfinished items"]
-    INPUTS -->|Yes, eligible selection signal| VISIBLE{"Codex descriptions visible if required?"}
+    INPUTS -->|Yes| P["Check publication periods from the first revision when selecting or resuming targets"]
+    INPUTS -->|Eligible selection signal| INSTALLED{"Same review already exchanged the description?"}
+    INSTALLED -->|No| VISIBLE{"Codex descriptions visible if required?"}
+    INSTALLED -->|Yes| MATCH{"Current approval, recorded evidence and installed tree still match?"}
+    MATCH -->|No| BLOCK
+    MATCH -->|Yes| RECEIPT["Use the saved catalog result or finish the missing check"]
+    RECEIPT -->|Confirmed| END
+    RECEIPT -->|Failed| RESTORE["Restore the original if still owned by automation"]
+    RESTORE --> BLOCK
     VISIBLE -->|Hidden or unknown| SKIP["Keep signal for a later review"]
     VISIBLE -->|Yes| PREP{"Approval and inputs available before the next read, copy or SQLite retry?"}
     PREP -->|No, automatic| PAUSE
@@ -778,7 +802,38 @@ flowchart LR
     B -->|Reflect enabled and eligible chat signals| REF["Extract a reusable lesson and check skill coverage"]
     B -->|No eligible batch items| EMPTY["Skip drafting"]
     EMPTY -->|Scheduled worker only| OPTIONAL["Check separate permissions, evidence and budget for the benefit judge and follow-up comparisons"]
+    OPTIONAL -->|Reuse and detection enabled| PROBLEM_HISTORY["Reconcile supported first-pass problems in the existing journal"]
+    PROBLEM_HISTORY --> HISTORY_STATE["Keep the problem ID and record new evidence, withdrawal or version changes"]
+    HISTORY_STATE --> SUPPORTED{"Confirmed problem and eligible Reflect material?"}
+    SUPPORTED -->|No| WATCH_PROBLEM["Report missing evidence or retire unstarted work"]
+    SUPPORTED -->|Yes| ONE_REPAIR["Bind one existing job and exclude matching optimizer receipts"]
+    ONE_REPAIR --> CURRENT_REPAIR{"Current evidence, target, permission and attempt budget?"}
+    CURRENT_REPAIR -->|Yes| REF
+    CURRENT_REPAIR -->|No| WATCH_PROBLEM
+    OPTIONAL -->|Approved follow-up trials| UNIQUE_TASK{"Independent of earlier completed requests and trials?"}
+    UNIQUE_TASK -->|Yes| TRIAL["Compare in fresh sessions within the approved budget"]
+    UNIQUE_TASK -->|Copy or unavailable| NO_TRIAL["Skip dispatch and retain existing results"]
+    TRIAL --> MODEL_MATCH{"Each Hermes call identified and solver arms matched?"}
+    MODEL_MATCH -->|No| MODEL_STOP["Stop the trial and retain charges"]
+    MODEL_MATCH -->|Yes or another client| PAIRS["Report pairs and costs by solver and grader protocol"]
+    MODEL_STOP --> PAIRS
+    NO_TRIAL --> PAIRS
+    PAIRS --> COMPLETE{"Independent inputs, current publication, confirmed protocols, complete trials and consistent wins across groups?"}
+    COMPLETE -->|Yes, no observed veto| FOLLOWUP_CHOICE["Report the winning variant for forced use only"]
+    COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
+    ST -->|Bound repair| REPAIR_CHECK["Recheck exact inputs and source again before approved publication"]
+    REPAIR_CHECK -->|Catalog confirms the exact successor| WAIT_USE["Wait for independent checked use in the same family, client and profile"]
+    WAIT_USE -->|First pass, no later correction| REPAIR_PROOF{"Did the check cover the original defect?"}
+    REPAIR_PROOF -->|Yes| OBSERVED_REPAIR["Record observed reuse separately from measured benefit"]
+    REPAIR_PROOF -->|No| NEED_PROOF["Keep the task result and explain the missing repair check"]
+    NEED_PROOF --> WAIT_USE
+    WAIT_USE -->|New defect| RETURNED_REPAIR["Link recurrence and check the existing confirmation rule and budget"]
+    OBSERVED_REPAIR -->|Late correction| RETURNED_REPAIR
+    RETURNED_REPAIR --> SUPPORTED
+    WAIT_USE -->|Snapshot replaced| OLD_REPAIR["Retain the publication link and stop crediting new results"]
+    HISTORY_STATE -.->|Read only| REPAIR_VIEW["Show the original and current versions, job, decision and unmet requirements in status and periodic review"]
+    WAIT_USE -.->|Verified publication and independent results| REPAIR_VIEW
     REF -->|Ambiguous, read-only, or one-off| P["Record the review outcome in preview"]
     ST -->|Owner-approved experience hypothesis| H
     M["Explicit request in the current chat"] -->|Relevant turns, no waiting period| ST

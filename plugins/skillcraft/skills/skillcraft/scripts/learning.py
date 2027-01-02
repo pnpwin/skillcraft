@@ -1937,6 +1937,20 @@ def hermes_feedback_identity(witness):
     return sha256(json.dumps(witness, separators=(',', ':')).encode()).hexdigest()
 
 
+def hermes_import_identity(db, witness, version, case_id, note):
+    """Keep legacy receipts in place. Distinguish corrections by retained content, never profile path."""
+    legacy = hermes_feedback_identity(witness)
+    if witness[-1] != 'correction':
+        return legacy
+    note = sanitize(note)
+    if db.execute("""SELECT 1 FROM evidence WHERE witness=? AND origin='session' AND harness='hermes'
+                     AND session=? AND turn=? AND skill=? AND version=? AND case_id IS ?
+                     AND kind='correction' AND note=?""",
+                  ('hermes-import:' + legacy, witness[1], witness[3], witness[4], version, case_id, note)).fetchone():
+        return legacy
+    return hermes_feedback_identity([witness, version, case_id, note])
+
+
 def import_hermes(project, profile, *, completed_session=None, automatic=False):
     """Import current-version conversation evidence from an enrolled Hermes profile."""
     project = Path(project).resolve()
@@ -2011,40 +2025,7 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
             new_observation_start = (db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
                                      if has_observations else 0)
             imported_sessions = set()
-            if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
-                from scripts.learning_batch import due
-                from scripts.learning_observations import import_observations
-                source_profile = sha256(str(source['state']).encode()).hexdigest()
-                counts['observations'] = import_observations(db, hermes, completed_session, target,
-                                                            source_profile=source_profile,
-                                                            imported_sessions=imported_sessions)
-                if not activity_enabled:
-                    checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
-                if activity_enabled:
-                    allowed_turns = {row[0] for row in hermes.execute(
-                        'SELECT turn FROM hermes_activity_turns WHERE session=?', (completed_session,))}
-                    from scripts.learning_after_turn import enqueue_observations
-                    imported_rows = db.execute("SELECT * FROM observations WHERE id>? AND harness='hermes' "
-                                               "AND session=? ORDER BY id",
-                                               (new_observation_start, completed_session)).fetchall()
-                    from scripts.learning_automation import options
-
-                    triggers = options(target['automation'], 'after_turn')
-                    eligible = [r for r in imported_rows if triggers['on_correction'] or r['kind'] != 'correction']
-                    queued = (enqueue_observations(db, eligible, allowed_hermes_turns=allowed_turns)
-                              if triggers['enabled'] else [])
-                    if queued:
-                        from scripts.learning_after_turn import budget_available
-                        checkpoint |= budget_available(db)
-                if (automatic and source['automation'].get('reflect') is True
-                        and target['automation'].get('reflect') is True):
-                    from scripts.learning_after_turn import budget_available
-                    from scripts import learning_experience
-
-                    if counts['observations']:
-                        learning_experience.enqueue(db, target, after_id=new_observation_start)
-                    if learning_experience.pending(db):
-                        checkpoint |= budget_available(db)
+            corrections = {}
             for entry in rows:
                 try:
                     witness = json.loads(entry['witness'])
@@ -2084,7 +2065,10 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                            AND origin='ab' AND kind='failure' AND reproducible=1 ORDER BY id LIMIT 1""",
                         (name, version, entry['case_id']),
                     ).fetchone()
-                identity = hermes_feedback_identity(witness)
+                identity = hermes_import_identity(db, witness, version, entry['case_id'], entry['note'])
+                if learns_unbound and kind == 'correction':
+                    key = (entry['session'], entry['turn'], witness[2], name, version, entry['case_id'])
+                    corrections[key] = (identity, sanitize(entry['note']))
                 imported_sessions.add(entry['session'])
                 if record(db, f'hermes-import:{identity}', name, version, 'session', 'hermes',
                           entry['session'], entry['turn'],
@@ -2094,6 +2078,45 @@ def import_hermes(project, profile, *, completed_session=None, automatic=False):
                     imported.update(identity.encode())
                 else:
                     counts['duplicates'] += 1
+            # Only a receipt admitted by the checks above may supply the
+            # rest of a correction beyond the observation preview.
+            if learns_unbound and {'observations', 'observed_turns'} <= source_tables:
+                from scripts.learning_batch import due
+                from scripts.learning_observations import import_observations, with_hermes_note
+                source_profile = sha256(str(source['state']).encode()).hexdigest()
+                counts['observations'] = import_observations(db, hermes, completed_session, target,
+                                                            source_profile=source_profile,
+                                                            automatic=automatic,
+                                                            corrections=corrections,
+                                                            imported_sessions=imported_sessions)
+                if not activity_enabled:
+                    checkpoint |= (counts['observations'] > 0 or automatic) and due(db, target['automation'])
+                if activity_enabled:
+                    allowed_turns = {row[0] for row in hermes.execute(
+                        'SELECT turn FROM hermes_activity_turns WHERE session=?', (completed_session,))}
+                    from scripts.learning_after_turn import enqueue_observations
+                    imported_rows = db.execute("SELECT * FROM observations WHERE id>? AND harness='hermes' "
+                                               "AND session=? ORDER BY id",
+                                               (new_observation_start, completed_session)).fetchall()
+                    from scripts.learning_automation import options
+
+                    triggers = options(target['automation'], 'after_turn')
+                    eligible = [with_hermes_note(db, r) for r in imported_rows
+                                if triggers['on_correction'] or r['kind'] != 'correction']
+                    queued = (enqueue_observations(db, eligible, allowed_hermes_turns=allowed_turns)
+                              if triggers['enabled'] else [])
+                    if queued:
+                        from scripts.learning_after_turn import budget_available
+                        checkpoint |= budget_available(db)
+                if (automatic and source['automation'].get('reflect') is True
+                        and target['automation'].get('reflect') is True):
+                    from scripts.learning_after_turn import budget_available
+                    from scripts import learning_experience
+
+                    if counts['observations']:
+                        learning_experience.enqueue(db, target, after_id=new_observation_start)
+                    if learning_experience.pending(db):
+                        checkpoint |= budget_available(db)
             if counts['imported'] and not activity_enabled:
                 checkpoint |= queue(db, 'hermes-import:' + imported.hexdigest())
 
@@ -2806,7 +2829,7 @@ def _published_comparison(config, state, record):
     return publication_comparison(state, record)
 
 
-def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
+def staged_candidates(state, *, limit=20, assessment=None, recheck=None, publication_times=False):
     root = state / 'candidates'
     if not root.is_dir() or root.is_symlink():
         return []
@@ -2846,6 +2869,14 @@ def staged_candidates(state, *, limit=20, assessment=None, recheck=None):
                                        ('trusted_pass', 'reason', 'workspace')}
             if assessment and (comparison := _published_comparison(assessment, state, record)):
                 details['publication_comparison'] = comparison
+            if (assessment or publication_times) and (record.get('publication') is not None
+                                                       or record.get('promotion') is not None):
+                from scripts.learning_publications import publication_window_ms
+
+                details['publication_ms'] = publication_window_ms(record)
+                if publication_times and record.get('periodic_problem') and isinstance(record.get('publication'), dict):
+                    details['periodic_problem'] = record['periodic_problem']
+                    details['publication_origin'] = record['publication'].get('origin')
             records.append(details)
         except (OSError, TypeError, ValueError):
             continue
@@ -3543,6 +3574,7 @@ def main(argv=None):
                     summary['current_assessment'] = current_assessment(db, config, candidates=records)
                     for record in records:
                         record.pop('publication_comparison', None)
+                        record.pop('publication_ms', None)
                 if config.get('activity_v1') is not None:
                     summary['activity'] = activity_status(db)
                 if config['scope'] == 'project':

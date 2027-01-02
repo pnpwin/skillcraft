@@ -528,6 +528,13 @@ completed turns when both scopes select the same skill source and the recorded
 version matches the current skill. New evidence queues a check under the existing evaluation
 and promotion requirements.
 
+Two enrolled profiles can use the same native message IDs. The shared
+journal compares the retained correction, skill version and case before
+counting a duplicate. For a version-bound reply at the 700-character
+preview limit, import waits for the matching session receipt. Repeat sync
+or import after the receipt becomes available. The approved text is checked
+against protected examples before it can teach a lesson.
+
 To recover feedback from one older local chat, select its session ID in the
 same Hermes profile and run:
 
@@ -984,13 +991,20 @@ Use `work "$PWD" --periodic-review-now` to request a review immediately without
 moving that deadline. Configure and approve the policy as described in the
 [configuration reference](configuration.md#periodic-review).
 
-The worker records the review ID before selecting skills. During automatic
-planning it rechecks the grant between sources, before journal reads and
-after waiting for SQLite. If approval changes or cannot be read, the review
-stays open with its original deadline. Restoring approval lets the next
-eligible wake resume that ID. It rebuilds an unfinished selection or reuses
-the saved list and skips finished items. A completed rollback is recorded
-before updating the journal so resuming does not repeat the change.
+The worker records the review ID before selecting skills. It visits new
+targets first, then the least recently visited ones. When visit history and
+review priorities tie, it audits dated publications oldest first, followed
+by undated work. The target path breaks remaining ties.
+
+During automatic planning it rechecks the grant between sources, before
+journal reads and after waiting for SQLite. If approval changes or cannot
+be read, the review stays open with its original deadline. Restoring
+approval lets the next eligible wake resume that ID. It rebuilds an
+unfinished selection or reuses the saved list and skips finished items.
+A protected automatic rollback saves a receipt with the candidate before
+the worker records it in the report and journal. If the worker stops between
+these writes, it can finish the same review without another comparison,
+publication or rollback. A committed result needs only the final report.
 The preceding Learning result is kept.
 A forced review reports a planning approval error directly.
 
@@ -1010,8 +1024,12 @@ the approved inputs change, or a selection from an older release has no
 digest, the worker closes the review as `stale_inputs` and keeps completed
 items and their results. The next scheduled or forced review selects pending
 work under a new ID. Editing a dataset does not approve it.
-If a rollback already finished on disk, the worker completes its journal
-entry without repeating the change. For an automatic revision interrupted
+If a rollback already finished on disk, the worker can complete its journal
+entry under the original review ID. When the report still says `audited`, it
+checks the candidate receipt, publication, predecessor, directory identity,
+permissions and owner pin. A manual restore or a legacy candidate without
+that receipt cannot establish which review performed the rollback.
+For an automatic revision interrupted
 before catalog confirmation, a stale selection cannot finish publication.
 The worker restores the exact predecessor only if the grant, original
 directory identity and both snapshots still match and the owner has not
@@ -1052,6 +1070,21 @@ Ordinary Reflect checks continue without A/B.
 Inspect the review HTML report under
 `state/periodic-reviews/<id>/report.html` and the per-harness quality HTML/JSON
 reports for outcomes and incomplete checks.
+The [problem overview](continuous-outcomes.md#following-a-repair) in that
+report links the original version to its job, decision, published repair
+and subsequent checks. Inspect the waiting list for unmet requirements.
+
+When an evidence review also handles a confirmed problem,
+`reflect_queue.eligible` counts eligible feedback observations. The delivery
+counters count distinct active jobs after grouping the evidence.
+Two new corrections combined into one job count as one
+`enqueued` and zero `duplicates`. A suspended job that resumes counts as
+enqueued. A job that was already pending at the start of the review counts
+once as a duplicate. The review keeps the selected repairs' initial queue IDs
+and states in its local cohort so a restart uses the same starting point.
+An ordinary delivery can proceed while a repair waits for
+evidence. In that case `repair_status` and `reason` describe the repair
+separately from the overall queue status.
 
 ### Learning when to select a skill
 
@@ -1104,8 +1137,22 @@ shared or omitted group.
 
 When resuming a pending write, SkillCraft verifies the saved review against
 the same policy and snapshots. A valid older review without a text-only
-marker gets a fresh text-only review before the swap. Recovery of a swap
-that already happened verifies its existing evidence.
+marker gets a fresh text-only review before the swap.
+
+If a wake ends after the description was installed, the same periodic review
+checks the candidate, approved inputs, saved results and installed revision.
+It finishes the catalog check without repeating selection, optimization,
+quality evaluation or installation. A saved catalog confirmation must
+match the installed path and version for each approved catalog client.
+If the check ended before its result was saved, the worker checks the
+catalog again. A saved confirmation needs no OpenCode runner. If that
+runner is unavailable, an outstanding OpenCode catalog check waits.
+A failed check restores the original revision when the usual
+ownership checks allow it. Owner edits, pins and manual adoption prevent
+automatic recovery. A finished publication can still need its report entry.
+With `include_existing: false`, only a published skill can start selection.
+The installed revision from that same review can finish confirmation after
+the previous version ceases to be active.
 
 The periodic report includes per-arm counts and resource usage. Publishing
 requires current write approval, an independent text-only review of the diff and native

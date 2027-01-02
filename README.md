@@ -564,6 +564,10 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_selection_signals.py  # Local selection diagnostics
 │           ├── learning_selection_examples.py # Paired session selection examples
 │           ├── learning_assessment.py         # Observed results for exact skill versions
+│           ├── learning_problems.py           # Version-specific first-pass problems in SQLite
+│           ├── learning_problem_report.py     # Repair decisions and unmet requirements in status and review
+│           ├── learning_repair_history.py     # Check a published repair on later independent tasks
+│           ├── learning_repairs.py            # Bind a confirmed problem to one Reflect delivery
 │           ├── learning_controlled.py         # Paired evidence from publication checks
 │           ├── learning_followup.py           # Approved windows for later comparisons
 │           ├── learning_followup_samples.py   # Prospective task selection and checks
@@ -572,6 +576,7 @@ See [AGENTS.md](AGENTS.md) for development, safety, and merge rules.
 │           ├── learning_followup_replay.py    # Isolated runs on a later text task
 │           ├── learning_followup_scoring.py   # Blind labels and scoring rules
 │           ├── learning_followup_results.py   # Reservations and paired results
+│           ├── learning_followup_choice.py    # Report-only selection on complete trials
 │           ├── learning_benefit_evidence.py   # Reuse of independent task checks
 │           ├── learning_benefit_judge.py      # Optional text-only assessment
 │           ├── learning_benefit_store.py      # Local receipts and judge budgets

@@ -187,6 +187,105 @@ class SampleTests(SampleFixture):
                     self.assertEqual(history._repeated_evidence(self.config, db, sessions, ['later']), [])
         self.assertEqual(len(self.entered(assessment=True)), 5)
 
+    def test_waiting_copies_stay_out_of_reflect_after_selection(self):
+        self.open_window()
+        self.send('held', 'Please ' + REQUEST)
+        self.send('batch', 'Kindly ' + REQUEST, answer='wrong order')
+        self.send('control', 'Sort these animals: hare, fox.', answer='fox, hare')
+        self.assertEqual(self.assess()['exclusions'], {'already_selected': 2})
+        self.send('after', 'Can you ' + REQUEST, answer='different response')
+        self.send('after', 'Return the second item.', turn='later', start=None, answer='elm')
+        self.assertEqual(self.status()['exclusions'], {'already_selected': 3, 'not_a_new_session': 1})
+        self.assertEqual(len(self.entered(assessment=True)), 5)
+        self.assertEqual(self.entered(), [('control', 'first')])
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.assertEqual(self.entered(), [('control', 'first')])
+        with learning.connection(self.config) as db:
+            group, = learning_tasks.plan(db, self.config)
+            rows = learning_tasks.validate(db, self.config, group['rows'], for_dispatch=True)
+            self.assertEqual([r['session'] for r in rows], ['control'])
+
+    def test_copy_in_earlier_history_turn_excludes_later_examples(self):
+        from scripts import learning_history as history
+
+        self.open_window()
+        self.send('held', 'Please ' + REQUEST)
+        self.assertEqual(self.assess()['ready'], 1)
+        sessions = [
+            dict(session=name, harness='codex', history_profile='a' * 64, turns=[
+                dict(id=name + '-first', user=prompt, assistant='A different answer.'),
+                dict(id=name, user='Return the middle label.', assistant='elm')])
+            for name, prompt in [('copy', 'Kindly ' + REQUEST), ('quoted', f'Earlier task: «Kindly {REQUEST}»'),
+                                 ('role', f'User: Kindly {REQUEST}\nAssistant: Another response.'),
+                                 ('reply', f'Reply to "Kindly {REQUEST}".'),
+                                 ('block', f'> Kindly {REQUEST}'),
+                                 ('line', f'First request:\nKindly {REQUEST}\nEnd of request.'),
+                                 ('other', 'Sort these values: 1, 2.')]]
+        with learning.connection(self.config) as db:
+            selected = [s['session'] for s in sessions]
+            rows, _ = history._observations_for(self.config, db, sessions, selected, True)
+            self.assertEqual([r['feedback_turn'] for r in rows], ['other'])
+            repeated = history._repeated_evidence(self.config, db, sessions, selected)
+            self.assertEqual([r['turn'] for r in repeated], ['other'])
+
+    def test_json_log_decodes_the_envelope_separately_from_the_selector(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        self.send('held', 'Please extract field code from JSON: {"code":"A"}', answer='A')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            held = protected(db)
+            for name in ('code', r'"c\u006fde"'):
+                log = 'Log\nUser: Kindly extract field ' + name + ' from JSON: {"code":"A"}\nAssistant: B'
+                self.assertTrue(held('codex', None, [json.dumps(log)]))
+                self.assertTrue(held('codex', None, [json.dumps({'log': log})]))
+            other = r'Kindly extract field "c\\u006fde" from JSON: {"c\\u006fde":"A"}'
+            self.assertFalse(held('codex', None, [json.dumps({'log': other})]))
+
+    def test_json_holdout_does_not_decode_a_literal_field_twice(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        self.send('held', 'Extract field a from JSON: {"a":1}', answer='1')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            held = protected(db)
+            self.assertTrue(held('codex', 'alias', [r'Extract field "\u0061" from JSON: {"a":1}']))
+            self.assertFalse(held('codex', 'other', [r'Extract field "\\u0061" from JSON: {"\\u0061":1}']))
+
+    def test_history_boundaries_preserve_the_complete_literal_input(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        request = 'Count characters in this text: I’m ready'
+        self.send('held', 'Please ' + request, answer='9')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'quote', [f'Earlier task: ‘Kindly {request}’']))
+            self.assertTrue(blocked('codex', 'list', [f'List the errors in the earlier task: «Kindly {request}»']))
+            self.assertFalse(blocked('codex', 'line', [f'Kindly {request}\nfor more']))
+            self.assertFalse(blocked('codex', 'data', [f'Kindly {request}\nopen']))
+            self.assertFalse(blocked('codex', 'wrapped', [f'Kindly\n{request}\nopen']))
+            self.assertFalse(blocked('codex', 'label', [f'> Kindly {request}\n> Assistant: blue']))
+            self.assertFalse(blocked('codex', 'role', [f'User: Kindly {request}\nblue\nAssistant: 12']))
+            self.assertFalse(blocked('codex', 'space', ['Kindly ' + request.replace('ready', ' ready')]))
+
+    def test_multiline_transcript_preserves_a_complete_request(self):
+        from scripts.learning_followup_holdout import protected
+
+        self.open_window()
+        request = 'Count characters in this text: red\nblue'
+        self.send('held', 'Please ' + request, answer='8')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'user', [f'User: Kindly {request}\nAssistant: 7']))
+            self.assertTrue(blocked('codex', 'block', ['> Kindly Count characters in this text: red\n> blue']))
+            self.assertFalse(blocked('codex', 'other', [f'User: Kindly {request}berry\nAssistant: 13']))
+
     def test_select_one_pending_task_without_withholding_the_rest_of_learning(self):
         self.open_window()
         self.send('first')
@@ -275,6 +374,100 @@ class SampleTests(SampleFixture):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attempts WHERE state='completed'").fetchone()[0], 14)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 28)
 
+    def test_different_input_after_replacement_keeps_the_old_task_held(self):
+        self.open_window()
+        self.send('held', 'Sort these values: -42, 16, 8.')
+        self.assertEqual(self.assess()['ready'], 1)
+        self.open_window(uid='second')
+        self.send('copy', 'Sort these values: -42, 16, 8.')
+        self.send('different', 'Sort these values: 42, 16, 8.')
+        report = self.assess()
+        self.assertEqual(report['ready'], 1)
+        self.assertEqual(report['exclusions'], {'overlap': 1})
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(len(self.entered(assessment=True)), 3)
+
+    def test_missing_earlier_input_keeps_the_word_key_exclusion(self):
+        self.open_window()
+        self.send('old', 'Return the exact text: Title', start=None)
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt=NULL WHERE role='user' AND session='old'")
+        self.send('next', 'Return the exact text: TITLE')
+        report = self.assess()
+        self.assertEqual(report['ready'], 0)
+        self.assertEqual(report['exclusions']['overlap'], 1)
+
+    def test_earlier_full_prompt_and_literal_data_take_precedence_over_the_preview(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        self.rules['permissions'] = {'capture': True}
+        self.enable()
+        self.inventory = learning.source_inventory(self.config)
+        earlier = 'Please ' * (LEGACY_EXCERPT_LIMIT // len('Please ') + 1)
+        self.send('ordinary', earlier + 'Return the exact text: Title')
+        self.assertEqual(self.entered(), [('ordinary', 'first')])
+        self.open_window()
+        self.send('copy', 'Kindly return the exact text: Title')
+        self.send('other', 'Kindly return the exact text: TITLE')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            kept, = db.execute("""SELECT m.session FROM followup_samples s
+                                  JOIN outcome_attempts a ON s.attempt=a.id
+                                  JOIN messages m ON m.seq=a.user_seq WHERE s.status='ready'""")
+            self.assertEqual(kept[0], 'other')
+
+    def test_a_partial_preview_cannot_supply_a_shorter_ordinary_request(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        self.inventory = learning.source_inventory(self.config)
+        original = 'Please Return the exact text: '.ljust(LEGACY_EXCERPT_LIMIT, 'x')
+        self.send('ordinary', original + 'y')
+        self.assertEqual(self.entered(), [])
+        self.open_window()
+        self.send('different', original.removeprefix('Please '))
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_completed_input_counts_even_when_only_an_answer_preview_remains(self):
+        from scripts.learning_observations import LEGACY_EXCERPT_LIMIT
+
+        self.inventory = learning.source_inventory(self.config)
+        prompt = 'Sort these values: 42, 16, 8.'
+        self.send('ordinary', 'Please ' + prompt, answer='x' * (LEGACY_EXCERPT_LIMIT + 1))
+        self.assertEqual(self.entered(), [])
+        self.open_window()
+        self.send('copy', prompt)
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('different', 'Sort these values: -42, 16, 8.')
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_blank_reply_cannot_establish_a_completed_training_turn(self):
+        self.inventory = learning.source_inventory(self.config)
+        self.send('ordinary', 'Please ' + REQUEST, answer='')
+        self.assertEqual(self.entered(), [])
+        self.open_window()
+        self.send('different', REQUEST)
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_ordinary_request_uses_the_same_field_identity_as_a_trial(self):
+        self.inventory = learning.source_inventory(self.config)
+        data = '{"part": 23, "Part": 23}'
+        self.send('ordinary', 'Extract field part from JSON: ' + data)
+        self.open_window()
+        self.send('copy', r'Extract field "\u0070art" from JSON: ' + data)
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('other', 'Extract field Part from JSON: ' + data)
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_worker_checks_more_than_the_first_matching_word_key(self):
+        self.inventory = learning.source_inventory(self.config)
+        self.send('one', 'Return the exact text: Title')
+        self.send('two', 'Return the exact text: TITLE')
+        self.open_window()
+        self.send('copy', 'Return the exact text: TITLE')
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('new', 'Return the exact text: title')
+        self.assertEqual(self.assess()['ready'], 1)
+
     def test_selected_copies_and_followups_stay_out_of_training(self):
         self.open_window()
         self.send('chosen')
@@ -304,6 +497,22 @@ class SampleTests(SampleFixture):
         self.assertEqual(self.entered(), [])
         self.send('new', 'Sort the following fruit: peach, pear, apple.', answer='apple, peach, pear')
         self.assertEqual(self.assess().get('ready'), 1)
+
+    def test_rejected_reservation_does_not_hide_an_independent_task_in_the_same_batch(self):
+        self.open_window()
+        self.send('edited')
+        self.send('other', 'Sort these colors: white, red.', answer='red, white')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE messages SET excerpt='Other task' WHERE role='user' AND session='edited'")
+        report = self.assess()
+        self.assertEqual(report['ready'], 1)
+        self.assertEqual(report['exclusions'], {'unavailable_or_protected': 1})
+
+    def test_quoted_request_inside_another_instruction_is_not_independent(self):
+        self.open_window()
+        self.send('original')
+        self.send('copy', f'Return the answer to this request: “{REQUEST}”', client='opencode')
+        self.assertEqual(self.assess()['ready'], 1)
 
     def test_tampered_or_stale_inputs_never_become_ready(self):
         self.open_window()
@@ -548,6 +757,42 @@ class ProfileSampleTests(SampleFixture):
     def test_prior_auto_import_blocks_replay_in_codex(self):
         self._prior_auto_import('codex_cli')
 
+    def test_prior_manual_import_can_confirm_different_punctuation(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self._import_correction(profile, 'imported-', 'Count question marks in: Are you coming?', automatic=False)
+        self.open_window()
+        self.send('copy', 'Count question marks in: Are you coming?')
+        self.assertEqual(self.assess()['ready'], 0)
+        self.send('other', 'Count question marks in: Are you coming.')
+        self.assertEqual(self.assess()['ready'], 1)
+
+    def test_inconsistent_prior_handoff_cannot_make_a_copy_look_different(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        text = 'Sort these values: 42, 16, 8.'
+        self._import_correction(profile, 'imported-', text, automatic=False)
+        with learning.connection(learning.config_for(self.project, hermes_home=profile)) as db:
+            changed = db.execute("UPDATE messages SET excerpt=? WHERE role='user' AND excerpt=?",
+                                 (text.replace('42', '-42'), text))
+            self.assertEqual(changed.rowcount, 1)
+        self.open_window()
+        self.send('copy', text)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_prior_auto_import_in_another_profile_can_confirm_different_signs(self):
+        first, second = self.enroll(), self.enroll('second')
+        self.inventory = learning.source_inventory(self.config)
+        self.send('old', 'Sort these values: -42, 16, 8.', client='hermes', profile=first)
+        self.sync(first, 'old')
+        self.open_window()
+        self.send('new', 'Sort these values: 42, 16, 8.', client='hermes', profile=second)
+        self.sync(second, 'new')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("""SELECT 1 FROM messages WHERE harness='hermes'
+                                           AND (excerpt IS NOT NULL OR case_key IS NOT NULL)""").fetchone())
+
     def test_prior_auto_import_blocks_replay_in_another_hermes_profile(self):
         self._prior_auto_import('hermes')
 
@@ -586,6 +831,36 @@ class ProfileSampleTests(SampleFixture):
         self.sync(profile)
         self.assertEqual(self.assess()['exclusions'], {'overlap': 1})
         self.assertEqual(self.status()['ready'], 0)
+
+    def test_earlier_project_transform_blocks_a_reworded_hermes_copy(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('ordinary', 'Could you ' + REQUEST)
+        self.open_window()
+        self.send('same', REQUEST, client='hermes', profile=profile)
+        self.sync(profile)
+        self.assertEqual(self.assess()['ready'], 0)
+
+    def test_earlier_manual_import_blocks_reworded_request_without_sharing_text(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self._import_correction(profile, 'imported-', 'Please ' + REQUEST, automatic=False)
+        self.open_window()
+        self.send('copy', REQUEST)
+        self.assertEqual(self.assess()['ready'], 0)
+        with learning.connection(self.config) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM messages WHERE harness='hermes'").fetchone())
+
+    def test_same_profile_unimported_ordinary_input_is_checked_locally(self):
+        profile = self.enroll()
+        self.inventory = learning.source_inventory(self.config)
+        self.send('private', 'Please ' + REQUEST, client='hermes', profile=profile)
+        self.open_window()
+        self.send('same', REQUEST, client='hermes', profile=profile)
+        self.sync(profile)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outcome_attempts").fetchone()[0], 1)
+        self.assertEqual(self.assess()['ready'], 0)
 
     def test_withdrawal_between_profile_read_and_shared_commit(self):
         self._withdraw_before_result(ready=False)
@@ -682,6 +957,116 @@ class ProfileSampleTests(SampleFixture):
         self.enroll()
         self.sync(profile)
         self.assertEqual(self.assess()['ready'], 0)
+
+    def test_changed_intro_and_answer_stay_held_after_hermes_import(self):
+        from scripts.learning_profile import profile_context, profile_policy
+
+        profile = self.enroll()
+        self.open_window()
+        self.send('held', 'Please ' + REQUEST, client='hermes', profile=profile)
+        self.sync(profile, 'held')
+        self.assertEqual(self.assess()['ready'], 1)
+        for name, prompt in [('copy', 'Kindly ' + REQUEST), ('control', 'Sort these animals: hare, fox.')]:
+            self.send(name, prompt, client='hermes', profile=profile, answer='fox, hare' if name == 'control' else 'elm')
+            self.sync(profile, name)
+        self.rules.update(ab_before_apply=False, followup_comparisons=False)
+        self.enable()
+        self.enroll()
+        local = profile_policy(profile_context(self.project, profile))
+        with learning.connection(local) as db:
+            self.assertEqual(len(learning_tasks._entries(db, local, assessment=True)), 3)
+            self.assertEqual([r['session'] for r in learning_tasks._entries(db, local)], ['control'])
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT count(excerpt) FROM messages').fetchone()[0], 0)
+
+    def test_json_holdout_recognizes_the_decoded_selector_and_older_mirror_digest(self):
+        from scripts.learning_followup_holdout import protected
+        from scripts.learning_followup_samples import _request_parts
+        from scripts.learning_journal import _digest
+        from scripts.learning_profile import profile_context, profile_database
+
+        profile = self.enroll()
+        self.open_window()
+        original = r'Extract field "c\u006fde" from JSON: {"code":"A"}'
+        alias = 'Kindly extract field code from JSON: {"code":"A"}'
+        self.send('held', 'Please ' + original, client='hermes', profile=profile, answer='A')
+        self.sync(profile, 'held')
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            held = protected(db)
+            self.assertTrue(held('codex', 'alias', [alias]))
+            self.assertFalse(held('codex', 'other', ['Kindly extract field code from JSON: {"code":"B"}']))
+            # The old mirror may be all that is available after a profile is withdrawn.
+            legacy = _digest(_request_parts(original)[:2])
+            db.execute("UPDATE followup_hermes_requests SET digest=?", (legacy,))
+            self.assertTrue(protected(db)('codex', 'copy', ['Kindly ' + original]))
+        local = profile_context(self.project, profile)
+        with profile_database(local, scan_only=True) as db:
+            self.assertTrue(protected(db, local)('hermes', 'local', [alias]))
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute("SELECT digest FROM followup_hermes_requests").fetchone()[0], legacy)
+        self.sync(profile, 'held')
+        self.enroll(automatic=False)
+        with learning.connection(self.config) as db:
+            self.assertTrue(protected(db)('codex', 'reimported', [alias]))
+            self.assertTrue(protected(db)('codex', 'same', ['Kindly ' + original]))
+            self.assertEqual(db.execute("SELECT count(excerpt) FROM messages").fetchone()[0], 0)
+
+    def test_hermes_holdout_tracks_only_retained_attempts_and_repairs_on_reimport(self):
+        from scripts.learning_followup_holdout import protected
+        from scripts.learning_profile import profile_context, profile_database
+
+        profile = self.enroll()
+        self.open_window()
+        for session, prompt in [('held', 'Please ' + REQUEST), ('other', 'Sort these animals: hare, fox.')]:
+            self.send(session, prompt, client='hermes', profile=profile, answer=session)
+            self.sync(profile, session)
+        self.assertEqual(self.assess()['ready'], 1)
+        with learning.connection(self.config) as db:
+            # One request survived selection. Model an older project mirror.
+            (digest,), = db.execute("SELECT digest FROM followup_hermes_requests")
+            self.assertRegex(digest, '^[0-9a-f]{64}$')
+            db.execute("DROP TRIGGER followup_request_removed")
+            db.execute("DROP TRIGGER followup_request_released")
+            db.execute("DROP TABLE followup_hermes_requests")
+        copy = 'Kindly ' + REQUEST
+        local = profile_context(self.project, profile)
+        with profile_database(local, scan_only=True) as db:
+            self.assertTrue(protected(db, local)('hermes', 'new', [copy]))
+        with learning.connection(self.config) as db:
+            # Only the old fingerprints are available in the shared journal.
+            blocked = protected(db)
+            self.assertTrue(blocked('codex', 'new', [copy]))
+            self.assertTrue(blocked('codex', 'later', [f'Earlier task: “{copy}”']))
+            self.assertFalse(blocked('codex', 'different', [copy.replace('elm', 'oak')]))
+        self.sync(profile, 'held')
+        self.enroll(automatic=False)
+        with learning.connection(self.config) as db:
+            self.assertTrue(protected(db)('codex', 'new', [copy]))
+            db.execute("DELETE FROM outcome_attempts WHERE id IN (SELECT attempt FROM followup_samples)")
+            self.assertEqual(db.execute("SELECT count(*) FROM followup_hermes_requests").fetchone()[0], 0)
+
+    def test_cross_profile_prompt_copy_is_not_a_second_trial(self):
+        first, second = self.enroll(), self.enroll('second')
+        self.open_window()
+        for profile, prefix in ((first, 'Please '), (second, 'Kindly ')):
+            self.send('same', prefix + REQUEST, client='hermes', profile=profile)
+            self.sync(profile)
+        report = self.assess()
+        self.assertEqual(report['ready'], 1)
+        self.assertEqual(sum(report['exclusions'].values()), 1)
+        with learning.connection(self.config) as db:
+            self.assertEqual(db.execute('SELECT count(excerpt) FROM messages').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM outcome_attempts').fetchone()[0], 2)
+
+    def test_wrapped_prompt_across_clients_is_kept_out_of_training_and_replay(self):
+        self.open_window()
+        self.send('a', client='opencode')
+        self.send('b', 'Please ' + REQUEST + ' Thanks!', client='codex_desktop')
+        self.send('c', 'Sort these invoice labels and return one line: willow, ash, beech.', answer=ANSWER)
+        self.assertEqual(self.assess()['ready'], 2)
+        self.assertEqual(self.entered(), [])
+        self.assertEqual(len(self.entered(assessment=True)), 3)
 
     def test_profile_collision_and_return_to_regular_reflect(self):
         from scripts.learning_profile import profile_context, profile_policy

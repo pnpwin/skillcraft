@@ -263,7 +263,39 @@ def _authorized_inventory(root: Path, inventory: dict[str, list[str]]) -> dict[s
     return authorized
 
 
-def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
+def _automatic_publication(item, state, path, live_hash, *, current=None):
+    """Distinguish a verified automatic exchange from manual or incomplete provenance."""
+    from scripts.learning_promotion import _matches_tree, directory_identity
+    from scripts.learning_publications import has_automatic_origin, publication_window_ms
+
+    event = item.get('publication') or {}
+    catalog = item.get('catalog') or {}
+    version = item.get('candidate_hash')
+    if (not has_automatic_origin(item)
+            or not isinstance(catalog, dict) or catalog.get('verified') is not True
+            or catalog.get('target_path') != path or catalog.get('loaded_path') != path
+            or catalog.get('loaded_hash') != version):
+        return None, False
+    window = publication_window_ms(item)
+    if not window or window[1] is None:
+        return None, False
+    snapshot = event.get('after_path')
+    matches = False
+    if live_hash == version and isinstance(snapshot, str) and Path(snapshot).is_absolute():
+        # A rename retains the installed directory, a copy does not. Older
+        # publications still supply the timeline after a legitimate revision.
+        live = Path(path) if current is None else current
+        try:
+            snapshots = _inside_no_links(_root(state), Path('publications') / 'snapshots')
+            saved = _inside_no_links(snapshots, Path(snapshot))
+            matches = (directory_identity(live) == item['promotion']['directory_identity']
+                       and saved.is_dir() and _matches_tree(saved, version, item.get('candidate_modes')))
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return window[1], matches
+
+
+def _candidate_provenance(root: Path, state_dir: Path | None, *, moved=None) -> list[dict]:
     if state_dir is None:
         try:
             from scripts import learning
@@ -302,15 +334,23 @@ def _candidate_provenance(root: Path, state_dir: Path | None) -> list[dict]:
             continue
         if target_path != source_path or package.name != item.get("name"):
             continue
+        # A prepared archive keeps its original publication identity. Only
+        # the location to verify its current bytes changes during the move.
+        if moved is not None and package != moved[0]:
+            continue
+        current = moved[1] if moved is not None else package
         expected_hash = item.get("candidate_hash")
         publication = item.get("publication") if isinstance(item.get("publication"), dict) else {}
         catalog = item.get("catalog") if isinstance(item.get("catalog"), dict) else {}
         try:
             from scripts.utils import tree_hash
-            current_hash = tree_hash(package) if package.is_dir() and not package.is_symlink() else None
+            current_hash = tree_hash(current) if current.is_dir() and not current.is_symlink() else None
         except (OSError, ValueError, RuntimeError):
             current_hash = None
+        confirmed_ms, snapshot_ok = _automatic_publication(
+            item, Path(state_dir), str(package), current_hash, current=current)
         records.append({"candidate_id": child.name, "name": item["name"], "kind": item.get("kind"),
+                        "automatic_confirmed_ms": confirmed_ms, "snapshot_verified": snapshot_ok,
                         "status": item.get("status"), "source": package.relative_to(root).as_posix(),
                         "applied": item.get("status") in APPLIED,
                         "created": bool(item.get("promotion", {}).get("created")),
@@ -548,7 +588,7 @@ def _package_hash(path: Path) -> str:
 def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = None,
             expected: tuple[str, str] | None = None, reason: str | None = None,
             replacement: tuple[str, str] | None = None, replacement_modes: str | None = None,
-            verification: dict | None = None, guard=None) -> dict:
+            verification: dict | None = None, guard=None, verify_replacement=None) -> dict:
     root = _root(root)
     inventory = _authorized_inventory(root, _local_inventory(root))
     if source not in inventory.get(skill, []):
@@ -617,9 +657,16 @@ def archive(*, root: Path, skill: str, source: str, state_dir: Path | None = Non
         try:
             if replacement is not None:
                 check_destination()
+                if verify_replacement is not None:
+                    entry["verification"]["catalog"] = verify_replacement()
+                    if _candidate_provenance(root, state_dir, moved=(package, target)) != owned:
+                        raise ValueError("curator_archive_publication_changed")
+                    if _protected_from_archive(_archive_protection_policy(root), skill):
+                        raise ValueError("curator_protected_from_archive")
+                    check_destination()
             if (_package_hash(target), tree_modes(target)) != expected:
                 raise ValueError("curator_archive_version_changed")
-        except (OSError, ValueError):
+        except Exception:
             # Leave the prepared record if another writer has recreated the original path.
             _rename_noreplace(target, package)
             data["archives"].pop(archive_id, None)

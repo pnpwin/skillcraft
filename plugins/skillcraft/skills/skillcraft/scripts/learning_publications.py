@@ -136,8 +136,37 @@ def record_publication(state_dir: Path, record: dict, *, origin: str) -> dict:
     existing = record.get("publication")
     if isinstance(existing, dict) and existing.get("event_id") == event_id:
         event["created_at"] = existing.get("created_at") or event["created_at"]
+        if "confirmed_at" in existing:
+            event["confirmed_at"] = existing["confirmed_at"]
+    else:
+        # The intent precedes the directory exchange. Only now have we
+        # observed the installed tree and saved its snapshot.
+        event["confirmed_at"] = time.time()
     record["publication"] = event
     return event
+
+
+def lesson_origin(*, basic: bool) -> str:
+    """Keep the original labels shared by Reflect and publication history."""
+    return "early" if basic else "strict"
+
+
+def has_automatic_origin(record: dict) -> bool:
+    """Identify an automatic exchange, independently of catalog and snapshot checks."""
+    event = record.get("publication")
+    promotion = record.get("promotion")
+    status = record.get("status")
+    if (not isinstance(event, dict) or not isinstance(promotion, dict)
+            or promotion.get("manual_adoption", False) is not False
+            or status not in ("applied_checked", "applied_verified")):
+        return False
+    # Manual apply can preserve an explicit origin but removes the exchange
+    # identity. A later revision can legitimately replace that directory.
+    identity = promotion.get("directory_identity")
+    return (isinstance(identity, dict)
+            and type(identity.get("device")) is int and type(identity.get("inode")) is int
+            and event.get("origin") in ("scheduled", "periodic", "reflect",
+                                        lesson_origin(basic=status == "applied_checked")))
 
 
 def _catalog_matches(catalog, after):
@@ -147,13 +176,18 @@ def _catalog_matches(catalog, after):
 
 def _confirmed(record, event, candidate_id, targets):
     """Only explicit, finished publications can start a prospective comparison."""
+    target, name = record.get("target_path"), record.get("name")
+    return (isinstance(target, str) and name and targets.get(target) == name
+            and record.get("status") in ("applied_verified", "applied_checked")
+            and _catalog_matches(record.get("catalog"), record.get("candidate_hash"))
+            and _matches_publication(record, event, candidate_id))
+
+
+def _matches_publication(record, event, candidate_id):
     promotion = record.get("promotion")
     target, name = record.get("target_path"), record.get("name")
     after, before = record.get("candidate_hash"), record.get("source_hash")
-    return (isinstance(target, str) and name and targets.get(target) == name
-            and record.get("id") == candidate_id
-            and record.get("status") in ("applied_verified", "applied_checked")
-            and _catalog_matches(record.get("catalog"), after)
+    return (record.get("id") == candidate_id
             and isinstance(event, dict) and event.get("active") is True
             and event.get("name") == name and event.get("event_id") == f"{candidate_id}:{after}"
             and isinstance(promotion, dict) and promotion.get("pending", False) is False
@@ -162,6 +196,39 @@ def _confirmed(record, event, candidate_id, targets):
             and ((record.get("kind") == "new" and before is None and not event.get("before_path"))
                  or (record.get("kind") == "revision" and before and before != after
                      and record.get("source_path") == target)))
+
+
+def publication_window_ms(record):
+    """Bounds of the exchange for observation only. Never authorize a follow-up."""
+    rollback = record.get("rollback")
+    if record.get("status") == "rolled_back" and isinstance(rollback, dict):
+        stamp = rollback.get("timestamp")
+        if (rollback.get("source") == record.get("target_path") == record.get("source_path")
+                and rollback.get("before_hash") == record.get("candidate_hash")
+                and rollback.get("after_hash") == record.get("source_hash")
+                and type(stamp) in (float, int) and 0 < stamp < 2**53):
+            return int(stamp * 1000), None
+        return None
+    event = record.get("publication")
+    catalog = record.get("catalog")
+    if not (_catalog_matches(catalog, record.get("candidate_hash"))
+            or (record.get("status") == "applied_verified"
+                and catalog == {"verified": False, "reason": "native_catalog_probe_unavailable"})):
+        return None
+    if not _matches_publication(record, event, record.get("id")):
+        return None
+    promotion = record["promotion"]
+    stamp = promotion.get("timestamp")
+    if (promotion.get("source") != record.get("target_path")
+            or type(stamp) not in (float, int) or not 0 < stamp < 2**53
+            or stamp != event.get("created_at")):
+        return None
+    if "confirmed_at" not in event:
+        return int(stamp * 1000), None
+    end = event["confirmed_at"]
+    if type(end) not in (float, int) or not stamp <= end < 2**53:
+        return None
+    return int(stamp * 1000), int(end * 1000)
 
 
 def list_pending_publications(state_dir: Path, *, exclude_event_ids: Collection[str] = (),

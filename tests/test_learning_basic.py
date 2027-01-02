@@ -8,11 +8,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from plugins import skillcraft
-from scripts import learning, learning_batch, learning_reflection
+from scripts import learning, learning_batch, learning_curator, learning_reflection
 from scripts.learning_automation import parse_automation
 from scripts.learning_candidates import load_candidate, rollback_candidate
 from scripts.learning_observations import save_completed_turn, save_protected_cases, write_observation
+from scripts.learning_publications import publication_window_ms
 from scripts.learning_worker import work
 from scripts.utils import frontmatter, parse_frontmatter, tree_hash
 
@@ -128,6 +128,14 @@ class BasicPublicationTests(unittest.TestCase):
         installed = Path(result['candidate']['target_path']) / 'SKILL.md'
         self.assertIn('always preserve the owner label for every action.', installed.read_text())
         self.assertTrue(result['candidate']['catalog']['verified'])
+        record, _ = load_candidate(state_dir=config['state'], candidate_id=result['candidate']['id'])
+        event = record['publication']
+        self.assertEqual(publication_window_ms(record),
+                         (int(event['created_at'] * 1000), int(event['confirmed_at'] * 1000)))
+        self.assertEqual(event['origin'], 'early')
+        publication, = learning_curator._candidate_provenance(config['root'], config['state'])
+        self.assertEqual(publication['automatic_confirmed_ms'], int(event['confirmed_at'] * 1000))
+        self.assertTrue(publication['snapshot_verified'])
         self.review_model.assert_called_once()
         self.evaluate.assert_not_called()
         self.test_execution.assert_not_called()

@@ -8,7 +8,9 @@ import time
 from scripts import learning, learning_profile, learning_scheduler_registry
 from scripts.learning_automation import permits
 from scripts.learning_followup import grant
-from scripts.learning_followup_samples import _exists, _reads, _request, _turn, reserve
+from scripts.learning_followup_samples import (
+    _exists, _reads, _request, _request_key, _turn, different_input, prior_turns_sql, reserve,
+)
 from scripts.learning_journal import _digest
 from scripts.learning_journal_hermes import _profile
 from scripts.learning_scheduler import _journal_signature, timer_target
@@ -132,8 +134,9 @@ def _checked_source(db, original, scope, config, stamp):
     return Inspection(original, approved)
 
 
-def independent_of_mirrors(db, config, sample):
+def independent_of_mirrors(db, config, sample, prompt):
     """Include evidence-only imports. A missing sequence cannot establish that work was later."""
+    request_key = _request_key(prompt)
     # A later auto-import can add message sequences to an earlier manual
     # receipt. Treat earlier insertions as a reason to check for duplicates
     # as well. Never persist a rowid or use it to authorize a comparison.
@@ -157,16 +160,55 @@ def independent_of_mirrors(db, config, sample):
                 return False
             # A restored journal can keep its identity while losing recent
             # attempts. Compare only the imported receipts and require all of them.
-            found, repeated = source.execute("""
-                SELECT count(*),max(u.case_key=?) FROM outcome_attempts a
-                JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+            found = 0
+            for key, original_text, earlier in source.execute(f"""
+                SELECT t.case_key,t.original,t.request FROM outcome_attempts a
+                JOIN ({prior_turns_sql(source)}) t USING(user_seq,answer_seq)
                 WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'
-                  AND u.harness='hermes' AND v.harness=u.harness AND u.role='user' AND v.role='assistant'
-                  AND u.session=v.session AND u.turn=v.turn""", (sample['prompt_key'], json.dumps(attempts))).fetchone()
-            if found != len(attempts) or repeated:
+                  AND t.harness='hermes'""", (json.dumps(attempts),)):
+                if key == sample['prompt_key'] and not different_input(prompt, original_text, key):
+                    return False
+                if earlier and _request_key(earlier) == request_key:
+                    return False
+                found += 1
+            if found != len(attempts):
                 return False
             source.check()
     return True
+
+
+def mirrored_prompts(db, config, records, checks, collisions):
+    """Read only the selected inputs in each still-approved profile. Never fill shared stubs."""
+    profiles = defaultdict(dict)
+    for row in records:
+        if row['harness'] == 'hermes':
+            profiles[row['profile_id'], row['owner'], row['profile_stamp']][row['attempt']] = row
+    prompts = {}
+    for (profile, owner, stamp), attempts in profiles.items():
+        scope = _scope(config, owner)
+        if not stamp or _stamp(scope, config) != stamp:
+            return {}
+        with learning_profile.profile_database(scope, scan_only=True) as original:
+            source = _checked_source(db, original, scope, config, stamp)
+            original.execute('BEGIN')
+            if _profile(source) != profile:
+                return {}
+            for attempt, prompt, answer, case_key, confirmed in source.execute("""
+                    SELECT a.id,u.excerpt,v.excerpt,u.case_key,u.excerpt=o.prompt AND v.excerpt=o.answer
+                    FROM outcome_attempts a
+                    JOIN messages u ON u.seq=a.user_seq JOIN messages v ON v.seq=a.answer_seq
+                    LEFT JOIN observed_turns o ON o.harness=u.harness AND o.session=u.session AND o.turn=u.turn
+                    WHERE a.id IN (SELECT value FROM json_each(?)) AND a.origin='live' AND a.state='completed'
+                      AND u.harness='hermes' AND v.harness=u.harness AND u.role='user' AND v.role='assistant'
+                      AND u.session=v.session AND u.turn=v.turn""", (json.dumps(list(attempts)),)):
+                row = attempts[attempt]
+                if row['prompt_key'] in collisions and (not confirmed or case_key != row['prompt_key']):
+                    return {}
+                if prompt and answer and _digest(prompt, answer) == row['dialogue_hash']:
+                    prompts[attempt] = prompt
+            source.check()
+            checks.append(source.check)
+    return prompts
 
 
 def _original_scope(db, config, sample):

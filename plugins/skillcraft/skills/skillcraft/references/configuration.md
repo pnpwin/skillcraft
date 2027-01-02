@@ -507,6 +507,20 @@ inherits periodic Improve when `periodic_review` is omitted.
   in the owner preferences pauses new outcome records. Turning off background
   work leaves permitted local capture active. No comparison permission is
   implied by a recorded result.
+  With `detect_regressions` enabled, [problem history](continuous-outcomes.md#problem-history)
+  uses the same local evidence. Approved workers record changes in the Learning
+  journal. Reading status only projects the current evidence.
+  When Reflect and improvement are approved, one existing queue item can
+  carry a confirmed problem. It shares the normal attempt budget. Check
+  `problem_history.problems[].improve` for its state or reason for waiting.
+  The status and periodic report share a [problem overview](continuous-outcomes.md#following-a-repair)
+  and a separate list of waits. These read existing evidence without
+  changing the policy or starting an evaluation.
+  After a verified publication, [repair history](continuous-outcomes.md#checking-a-published-repair)
+  records independent reuse in `problem_history.problems[].repair` and the
+  periodic report. A repeat on new evidence uses the existing rolling attempt
+  budget, including when a scheduled job or a strict periodic review runs first.
+  Detection alone cannot authorize a draft, comparison or installation.
   The same controls govern [selection diagnostics](continuous-outcomes.md#selection-diagnostics).
   They run locally when you request status, even with A/B disabled. No model or
   additional configuration is needed.
@@ -523,7 +537,12 @@ inherits periodic Improve when `periodic_review` is omitted.
   or the corresponding automatic controls to `false` to opt out. The
   `optimize_description` switch allows [periodic description improvement](learning.md#learning-when-to-select-a-skill)
   with Reflect and improve mode. Automatic selection tests and Curator consolidation A/B run only with
-  `ab_before_apply: true`. Curator retains its independent checks. Authored policies that omit these fields
+  `ab_before_apply: true`. Automatic archival also requires the existing
+  capture, background, comparison and publication grants, observed use of a
+  checked replacement and no unresolved problem on either version. Curator
+  checks the retained native catalog entry after the move. With missing
+  observation or approval, enabled Curator can still report recommendations.
+  Authored policies that omit these fields
   keep automatic archive, consolidation, rollback and description optimization disabled.
 - Use [linked publication](linked-publication.md) to prepare a reviewed
   external patch or to authorize a specific linked source independently.
@@ -557,10 +576,19 @@ An eligible scheduled pass can then start one
 [blind comparison](continuous-outcomes.md#blind-comparisons). It uses the
 approved `model` for all solutions and `judge_model` for grading. If the
 route omits `judge_model`, the grader uses `model` in a separate session.
+Hermes also needs a single confirmed responding model per call. The
+[comparison report](continuous-outcomes.md#blind-comparisons) separates
+changes in the actual solver or grader without any additional setting.
 A new skill needs three calls. A revision needs four. The scheduler
 reserves them together. Each prompt is limited to 128,000 UTF-8 bytes.
 The byte limit covers prompt text, excluding transport and client overhead.
 No enrolled setting needs to change to keep comparisons off.
+
+The [choice report](continuous-outcomes.md#choosing-an-outcome) uses the
+same permission and the existing results. Reading it makes no model calls.
+To check independence it can reread selected requests in their approved
+Hermes profiles. Unverifiable inputs prevent a recommendation.
+It cannot change the skill or authorize a rollback.
 
 ### Optional benefit judge
 
@@ -815,6 +843,19 @@ The Hermes profile journals events from completed local chat turns. Version-boun
 feedback requires a verified skill read.
 Use `--auto-import` or `learning.py import-hermes` to forward that evidence to
 the shared Learning worker after enabling shared Learning for the same scope.
+When separately enrolled profiles reuse the same native message IDs, the
+importer also checks the skill version, case and retained correction text.
+A replay or a copy of the same exchange adds no second correction. Distinct
+corrections keep separate receipts, including case-sensitive instructions.
+For a matching approved session receipt, Reflect and periodic review use
+the same sanitized correction (up to 1,200 characters), including the holdout
+check. Only the 700-character preview is stored in the observation. The rest
+is read in memory from the approved journal receipt. When a version-bound
+reply reaches the preview limit without a matching receipt, it stays in the
+profile for a later sync. This avoids queuing a partial copy or exposing
+an unchecked example. Standalone rules can still use their preview.
+Differences beyond the retained text cannot be distinguished.
+Existing receipts and their processing status stay in place.
 With current project and profile enrollment and `ab_before_apply: false`,
 completed local tasks also wake scheduled Reflect in the active profile.
 Ordinary task evidence stays in that profile and model settings must be
@@ -989,7 +1030,7 @@ for the full current option list.
 | `learning.py confirm-project PROJECT` | None | Verify that the original canonical path still holds the same project before reconnecting its journal. Required for older project enrollments without a saved directory identity and for restored copies. Add `--hermes-home PROFILE` before the command to reconnect a Hermes journal separately. Normal permission checks still apply. |
 | `learning.py scheduler-agent` | `install`, `status` or `remove` | Switch to autonomous mode, inspect the optional macOS job, or return to the standard timer. The first trusted plugin launch offers the choice once per user. Status checks registration, runtime integrity and recent successful execution. Compare the package and active versions under `refresh` and follow `refresh.reason` when present. For a verified job, `opencode.available` reports local runner readiness separately. Only OpenCode needs Node.js 22+. [Lifecycle and recovery](learning.md#resuming-after-login). |
 | `learning.py work` | Project path | `--retry-lesson ID` reconsiders one saved ordinary task suggestion with status `needs_review`. Supply the original 64-character lesson ID. Requires current task evidence, the same approved scope and `ab_before_apply: false`. Cannot combine with a profile hook or other work modes. Repeating a completed retry returns `already_reflected`. |
-| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
+| `learning.py work` | Project path | `--reflect-topic TOPIC` reviews one pending lesson immediately without advancing the scheduled due time. It shares the same [repair](continuous-outcomes.md#from-a-confirmed-problem-to-a-repair) as scheduled work on that problem. It can publish through the checked path or the owner-approved hypothesis evaluation. Other strict-policy drafts await scheduled A/B. `status` lists topics. |
 | `learning.py curate` | Project path | Report current skills, pins, and archive eligibility for the selected scope. |
 | `learning.py pin`, `unpin` | Scope root and exact skill ID | `pin` takes `--source PATH`. It protects that local package against automatic revisions, regression rollback and archival. `unpin` removes this protection. The `source` setting alone only selects a path. |
 | `learning.py archive` | Project path, exact skill ID and `--source PATH` | Explicitly archive an unpinned SkillCraft-created package already applied in an eligible local skill root. |

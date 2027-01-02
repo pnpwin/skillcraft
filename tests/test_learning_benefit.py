@@ -47,12 +47,15 @@ class AssessmentTests(unittest.TestCase):
         self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
 
     def turn(self, turn, *, client='codex_cli', count=1, target=None, events=None, usage=None, profile=None,
-             prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.'):
+             prompt='Show the two totals for the supplied account ledger.', answer='Approved 8, Pending 7.',
+             session='session', task=None, timing=None):
         harness = 'codex' if client.startswith('codex') else client
-        key = self.project, harness, 'session', turn
+        key = self.project, harness, session, turn
         learning.observe(*key, 'user', prompt, [], target_turn=target, defer_feedback=True, hermes_home=profile)
         learning.observe(*key, 'assistant', answer, self.inventory[:count], tool_events=events,
-                         capture_facts={'journal': {'client': client, 'usage': usage or {}}}, hermes_home=profile)
+                         capture_facts={'journal': {'client': client, 'usage': usage or {}, 'task_id': task,
+                                                    **(timing or {})}},
+                         hermes_home=profile)
 
     def summary(self):
         with learning.connection(self.config) as db:
@@ -251,6 +254,118 @@ class AssessmentTests(unittest.TestCase):
         row, = self.summary()['versions']
         self.assertEqual(row['observed_outcomes']['success'], 1)
         self.assertEqual(row['observed_outcomes']['corrected'], 0)
+
+    def checked_turn(self, session, value, *, case='count', client='codex_cli', normalized=None,
+                     kind='success', turn='result', task=None):
+        from scripts import learning_journal as journal, learning_observations
+
+        answer = 'Approved 16, Pending 7.' if kind == 'failure' else 'Approved 8, Pending 7.'
+        self.turn(turn, session=session, client=client, answer=answer, usage={'input_tokens': 10, 'output_tokens': 3},
+                  task=task)
+        key = ('codex', session, turn)
+        with learning.connection(self.config) as db:
+            attempt = journal._keys(db, self.config, key)[1]
+            bindings = json.loads(db.execute(
+                "SELECT bindings FROM messages WHERE harness=? AND session=? AND turn=? AND role='assistant'",
+                key).fetchone()[0])
+            event = journal._digest(*key)
+            if normalized:
+                facts = {'family': case, 'input': journal._digest(value),
+                         'normalized_body': journal._digest(normalized), 'checks': ['totals']}
+                receipt = {'writer': event, 'events': [event], 'result': facts, 'bindings': bindings,
+                           'tools': ['write']}
+                db.execute("INSERT INTO task_checks VALUES(?,?,?,?,?,'verified',?)",
+                           (*key, self.config['fingerprint'], '{}', json.dumps(receipt)))
+                journal._event(db, attempt, event, 'verdict', 'task_check', 'success')
+            else:
+                proof = {'provenance': 'native', 'case_id': case, 'input_hash': journal._digest(value),
+                         'skill': 'ledger', 'version': bindings['ledger'], 'tool_event_hashes': [event],
+                         'artifacts': {'result': journal._digest('totals')}}
+                learning_observations.write_observation(
+                    db, *key, event, kind, 'account', value, bindings=bindings, case_id=case,
+                    details={'proof': proof})
+                observation = db.execute('SELECT last_insert_rowid()').fetchone()[0]
+                journal._event(db, attempt, event, 'verdict', 'artifact', kind, observation_id=observation)
+
+    def test_repair_needs_its_own_application(self):
+        self.opt_in()
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            self.checked_turn('bad', 'alpha', kind='failure')
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            self.checked_turn('repair', 'alpha', kind='correction')
+            before, = self.summary()['versions']
+            self.assertEqual((before['measured_tasks'], before['corrections']), (0, 0))
+            self.assertEqual(self.pending()['results'], {'judged': 1})
+            after, = self.summary()['versions']
+            self.assertEqual((after['measured_tasks'], after['corrections'], after['first_pass']), (1, 1, 0))
+            self.assertEqual(model.call_count, 2)
+
+    def test_checked_replays_keep_usage_but_do_not_inflate_evidence(self):
+        self.opt_in()
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
+            for index, value in enumerate(('alpha', 'alpha', 'beta')):
+                self.checked_turn(str(index), value)
+            self.checked_turn('other-case', 'alpha', case='balance')
+            self.checked_turn('desktop', 'alpha', client='codex_desktop')
+            self.assertEqual(self.pending()['results'], {'judged': 5})
+            first, desktop = self.summary()['versions']
+            self.assertEqual((first['loaded_tasks'], first['applied_tasks'], first['measured_tasks']), (3, 3, 3))
+            self.assertEqual((first['first_pass'], first['first_pass_rate']['denominator']), (3, 3))
+            self.assertEqual(first['resources']['tokens']['total'], 52)
+            self.assertEqual(len(first['recent']), 4)
+            self.assertEqual(desktop['first_pass'], 1)
+            self.assertEqual(self.pending()['results'], {})
+            self.assertEqual(model.call_count, 5)
+
+    def test_normalized_check_replay_and_late_negative_feedback(self):
+        from scripts import learning_journal as journal
+
+        self.opt_in()
+        for session, value, normalized in [('one', 'alpha', 'x'), ('two', 'beta', 'y'), ('three', 'beta', 'x')]:
+            self.checked_turn(session, value, normalized=normalized)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.assertEqual(self.pending()['results'], {'judged': 3})
+        before, = self.summary()['versions']
+        self.assertEqual((before['first_pass'], before['measured_tasks']), (1, 1))
+        with learning.connection(self.config) as db:
+            attempt = journal._keys(db, self.config, ('codex', 'one', 'result'))[1]
+            journal._event(db, attempt, journal._digest('late'), 'verdict', 'feedback', 'failure')
+        after, = self.summary()['versions']
+        self.assertEqual((after['loaded_tasks'], after['first_pass']), (1, 0))
+        self.assertNotEqual(before['data_version'], after['data_version'])
+        self.assertNotEqual(after['follow_up'], 'keep')
+        self.assertEqual(after['resources'], before['resources'])
+
+    def test_literal_aliases_across_attempts_of_one_task(self):
+        self.checked_turn('one', 'alpha', normalized='first', task='copy')
+        self.checked_turn('one', 'alpha', normalized='second', task='copy', turn='again')
+        self.checked_turn('two', 'alpha', normalized='third')
+        row, = self.summary()['versions']
+        self.assertEqual(row['loaded_tasks'], 1)
+        self.assertEqual(len(row['recent']), 2)
+        self.assertEqual(row['resources']['tokens']['total'], 39)
+
+    def test_mixed_inputs_are_not_an_additional_measurement(self):
+        self.opt_in()
+        for value in ('alpha', 'beta'):
+            self.checked_turn('mixed', value, turn=value, task='both')
+            self.checked_turn(value, value)
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.pending()
+        row, = self.summary()['versions']
+        self.assertEqual((row['first_pass'], row['measured_tasks'], row['ambiguous_tasks']), (2, 2, 1))
+        self.assertEqual(row['resources']['tokens']['total'], 52)
+
+    def test_linked_retry_does_not_transfer_an_earlier_application(self):
+        self.opt_in()
+        self.checked_turn('one', 'alpha', kind='failure')
+        self.checked_turn('two', 'alpha', kind='failure', task='copy')
+        with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge):
+            self.pending()
+        self.checked_turn('two', 'alpha', kind='correction', task='copy', turn='again')
+        row, = self.summary()['versions']
+        self.assertEqual((row['applied_tasks'], row['measured_tasks'], row['corrections']), (1, 0, 0))
+        self.assertEqual(row['resources']['tokens']['total'], 39)
 
     def test_mirror_requires_the_same_cited_events_in_both_journals(self):
         from scripts import learning_profile
@@ -606,6 +721,168 @@ class AssessmentTests(unittest.TestCase):
             learning.import_hermes(self.project, profile)
             self.assertEqual(len(self.summary()['versions']), 3)
 
+    def republication(self, *, timed=True):
+        hashes, receipts = [], []
+        for i, (content, cost) in enumerate(zip('ABCB', (200, 30, 50, 110))):
+            source = str(self.install('ledger', content))
+            self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+            version = self.inventory[0]['snapshot_hash']
+            hashes.append(version)
+            if i:
+                key = f'publish-{i}'
+                path = self.config['state'] / 'candidates' / key / 'candidate.json'
+                path.parent.mkdir(parents=True)
+                pair = {'before_hash': hashes[-2], 'after_hash': version}
+                record = {
+                    'id': key, 'name': 'ledger', 'kind': 'revision', 'created_at': 10 - i,
+                    'status': 'applied_checked', 'source_path': source, 'target_path': source,
+                    'source_hash': hashes[-2], 'candidate_hash': version,
+                    'catalog': {'verified': True, 'target_hash': version},
+                    'publication': dict(pair, event_id=f'{key}:{version}', name='ledger',
+                                        active=True, created_at=i, confirmed_at=i + .05),
+                    'promotion': dict(pair, timestamp=i, source=source),
+                }
+                write_json(path, record)
+                receipts.append(path)
+            stamp = {'started_at_ms': i * 1000 + 100, 'finished_at_ms': i * 1000 + 500} if timed else {}
+            self.turn(str(i), session=f'visit-{i}', usage={'input_tokens': cost, 'output_tokens': 0},
+                      timing=stamp)
+        self.assertEqual(hashes[1], hashes[3])
+        return hashes, receipts
+
+    def test_returning_hash_uses_only_adjacent_publication_periods(self):
+        (a, b, c, _), paths = self.republication()
+        original = [p.read_bytes() for p in paths]
+        report = self.cli('status')
+        result = report['current_assessment']
+        latest = {row['version']: row for row in result['comparisons']}
+        self.assertEqual(set(latest), {b, c})
+        self.assertEqual(latest[b]['previous_version'], c)
+        self.assertEqual(latest[b]['observed_change_per_loaded_task']['tokens'], 60)
+        self.assertEqual(latest[c]['observed_change_per_loaded_task']['tokens'], 20)
+        self.assertEqual(latest[b]['candidate_id'], 'publish-3')
+        self.assertEqual(latest[b]['current']['loaded_tasks'], 1)
+        self.assertIsNone(latest[b]['controlled_delta'])
+        self.assertEqual(result['comparison_gaps'], [])
+        self.assertEqual({row['version']: row['resources']['tokens']['total'] for row in result['versions']},
+                         {a: 200, b: 140, c: 50})
+        self.assertEqual([p.read_bytes() for p in paths], original)
+        self.assertNotIn('publication_ms', json.dumps(report['candidates']))
+        records = learning.staged_candidates(self.config['state'], limit=None, assessment=self.config)
+        with learning.connection(self.config) as db:
+            unrelated = dict(records[-1], source_id='f' * 64, status='rolled_back')
+            draft = dict(records[0], status='staged', id='draft')
+            draft.pop('publication_ms')
+            for order in (records, list(reversed(records)), [*records, unrelated, draft], [*records, records[0]]):
+                check = learning_outcomes.current_assessment(db, self.config, candidates=order)
+                self.assertEqual(check['comparisons'], result['comparisons'])
+                self.assertEqual(check['comparison_gaps'], [])
+
+    def test_missing_period_or_incomplete_lineage_is_not_an_estimate(self):
+        self.republication(timed=False)
+        result = self.cli('status')['current_assessment']
+        self.assertEqual(result['comparisons'], [])
+        self.assertEqual({g['reason'] for g in result['comparison_gaps']}, {'unbound_period'})
+        self.assertEqual(len(result['versions']), 3)
+
+    def test_confirmed_periods_can_resume_after_legacy_publication(self):
+        (_, b, c, _), paths = self.republication()
+        first = json.loads(paths[0].read_text())
+        del first['publication']['confirmed_at']
+        write_json(paths[0], first)
+        current = self.cli('status')['current_assessment']
+        pair, = current['comparisons']
+        self.assertEqual((pair['version'], pair['previous_version']), (b, c))
+        self.assertEqual(pair['observed_change_per_loaded_task']['tokens'], 60)
+
+    def test_unordered_changed_or_reverted_publications_do_not_guess_a_period(self):
+        _, paths = self.republication()
+        original = json.loads(paths[-1].read_text())
+        for problem in ('missing', 'tied', 'rolled_back', 'manual_change', 'wrong_target', 'unconfirmed',
+                        'wrong_event', 'different_stamp', 'applying', 'source_hash', 'candidate_hash', 'status',
+                        'unfinished_clock', 'older_receipt'):
+            with self.subTest(problem=problem):
+                changed = json.loads(json.dumps(original))
+                if problem == 'missing':
+                    del changed['publication']
+                elif problem == 'tied':
+                    changed['publication']['created_at'] = changed['promotion']['timestamp'] = 2
+                elif problem == 'rolled_back':
+                    changed['status'] = 'rolled_back'
+                    changed['publication']['active'] = False
+                elif problem == 'manual_change':
+                    changed['source_hash'] = changed['publication']['before_hash'] = 'a' * 64
+                    changed['promotion']['before_hash'] = changed['source_hash']
+                elif problem == 'wrong_target':
+                    changed['target_path'] += '-other'
+                elif problem == 'wrong_event':
+                    changed['publication']['event_id'] = 'another'
+                elif problem == 'different_stamp':
+                    changed['publication']['created_at'] = 7
+                elif problem == 'applying':
+                    changed['status'] = 'applying'
+                    del changed['publication']
+                elif problem == 'unfinished_clock':
+                    changed['publication']['confirmed_at'] = 1
+                elif problem == 'older_receipt':
+                    del changed['publication']['confirmed_at']
+                elif problem in ('source_hash', 'candidate_hash', 'status'):
+                    del changed[problem]
+                else:
+                    changed['catalog']['verified'] = False
+                write_json(paths[-1], changed)
+                current = self.cli('status')['current_assessment']
+                self.assertEqual(current['comparisons'], [])
+                self.assertEqual({g['reason'] for g in current['comparison_gaps']}, {'unconfirmed_lineage'})
+
+    def test_task_crossing_publication_cannot_enter_either_period(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE outcome_attempts SET started_at_ms=3020 WHERE started_at_ms=3100')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual([pair['version'] for pair in current['comparisons']], [c])
+        self.assertEqual([gap['version'] for gap in current['comparison_gaps']], [b])
+        self.assertEqual(current['comparison_gaps'][0]['reason'], 'unbound_period')
+
+    def test_middle_period_also_needs_a_complete_interval(self):
+        self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE outcome_attempts SET finished_at_ms=NULL WHERE started_at_ms=2100')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual(len(current['comparison_gaps']), 2)
+
+    def test_same_task_on_two_snapshots_keeps_cost_outside_adjacent_pairs(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute('''UPDATE outcome_attempts SET ordinal=2,
+                          task=(SELECT task FROM outcome_attempts WHERE started_at_ms=2100)
+                          WHERE started_at_ms=3100''')
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual({gap['version'] for gap in current['comparison_gaps']}, {b, c})
+        self.assertEqual(sum(v['resources']['tokens']['total'] for v in current['versions']), 390)
+
+    def test_missing_predecessor_cannot_reuse_an_older_period(self):
+        (_, b, c, _), _paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET state='unpaired' WHERE started_at_ms=2100")
+        current = self.cli('status')['current_assessment']
+        self.assertEqual(current['comparisons'], [])
+        self.assertEqual({(g['version'], g['reason']) for g in current['comparison_gaps']},
+                         {(b, 'unbound_period'), (c, 'unbound_period')})
+
+    def test_waiting_for_first_use_has_a_gap_for_the_new_version(self):
+        (_, b, _, _), paths = self.republication()
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE outcome_attempts SET state='unpaired' WHERE started_at_ms>1000")
+            records = learning.staged_candidates(self.config['state'], limit=None, assessment=self.config)
+            one = [r for r in records if r['id'] == paths[0].parent.name]
+            report = learning_outcomes.current_assessment(db, self.config, candidates=one)
+        self.assertEqual(report['comparisons'], [])
+        gap, = report['comparison_gaps']
+        self.assertEqual((gap['version'], gap['reason']), (b, 'unbound_period'))
+
     def test_hash_rotation_matches_only_shared_families_and_preserves_publication(self):
         self.opt_in()
         with patch('scripts.learning_benefit_judge.run_model', side_effect=self.judge) as model:
@@ -728,6 +1005,71 @@ class AssessmentTests(unittest.TestCase):
         status = self.cli('status', profile)
         self.assertEqual(status['current_assessment']['judge']['unavailable'],
                          'hermes_profile_requires_ab_before_apply_false')
+
+    def timed_read(self, turn, version, model):
+        self.install('ledger', version)
+        self.inventory = sorted(learning.source_inventory(self.config), key=lambda x: x['path'])
+        facts = {'journal': {'client': 'codex_cli', 'timing': {'live': True, 'model': model},
+                             'usage': {'cost_usd': 0.04}}}
+        key = self.project, 'codex', turn, turn
+        learning.observe(*key, 'user', 'Count the records.', [], capture_facts=facts)
+        learning.observe(*key, 'assistant', 'Eight records.', self.inventory[:1], capture_facts=facts)
+        return self.inventory[0]['snapshot_hash']
+
+    def test_expiring_another_versions_model_does_not_change_this_estimate(self):
+        def read():
+            return {r['version']: r for r in self.summary()['versions']}
+
+        a = self.timed_read('first', 'A', 'private-one')
+        b = self.timed_read('second', 'B', 'private-two')
+        original = read()
+        self.assertNotEqual(original[a]['models'], original[b]['models'])
+        with learning.connection(self.config) as db:
+            db.execute("DELETE FROM request_timings WHERE rowid=(SELECT MIN(rowid) FROM request_timings)")
+        after = read()
+        self.assertEqual(after[a]['models'], {'unknown': 1})
+        self.assertNotEqual(after[a]['data_version'], original[a]['data_version'])
+        self.assertEqual(after[b]['resources'], original[b]['resources'])
+        self.assertEqual(after[b]['recent'][0]['data_version'], original[b]['recent'][0]['data_version'])
+        self.assertEqual(after[b]['data_version'], original[b]['data_version'])
+
+    def test_model_order_is_irrelevant_but_swapping_models_between_attempts_is_not(self):
+        self.timed_read('first', 'A', 'private-one')
+        self.timed_read('second', 'A', 'private-two')
+        original, = self.summary()['versions']
+        self.assertEqual(sorted(original['models'].values()), [1, 1])
+        with learning.connection(self.config) as db:
+            a, b = db.execute('SELECT rowid, sample FROM request_timings ORDER BY rowid')
+            db.execute('UPDATE request_timings SET rowid=? WHERE rowid=?', (b[0]+1, a[0]))
+        reordered, = self.summary()['versions']
+        self.assertEqual(reordered['data_version'], original['data_version'])
+        with learning.connection(self.config) as db:
+            db.execute('UPDATE request_timings SET sample=CASE WHEN rowid=? THEN ? ELSE ? END', (b[0], a[1], b[1]))
+        swapped, = self.summary()['versions']
+        self.assertEqual(swapped['models'], original['models'])
+        self.assertNotEqual(swapped['data_version'], original['data_version'])
+
+    def test_same_display_label_cannot_hide_a_changed_model_or_cost(self):
+        from scripts import learning_timing_store as store
+
+        self.timed_read('first', 'A', 'private-one')
+        self.timed_read('second', 'A', 'private-one')
+        original, = self.summary()['versions']
+        self.assertEqual(list(original['models'].values()), [2])
+        tag = store._tag('model', 'private-two')
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE request_timings SET sample=json_set(sample,'$.model',?)", (tag,))
+        changed, = self.summary()['versions']
+        self.assertEqual(changed['models'], original['models'])
+        self.assertNotIn(tag, json.dumps(changed))
+        self.assertNotIn('private-two', json.dumps(changed))
+        self.assertNotEqual(changed['data_version'], original['data_version'])
+        with learning.connection(self.config) as db:
+            db.execute("UPDATE request_timings SET sample=json_set(sample,'$.cost_usd',0.10)")
+        updated, = self.summary()['versions']
+        self.assertEqual(updated['resources']['cost_usd']['total'], 0.20)
+        self.assertNotEqual(updated['data_version'], changed['data_version'])
+        self.assertEqual(self.summary()['versions'][0]['data_version'], updated['data_version'])
 
     def test_bad_optional_timing_does_not_obscure_a_loaded_version(self):
         self.turn('one')

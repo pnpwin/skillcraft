@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import patch
 
 from scripts import learning, learning_batch, learning_candidates as candidates
-from scripts import learning_promotion, learning_scheduler as scheduler
+from scripts import learning_curator, learning_promotion, learning_scheduler as scheduler
+from scripts.learning_publications import publication_window_ms
 from scripts.utils import write_json
 
 
@@ -95,6 +96,41 @@ class SchedulerCreationRecoveryTests(unittest.TestCase):
 
     def _recover(self, *, dry_run=False):
         return scheduler._recover_revoked_publication(self.identity, dry_run=dry_run)['reason']
+
+    def test_creation_keeps_the_exchange_time_across_a_crash_after_rename(self):
+        self._apply(crash_at_rename=True)
+        pending, _ = candidates.load_candidate(candidate_id=self.cid, state_dir=self.state)
+        self.assertIsNone(publication_window_ms(pending))
+        self._apply(crash=False)
+        final, _ = candidates.load_candidate(candidate_id=self.cid, state_dir=self.state)
+        self.assertIsNotNone(publication_window_ms(final))
+        self.assertEqual(final['publication']['created_at'], pending['promotion']['timestamp'])
+        self.assertEqual(final['promotion']['timestamp'], pending['promotion']['timestamp'])
+
+    def test_creation_does_not_invent_an_exchange_time_for_a_legacy_installation(self):
+        self._apply(crash_at_rename=True)
+        pending, _ = candidates.load_candidate(candidate_id=self.cid, state_dir=self.state)
+        pending['promotion'].pop('timestamp', None)
+        candidates._save_candidate(self.state, self.cid, pending, pending['record_revision'])
+        self._apply(crash=False)
+        final, _ = candidates.load_candidate(candidate_id=self.cid, state_dir=self.state)
+        self.assertEqual(final['status'], 'applied_verified')
+        self.assertIsNone(publication_window_ms(final))
+
+    def test_explicit_origin_does_not_make_manual_recovery_automatic(self):
+        self._apply(crash_at_rename=True)
+
+        def catalog(path, *, harness):
+            return {'harness': harness, 'path': str(path), 'hash': learning_promotion._tree_hash(path)}
+
+        final = candidates.apply_candidate(
+            candidate_id=self.cid, state_dir=self.state, project_root=self.root,
+            manual=True, origin='reflect', harness='codex', catalog_probe=catalog)
+        self.assertEqual(final['publication']['origin'], 'reflect')
+        self.assertEqual(final['status'], 'applied_verified')
+        self.assertIsNotNone(publication_window_ms(final))
+        publication, = learning_curator._candidate_provenance(self.root, self.state)
+        self.assertIsNone(publication['automatic_confirmed_ms'])
 
     def test_publication_revoked_while_background_work_is_still_allowed(self):
         self._apply(crash_at_rename=True)

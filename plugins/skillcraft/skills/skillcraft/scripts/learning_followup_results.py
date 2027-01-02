@@ -5,6 +5,7 @@ import time
 
 from scripts.learning_assessment import _ratio
 from scripts.learning_automation import FOLLOWUP_LIMITS
+from scripts.learning_followup_choice import decisions
 from scripts.learning_followup_samples import _exists
 from scripts.learning_journal import _digest
 from scripts.learning_resources import resource_totals
@@ -99,7 +100,7 @@ def _pair(graded, baseline):
         if 'unknown' in pair:
             continue
         pairs.append(pair)
-        current, previous = usage['published'], usage[baseline]
+        current, previous = usage.get('published', {}), usage.get(baseline, {})
         differences.append({k: current[k] - previous[k] for k in current.keys() & previous.keys()})
     n = len(pairs)
     wins = pairs.count(('pass', 'fail'))
@@ -116,33 +117,47 @@ def _resources(rows):
     return {key: resource_totals(r.get(key) for r in rows) for key in ('tokens', 'cost_usd', 'elapsed_ms')}
 
 
-def status(db, identity):
+def _mapping(raw):
+    try:
+        value = json.loads(raw or '{}')
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def status(db, identity, active, config):
     result = {'calls_24h': 0, 'input_bytes_24h': 0, 'controlled_comparison': 'not_measured',
-              'matched_tasks': 0, 'states': {}, 'comparisons': []}
+              'matched_tasks': 0, 'states': {}, 'comparisons': [], 'decisions': []}
     if not _exists(db, 'followup_runs'):
         return result
     result['calls_24h'], result['input_bytes_24h'] = _spent(db, time.time())
     fields = ('source_id', 'publication_id', 'version', 'previous_version', 'client', 'profile_id', 'protocol')
     groups = defaultdict(list)
     states = Counter()
-    for row in db.execute("""SELECT s.source_id,s.publication_id,r.*,a.client,t.profile_id
+    for row in db.execute("""SELECT s.source_id,s.publication_id,r.*,a.client,t.profile_id,
+        s.prompt_key,s.session_id,s.status,t.harness,a.task,p.opened_ms,
+        a.ordinal=1 AND a.state='completed' AS first_attempt,
+        p.version=r.version AND p.previous_version IS r.previous_version
+          AND s.started_ms>p.opened_ms AND a.user_seq>p.after_seq AS in_window
         FROM followup_runs r JOIN followup_samples s USING(attempt)
         JOIN outcome_attempts a ON a.id=s.attempt JOIN outcome_tasks t ON t.id=a.task
+        LEFT JOIN followup_publications p USING(source_id,publication_id,grant_id)
         WHERE s.grant_id=? ORDER BY r.updated,r.job""", (identity,)):
-        groups[tuple(row[k] for k in fields)].append(row)
+        groups[tuple(row[k] for k in fields)].append(dict(row, grades=_mapping(row['grades'])))
         states[row['state']] += 1
     result['states'] = dict(states)
     for key, rows in groups.items():
         group = dict(zip(fields, key))
         resources = defaultdict(list)
         graded = []
+        baselines = ['without_skill'] + (['previous_skill'] if group['previous_version'] else [])
         for row in rows:
-            usage = json.loads(row['usage'] or '{}')
+            usage = _mapping(row['usage'])
             for arm, values in usage.items():
                 resources[arm].append(values)
             if row['grades']:
-                graded.append((json.loads(row['grades']), usage))
-        baselines = ['without_skill'] + (['previous_skill'] if group['previous_version'] else [])
+                grades = {arm: row['grades'].get(arm) for arm in ['published', *baselines]}
+                graded.append(({arm: v if v in ('pass', 'fail') else 'unknown' for arm, v in grades.items()}, usage))
         pairs = [_pair(graded, arm) for arm in baselines]
         matched = sum(g['published'] != 'unknown' and any(g[b] != 'unknown' for b in baselines) for g, _ in graded)
         result['matched_tasks'] += matched
@@ -150,6 +165,7 @@ def status(db, identity):
                      states=dict(Counter(r['state'] for r in rows)),
                      usage={arm: _resources(values) for arm, values in resources.items()})
         result['comparisons'].append(group)
+    result['decisions'] = decisions(db, identity, groups, active, config)
     if result['matched_tasks']:
         result['controlled_comparison'] = 'measured'
     return result

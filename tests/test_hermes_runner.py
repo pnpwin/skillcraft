@@ -55,6 +55,18 @@ class HermesRunnerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(after={**self.after, 'api_request_id': 'unrelated'})
 
+    def test_repeated_response_with_a_missing_model_is_distinct_from_a_retry(self):
+        second = dict(self.before, api_request_id='two')
+        final = dict(self.after, api_request_id='two')
+        complete = [self.before, self.after, second, final]
+        partial = [*complete[:-1], dict(final, response_model=None)]
+        for rows, missing in [(complete, False), (partial, True), (complete[:-1], False)]:
+            proof = hermes_runner.check_requests(rows, self.request, 'native-session', self.profile, block=None)
+            self.assertEqual(proof['response_models'], ['example-served'])
+            fields = hermes_runner.response_model_fields(rows, proof)
+            self.assertEqual(fields['response_models'], proof['response_models'])
+            self.assertEqual(fields.get('partial_response_models', False), missing)
+
     def test_text_judge_requires_an_empty_native_tool_list(self):
         self.request.update(mode='judge', text_only=True)
         self.assertEqual(self.check(before={**self.before, 'tools': []})['response_models'], ['example-served'])
@@ -279,6 +291,29 @@ class HermesRunnerTest(unittest.TestCase):
         return {**request, 'session_id': 'native-session', 'turn_id': 'native-turn',
                 'profile_home': str(self.profile), 'evidence_hashes': {
                     name: digest(path / name) for name in (*documents, 'events.jsonl', 'response.txt')}}
+
+    def test_saved_respondent_summary_must_match_the_native_receipts(self):
+        path = self.root / 'run'
+        run = self.save_run(path, {**self.check(), 'schema_version': 1}, self.request, self.before)
+        with self.assertRaises(ValueError):
+            hermes_runner.verify_saved_run(path, dict(run, response_models=['other']))
+        with self.assertRaises(ValueError):
+            hermes_runner.verify_saved_run(path, dict(run, partial_response_models=True))
+        self.assertEqual(hermes_runner.verify_saved_run(path, run)['response_models'], ['example-served'])
+
+    def test_new_run_must_report_partial_evidence_even_if_old_runs_did_not(self):
+        path = self.root / 'run'
+        rows = [self.before, self.after, dict(self.before, api_request_id='two'),
+                dict(self.after, api_request_id='two', response_model=None)]
+        proof = hermes_runner.check_requests(rows, self.request, 'native-session', self.profile, block=None)
+        run = self.save_run(path, {**proof, 'schema_version': 1}, self.request, self.before,
+                            metadata={'hermes-requests.json': rows})
+        run['response_models'] = proof['response_models']
+        self.assertEqual(hermes_runner.verify_saved_run(path, run)['response_models'], ['example-served'])
+        with self.assertRaises(ValueError):
+            hermes_runner.verify_saved_run(path, run, fresh=True)
+        run.update(hermes_runner.response_model_fields(rows, proof))
+        self.assertEqual(hermes_runner.verify_saved_run(path, run, fresh=True)['response_models'], ['example-served'])
 
     def test_saved_run_binds_copied_artifact_and_profile(self):
         path = self.root / 'run'

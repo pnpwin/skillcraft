@@ -15,6 +15,8 @@ Give pass for a correct answer, fail for a demonstrable error, unknown if you ca
 Use unknown for every submission if the request needs missing context, tools or a real action.
 Grade identical answers equally. Position, length and agreement are not evidence of correctness."""
 VERDICTS = ('pass', 'fail', 'unknown')
+# Older Hermes trial digests did not bind the models that answered.
+HERMES_PROTOCOL = 'hermes-v2:'
 ORDER = SystemRandom()
 
 

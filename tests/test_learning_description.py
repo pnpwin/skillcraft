@@ -412,7 +412,9 @@ class SelectionTests(unittest.TestCase):
     def test_revocation_stops_before_optimizer(self):
         self.approved_cases()
         self.failure = 'revoke'
-        self.assertEqual(self.fx.review(1)['items'][0]['status'], 'blocked')
+        report = self.fx.review(1)
+        self.assertEqual(report['items'][0]['status'], 'blocked')
+        self.assertNotIn('problem_history', report)
         self.optimizer.assert_not_called()
         self.assertEqual(tree_hash(self.live), self.before)
 

@@ -1,13 +1,19 @@
 """Repeated quality and native selection checks for Curator retirement plans."""
 
+from contextlib import ExitStack
+from hashlib import sha256
+from io import DEFAULT_BUFFER_SIZE
+import os
 from pathlib import Path
 import re
+import stat
 from tempfile import mkdtemp
 
 from scripts import learning_curator as curator
-from scripts.learning import SECRET, approval_still_current, read_regular, require_model_approval
+from scripts.learning import SECRET, approval_still_current, read_regular, relative_path, require_model_approval
 from scripts.learning_candidates import _evaluation_hash
 from scripts.learning_experience import holdout_resource_guard
+from scripts.learning_observations import _open_artifact_directories
 from scripts.learning_periodic_evaluation import review_inputs
 from scripts.learning_promotion import tree_modes
 from scripts.learning_resources import _attempts, _eval_attempts
@@ -16,6 +22,48 @@ from scripts.learning_worker import approved_runner, families, fingerprint
 from scripts.run_eval import run_eval
 from scripts.runtime import guard_model_input, model_inputs, require_model_consent
 from scripts.utils import copy_tree, digest, read_json
+
+
+def _stream_digest(stream, size):
+    checksum = sha256()
+    while size:
+        block = stream.read(min(size, DEFAULT_BUFFER_SIZE))
+        if not block:
+            raise ValueError('Curator evidence shortened while reading')
+        checksum.update(block)
+        size -= len(block)
+    return checksum.hexdigest()
+
+
+def _evidence_digest(path, expected_size=None, *, kind='approved input'):
+    """Hash a regular file through pinned directories without loading it into memory."""
+    if (not path.is_absolute() or '..' in path.parts or not path.name
+            or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
+            or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks):
+        raise ValueError('Curator needs a pinned evidence path')
+    with ExitStack() as descriptors:
+        parent = _open_artifact_directories(path.parent.parts, descriptors)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError('Curator needs a regular evidence file')
+            if expected_size is not None and before.st_size != expected_size:
+                raise ValueError(f'Curator {kind} changed size during archival')
+            result = _stream_digest(stream, before.st_size)
+            current = _open_artifact_directories(path.parent.parts, descriptors)
+            after = os.stat(path.name, dir_fd=current, follow_symlinks=False)
+            if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+                raise ValueError('Curator evidence changed while reading')
+            return result, before.st_size
+
+
+def approved_skill_files(entry):
+    """Project files pinned by a skill's approval record."""
+    yield from entry.get('datasets', {}).values()
+    yield from entry.get('fixtures', ())
 
 
 def _probes(cases):
@@ -185,12 +233,9 @@ class MergeEvaluation:
             # The worker reloads consent and verifies the original approval map.
             # Recheck the approved files of both roles against that map as well.
             guard()
-            for target in self.items:
-                name = target['name']
-                if {'train', 'holdout'} <= config['skills'][name].keys():
-                    approval = require_model_approval(config, name=name)
-                    if not approval_still_current(config, approval, name=name):
-                        raise ValueError('Curator skill approval changed during evaluation')
+            for name, approval in self._skill_approvals():
+                if not approval_still_current(config, approval, name=name):
+                    raise ValueError('Curator skill approval changed during evaluation')
 
         self.guard = check_approvals
         self.guard()
@@ -240,19 +285,47 @@ class MergeEvaluation:
                         raise ValueError('Curator native selection environment changed across arms')
         return passed
 
+    def _skill_approvals(self):
+        for item in self.items:
+            name = item['name']
+            if {'train', 'holdout'} <= self.config['skills'][name].keys():
+                yield name, require_model_approval(self.config, name=name)
+
+    def _approved_inputs(self):
+        for name, approval in self._skill_approvals():
+            for record in approved_skill_files(approval[name]):
+                yield self.config['root'] / relative_path(record['path']), record['sha256']
+
+    def _pin_evidence(self, path, expected, kind):
+        checksum, size = _evidence_digest(path)
+        if checksum != expected:
+            raise ValueError(f'Curator {kind} changed during evaluation')
+        self._checked_files[path] = (checksum, size, kind)
+
+    def verify_after_move(self):
+        # The source is no longer at its old path. Recheck only the pinned
+        # inputs and reports, using the lengths verified before moving.
+        for path, (expected, size, kind) in self._checked_files.items():
+            if _evidence_digest(path, size, kind=kind)[0] != expected:
+                raise ValueError(f'Curator {kind} changed during archival')
+
     def verify_current(self):
         self.guard()
         fresh = Path(mkdtemp(prefix='recheck-', dir=self.directory))
         roles, _ = _inputs(self.config, self.db, self.items, fresh)
         if _input_identity(roles) != self.identity:
             raise ValueError('Curator inputs changed after evaluation')
+        self._checked_files = {}
+        for path, expected in self._approved_inputs():
+            self._pin_evidence(path, expected, 'approved input')
         reports = {}
         for records in self.report['phases'].values():
             for record in records:
                 for result in record['results'].values():
                     path = Path(result['report'])
-                    if path.is_symlink() or digest(path) != result['sha256']:
-                        raise ValueError('Curator evaluation receipt changed')
+                    if path.parent != Path(result['workspace']) or not path.is_relative_to(self.directory):
+                        raise ValueError('Curator evaluation receipt is outside its workspace')
+                    self._pin_evidence(path, result['sha256'], 'evaluation receipt')
                     reports[str(path)] = result['sha256']
         return {'input_hash': self.identity, 'reports': reports}
 
