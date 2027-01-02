@@ -1009,6 +1009,30 @@ class PeriodicLibraryTests(JournalFixture):
                 learning_merge_evaluation._evidence_digest(path, size)
             read.assert_not_called()
 
+    def test_catalog_probe_rechecks_the_exact_reports_in_the_prepared_archive(self):
+        self.allow_pair()
+
+        def prepared_report(arm):
+            entry, = learning_curator._manifest(self.root)[1]['archives'].values()
+            self.assertEqual(entry['status'], 'prepared')
+            reports = entry['verification']['reports']
+            path = next(Path(p) for p in reports if Path(p).parent.name == arm)
+            self.assertEqual(digest(path), reports[str(path)])
+            return path
+
+        def alter_quality():
+            path = prepared_report('quality')
+            data = path.read_bytes()
+            path.write_bytes(b'X' + data[1:])
+
+        reason = self.assert_probe_change_reverses_move(alter_quality)
+        self.assertIn('evaluation receipt changed', reason)
+        self.assert_probe_change_reverses_move(lambda: prepared_report('selection_before').unlink())
+        self.assert_probe_change_reverses_move(lambda: prepared_report('selection_after').write_bytes(b''))
+        entry, = self.maintain()['automatic_archives']
+        for path, expected in entry['verification']['reports'].items():
+            self.assertEqual(digest(path), expected)
+
     def test_replacement_is_bound_to_the_actual_post_move_catalog(self):
         for package in self.original, self.replacement:
             path = package / 'references' / 'rules.md'

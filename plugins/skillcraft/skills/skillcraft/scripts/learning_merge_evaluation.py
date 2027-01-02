@@ -35,7 +35,7 @@ def _stream_digest(stream, size):
     return checksum.hexdigest()
 
 
-def _evidence_digest(path, expected_size=None):
+def _evidence_digest(path, expected_size=None, *, kind='approved input'):
     """Hash a regular file through pinned directories without loading it into memory."""
     if (not path.is_absolute() or '..' in path.parts or not path.name
             or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
@@ -50,7 +50,7 @@ def _evidence_digest(path, expected_size=None):
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError('Curator needs a regular evidence file')
             if expected_size is not None and before.st_size != expected_size:
-                raise ValueError('Curator approved input changed size during archival')
+                raise ValueError(f'Curator {kind} changed size during archival')
             result = _stream_digest(stream, before.st_size)
             current = _open_artifact_directories(path.parent.parts, descriptors)
             after = os.stat(path.name, dir_fd=current, follow_symlinks=False)
@@ -296,12 +296,18 @@ class MergeEvaluation:
             for record in approved_skill_files(approval[name]):
                 yield self.config['root'] / relative_path(record['path']), record['sha256']
 
+    def _pin_evidence(self, path, expected, kind):
+        checksum, size = _evidence_digest(path)
+        if checksum != expected:
+            raise ValueError(f'Curator {kind} changed during evaluation')
+        self._checked_files[path] = (checksum, size, kind)
+
     def verify_after_move(self):
         # The source is no longer at its old path. Recheck only the pinned
-        # project files and never read beyond the length verified before moving.
-        for path, (expected, size) in self._checked_inputs.items():
-            if _evidence_digest(path, size)[0] != expected:
-                raise ValueError('Curator approved input changed during archival')
+        # inputs and reports, using the lengths verified before moving.
+        for path, (expected, size, kind) in self._checked_files.items():
+            if _evidence_digest(path, size, kind=kind)[0] != expected:
+                raise ValueError(f'Curator {kind} changed during archival')
 
     def verify_current(self):
         self.guard()
@@ -309,19 +315,17 @@ class MergeEvaluation:
         roles, _ = _inputs(self.config, self.db, self.items, fresh)
         if _input_identity(roles) != self.identity:
             raise ValueError('Curator inputs changed after evaluation')
-        self._checked_inputs = {}
+        self._checked_files = {}
         for path, expected in self._approved_inputs():
-            checked = _evidence_digest(path)
-            if checked[0] != expected:
-                raise ValueError('Curator approved input changed during evaluation')
-            self._checked_inputs[path] = checked
+            self._pin_evidence(path, expected, 'approved input')
         reports = {}
         for records in self.report['phases'].values():
             for record in records:
                 for result in record['results'].values():
                     path = Path(result['report'])
-                    if path.is_symlink() or digest(path) != result['sha256']:
-                        raise ValueError('Curator evaluation receipt changed')
+                    if path.parent != Path(result['workspace']) or not path.is_relative_to(self.directory):
+                        raise ValueError('Curator evaluation receipt is outside its workspace')
+                    self._pin_evidence(path, result['sha256'], 'evaluation receipt')
                     reports[str(path)] = result['sha256']
         return {'input_hash': self.identity, 'reports': reports}
 
