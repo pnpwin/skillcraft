@@ -1,7 +1,8 @@
 """Repeated quality and native selection checks for Curator retirement plans."""
 
 from contextlib import ExitStack
-from hashlib import file_digest
+from hashlib import sha256
+from io import DEFAULT_BUFFER_SIZE
 import os
 from pathlib import Path
 import re
@@ -23,7 +24,18 @@ from scripts.runtime import guard_model_input, model_inputs, require_model_conse
 from scripts.utils import copy_tree, digest, read_json
 
 
-def _evidence_digest(path):
+def _stream_digest(stream, size):
+    checksum = sha256()
+    while size:
+        block = stream.read(min(size, DEFAULT_BUFFER_SIZE))
+        if not block:
+            raise ValueError('Curator evidence shortened while reading')
+        checksum.update(block)
+        size -= len(block)
+    return checksum.hexdigest()
+
+
+def _evidence_digest(path, expected_size=None):
     """Hash a regular file through pinned directories without loading it into memory."""
     if (not path.is_absolute() or '..' in path.parts or not path.name
             or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY')
@@ -37,13 +49,15 @@ def _evidence_digest(path):
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError('Curator needs a regular evidence file')
-            result = file_digest(stream, 'sha256').hexdigest()
+            if expected_size is not None and before.st_size != expected_size:
+                raise ValueError('Curator approved input changed size during archival')
+            result = _stream_digest(stream, before.st_size)
             current = _open_artifact_directories(path.parent.parts, descriptors)
             after = os.stat(path.name, dir_fd=current, follow_symlinks=False)
             if (not os.path.samestat(before, after) or before.st_size != after.st_size
                     or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
                 raise ValueError('Curator evidence changed while reading')
-            return result
+            return result, before.st_size
 
 
 def approved_skill_files(entry):
@@ -277,14 +291,17 @@ class MergeEvaluation:
             if {'train', 'holdout'} <= self.config['skills'][name].keys():
                 yield name, require_model_approval(self.config, name=name)
 
-    def verify_after_move(self):
-        # Source discovery requires the package at its old path. The approved
-        # datasets and fixtures, however, must remain at their project paths.
+    def _approved_inputs(self):
         for name, approval in self._skill_approvals():
             for record in approved_skill_files(approval[name]):
-                path = self.config['root'] / relative_path(record['path'])
-                if _evidence_digest(path) != record['sha256']:
-                    raise ValueError('Curator approved input changed during archival')
+                yield self.config['root'] / relative_path(record['path']), record['sha256']
+
+    def verify_after_move(self):
+        # The source is no longer at its old path. Recheck only the pinned
+        # project files and never read beyond the length verified before moving.
+        for path, (expected, size) in self._checked_inputs.items():
+            if _evidence_digest(path, size)[0] != expected:
+                raise ValueError('Curator approved input changed during archival')
 
     def verify_current(self):
         self.guard()
@@ -292,6 +309,12 @@ class MergeEvaluation:
         roles, _ = _inputs(self.config, self.db, self.items, fresh)
         if _input_identity(roles) != self.identity:
             raise ValueError('Curator inputs changed after evaluation')
+        self._checked_inputs = {}
+        for path, expected in self._approved_inputs():
+            checked = _evidence_digest(path)
+            if checked[0] != expected:
+                raise ValueError('Curator approved input changed during evaluation')
+            self._checked_inputs[path] = checked
         reports = {}
         for records in self.report['phases'].values():
             for record in records:

@@ -974,7 +974,8 @@ class PeriodicLibraryTests(JournalFixture):
 
         for path in train, holdout, fixture:
             original = path.read_bytes()
-            reason = self.assert_probe_change_reverses_move(lambda: path.write_bytes(original + b' '))
+            changed = b'X' + original[1:] if path == fixture else original + b' '
+            reason = self.assert_probe_change_reverses_move(lambda: path.write_bytes(changed))
             self.assertIn('approved input changed', reason, path.name)
             path.write_bytes(original)
         self.assertEqual(len(self.maintain()['automatic_archives']), 1)
@@ -985,18 +986,28 @@ class PeriodicLibraryTests(JournalFixture):
         path = directory / 'data.txt'
         path.write_bytes(b'Approved data')
         saved = self.root / 'prior'
-        calculate = learning_merge_evaluation.file_digest
+        calculate = learning_merge_evaluation._stream_digest
 
-        def relocated(stream, algorithm):
+        def relocated(stream, size):
             directory.rename(saved)
             directory.symlink_to(saved, target_is_directory=True)
-            return calculate(stream, algorithm)
+            return calculate(stream, size)
 
-        with patch.object(learning_merge_evaluation, 'file_digest', relocated):
+        with patch.object(learning_merge_evaluation, '_stream_digest', relocated):
             with self.assertRaises(OSError):
                 learning_merge_evaluation._evidence_digest(path)
         with self.assertRaises(OSError):
             learning_merge_evaluation._evidence_digest(path)
+
+    def test_curator_evidence_rejects_growth_before_reading_again(self):
+        path = self.root / 'input.txt'
+        path.write_bytes(b'Approved data')
+        _, size = learning_merge_evaluation._evidence_digest(path)
+        path.write_bytes(b'Longer replacement data')
+        with patch.object(learning_merge_evaluation, '_stream_digest') as read:
+            with self.assertRaisesRegex(ValueError, 'changed size'):
+                learning_merge_evaluation._evidence_digest(path, size)
+            read.assert_not_called()
 
     def test_replacement_is_bound_to_the_actual_post_move_catalog(self):
         for package in self.original, self.replacement:
