@@ -14,7 +14,7 @@ from scripts import learning_merge_evaluation, learning_script_ab, learning_work
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import SCHEMA, write_observation
 from scripts.learning_outcomes import continuous_controls, publication_outcomes, status
-from scripts.learning_promotion import tree_modes
+from scripts.learning_promotion import directory_identity, tree_modes
 from scripts.utils import tree_hash, write_json
 from tests import isolated_home
 
@@ -624,6 +624,14 @@ class PeriodicLibraryTests(JournalFixture):
                                                    'finished_at_ms': 21000}})
         return pair
 
+    def publication_catalog(self):
+        from scripts.learning_candidates import verify_catalog
+
+        def loaded(path, *, harness):
+            return {'harness': harness, 'path': str(path), 'hash': tree_hash(path)}
+
+        return verify_catalog(self.original, harness='codex', catalog_probe=loaded)
+
     def record_publication(self):
         from scripts import learning_publications
 
@@ -633,8 +641,9 @@ class PeriodicLibraryTests(JournalFixture):
             'id': 'automatic', 'name': self.original.name, 'kind': 'new',
             'status': 'applied_checked', 'candidate_hash': version,
             'candidate_modes': tree_modes(self.original), 'target_path': str(self.original), 'created_at': 10,
-            'catalog': {'verified': True, 'target_hash': version, 'target_path': str(self.original)},
-            'promotion': {'created': True, 'source': str(self.original), 'after_hash': version, 'timestamp': 10},
+            'catalog': self.publication_catalog(),
+            'promotion': {'created': True, 'source': str(self.original), 'after_hash': version, 'timestamp': 10,
+                          'directory_identity': directory_identity(self.original)},
         }
         with patch.object(learning_publications.time, 'time', return_value=10):
             learning_publications.record_publication(self.state, record, origin='scheduled')
@@ -792,12 +801,85 @@ class PeriodicLibraryTests(JournalFixture):
         saved = self.record.read_text()
         for section, key, value in [('catalog', 'target_hash', '0' * 64), ('publication', 'active', False),
                                     ('publication', 'origin', 'unknown'), ('publication', 'confirmed_at', None),
+                                    ('publication', 'origin', 'strict'), ('publication', 'origin', []),
                                     ('promotion', 'pending', True), ('publication', 'event_id', 'other')]:
             with self.subTest(field=key):
                 record = json.loads(saved)
                 record[section][key] = value
                 write_json(self.record, record)
                 self.recommend_only()
+
+    def test_catalog_receipt_must_include_exact_target_and_loaded_version(self):
+        record = json.loads(self.record.read_text())
+        for field in ('target_path', 'loaded_path', 'target_hash', 'loaded_hash'):
+            for missing in (True, False):
+                with self.subTest(field=field, missing=missing), patch.dict(record['catalog']):
+                    if missing:
+                        del record['catalog'][field]
+                    else:
+                        record['catalog'][field] = 'other'
+                    write_json(self.record, record)
+                    publication, = learning_curator._candidate_provenance(self.root, self.state)
+                    self.assertIsNone(publication['automatic_confirmed_ms'])
+
+    def test_only_automatic_exchanges_can_confirm_publication_origins(self):
+        record = json.loads(self.record.read_text())
+
+        def proof():
+            return learning_curator._automatic_publication(
+                record, self.state, str(self.original), record['candidate_hash'])
+
+        for origin, outcome in (('scheduled', 'applied_checked'), ('periodic', 'applied_verified'),
+                                ('reflect', 'applied_checked'), ('early', 'applied_checked'),
+                                ('strict', 'applied_verified')):
+            record['publication']['origin'] = origin
+            record['status'] = outcome
+            with self.subTest(origin=origin):
+                self.assertEqual(proof(), (10000, True))
+            for change in ({'manual_adoption': True}, {'directory_identity': None},
+                           {'directory_identity': {'device': False, 'inode': 42}}):
+                with self.subTest(origin=origin, change=change), patch.dict(record['promotion'], change):
+                    self.assertEqual(proof(), (None, False))
+
+    def test_reflect_creation_and_verified_revision_archive_and_restore_together(self):
+        from scripts import learning_promotion, learning_publications
+
+        proposal = self.state / 'proposal'
+        proposal.mkdir()
+        source = self.original / 'SKILL.md'
+        (proposal / 'SKILL.md').write_text(source.read_text())
+        source.write_text(source.read_text() + '\nKeep the owner label.\n')
+        self.record_publication()
+        first = json.loads(self.record.read_text())
+        with patch.object(learning_publications.time, 'time', return_value=11):
+            promotion = learning_promotion.promote(
+                self.original, proposal, first['candidate_hash'], self.state / 'promotion' / 'revision',
+                track_directory_identity=True)
+            version = tree_hash(self.original)
+            revision = {
+                'id': 'revision', 'name': self.original.name, 'kind': 'revision', 'created_at': 11,
+                'status': 'applied_verified', 'promotion': promotion, 'target_path': str(self.original),
+                'source_path': str(self.original), 'source_hash': first['candidate_hash'],
+                'candidate_hash': version, 'candidate_modes': tree_modes(self.original),
+                'catalog': self.publication_catalog(),
+            }
+            learning_publications.record_publication(self.state, revision, origin='strict')
+        write_json(self.state / 'candidates' / 'revision' / 'candidate.json', revision)
+        self.assertNotEqual(first['promotion']['directory_identity'], promotion['directory_identity'])
+        self.allow_pair()
+        for origin in ('manual', 'strict'):
+            with self.subTest(ancestor=origin):
+                first['publication']['origin'] = origin
+                write_json(self.record, first)
+                self.recommend_only()
+        first['publication']['origin'] = 'early'
+        write_json(self.record, first)
+        archives = self.maintain()['automatic_archives']
+        self.assertEqual(len(archives), 1)
+        entry, = archives
+        learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'], state_dir=self.state)
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), (version, revision['candidate_modes']))
+        self.assertEqual(self.maintain()['automatic_archives'], [])
 
     def test_old_scheduled_receipt_requires_the_real_publication_snapshot(self):
         self.allow_pair()
@@ -1015,6 +1097,59 @@ class PeriodicLibraryTests(JournalFixture):
             write_json(self.record, record)
 
         self.during_catalog(revoke)
+
+    def replace_with_identical_directory(self, path):
+        import shutil
+
+        saved = self.state / 'previous-directory'
+        path.rename(saved)
+        shutil.copytree(saved, path)
+        self.assertEqual((tree_hash(path), tree_modes(path)), (tree_hash(saved), tree_modes(saved)))
+        self.assertNotEqual(directory_identity(saved), directory_identity(path))
+
+    def test_manual_directory_copy_is_protected_before_comparison(self):
+        self.allow_pair()
+        self.replace_with_identical_directory(self.original)
+        self.recommend_only()
+
+    def test_directory_copy_during_catalog_verification_prevents_finalization(self):
+        self.allow_pair()
+
+        def replace_moved_skill():
+            entry, = learning_curator._manifest(self.root)[1]['archives'].values()
+            self.replace_with_identical_directory(self.root / entry['archived_path'])
+
+        self.during_catalog(replace_moved_skill)
+
+    def test_linked_snapshot_parents_stop_before_reading_contents(self):
+        self.allow_pair()
+        snapshot = Path(json.loads(self.record.read_text())['publication']['after_path'])
+        snapshots = self.state / 'publications' / 'snapshots'
+        for directory in (snapshots.parent, snapshots, snapshot.parent):
+            with self.subTest(directory=directory.name):
+                # Even a bundle redirected within the snapshot tree is not the saved path.
+                destination = snapshots if directory == snapshot.parent else self.root
+                saved = directory.rename(destination / 'relocated')
+                directory.symlink_to(saved, target_is_directory=True)
+                try:
+                    with patch('scripts.learning_promotion._matches_tree') as match:
+                        publication, = learning_curator._candidate_provenance(self.root, self.state)
+                        match.assert_not_called()
+                    self.assertFalse(publication['snapshot_verified'])
+                    self.recommend_only()
+                finally:
+                    directory.unlink()
+                    saved.rename(directory)
+
+    def test_redirected_snapshot_during_catalog_verification_reverses_the_move(self):
+        self.allow_pair()
+
+        def redirect():
+            snapshots = self.state / 'publications' / 'snapshots'
+            saved = snapshots.rename(self.root / 'relocated')
+            snapshots.symlink_to(saved, target_is_directory=True)
+
+        self.during_catalog(redirect)
 
     def test_changed_publication_snapshot_during_catalog_verification_restores_both_skills(self):
         self.allow_pair()

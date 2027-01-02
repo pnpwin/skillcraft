@@ -146,6 +146,29 @@ def record_publication(state_dir: Path, record: dict, *, origin: str) -> dict:
     return event
 
 
+def lesson_origin(*, basic: bool) -> str:
+    """Keep the original labels shared by Reflect and publication history."""
+    return "early" if basic else "strict"
+
+
+def has_automatic_origin(record: dict) -> bool:
+    """Identify an automatic exchange, independently of catalog and snapshot checks."""
+    event = record.get("publication")
+    promotion = record.get("promotion")
+    status = record.get("status")
+    if (not isinstance(event, dict) or not isinstance(promotion, dict)
+            or promotion.get("manual_adoption", False) is not False
+            or status not in ("applied_checked", "applied_verified")):
+        return False
+    # Manual apply can preserve an explicit origin but removes the exchange
+    # identity. A later revision can legitimately replace that directory.
+    identity = promotion.get("directory_identity")
+    return (isinstance(identity, dict)
+            and type(identity.get("device")) is int and type(identity.get("inode")) is int
+            and event.get("origin") in ("scheduled", "periodic", "reflect",
+                                        lesson_origin(basic=status == "applied_checked")))
+
+
 def _catalog_matches(catalog, after):
     return (isinstance(catalog, dict) and catalog.get("verified") is True
             and catalog.get("target_hash") == after)
