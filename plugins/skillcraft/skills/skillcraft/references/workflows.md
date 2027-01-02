@@ -823,7 +823,7 @@ flowchart LR
     COMPLETE -->|No or observed veto| FOLLOWUP_ABSTAIN["Report why the comparison cannot choose"]
     REF -->|Suitable target or uncovered task| ST["Stage a private draft"]
     ST -->|Bound repair| REPAIR_CHECK["Recheck exact inputs and source again before approved publication"]
-    REPAIR_CHECK -->|Check the replacement or resume the exchange| REPAIR_CONFIRM{"Catalog confirms the successor and original repair evidence still holds?"}
+    REPAIR_CHECK -->|Check the replacement or resume the exchange| REPAIR_CONFIRM{"Catalog confirms the successor and original evidence holds without new conflicts?"}
     REPAIR_CONFIRM -->|No| REPAIR_RESTORE["Restore the original if still owned or request review"]
     REPAIR_CONFIRM -->|Yes| WAIT_USE["Wait for independent checked use in the same family, client and profile"]
     WAIT_USE -->|First pass, no later correction| REPAIR_PROOF{"Did the check cover the original defect?"}

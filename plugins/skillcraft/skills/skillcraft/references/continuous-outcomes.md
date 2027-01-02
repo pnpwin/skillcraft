@@ -869,9 +869,10 @@ and before writing, the worker rechecks the evidence and current target.
 The usual exact-change checks and catalog verification still apply. While
 the catalog checks the replacement, other sessions can update the journal.
 Before confirming the replacement, the worker rechecks the problem and its
-approved inputs against the original version. If that support was withdrawn,
-the worker restores the original when the replacement still belongs to
-SkillCraft. An interrupted check can resume without another Reflect call.
+approved inputs against the original version. It checks again for conflicting
+feedback on the same skill or topic. If support was withdrawn or a conflict
+now blocks publication, the worker restores the original when the replacement
+still belongs to SkillCraft. An interrupted check can resume without another Reflect call.
 An owner edit leaves the change for manual review.
 With automatic publication disabled, an eligible proposal stays private.
 Disabling A/B leaves inferred repairs that require comparison pending.

@@ -3512,6 +3512,7 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             try:
                 strict_ab = config['automation'].get('ab_before_apply') is not False
                 intent = _candidate_dir(config['state'], candidate_id) / 'reflect-protected-cases.json'
+                repair_context = {'repair_db': db} if problem else {}
                 evidence = [row['excerpt'] for row in rows if row['id'] in lesson['source_ids']]
                 if task_review:
                     evidence = learning_task_review.review_evidence(rows, lesson)
@@ -3558,12 +3559,12 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
                         publication = publish_script_draft(
                             config, candidate, skill or {}, origin='reflect',
                             promotion_guard=publication_guard, review_evidence=evidence, ab_inputs=ab_inputs,
-                            repair_db=db,
+                            **repair_context,
                         )
                 else:
                     publication = publish_script_draft(
                         config, candidate, skill or {}, origin='reflect',
-                        promotion_guard=publication_guard, review_evidence=evidence, repair_db=db,
+                        promotion_guard=publication_guard, review_evidence=evidence, **repair_context,
                         **({'task_context': (db, rows, lesson)} if task_review else {}),
                     )
                 if strict_ab:
@@ -3572,8 +3573,9 @@ def evaluate(config, db, lesson_id, settings, rows, batch_id, *, focused_review=
             except PartialValidation as error:
                 result.update(status='awaiting_checks', ab='incomplete', reason=sanitize(str(error)))
             except (OSError, ValueError, RuntimeError) as error:
-                if task_review and pending_write and _candidate_already_written(config, candidate):
+                if (task_review or problem) and pending_write and _candidate_already_written(config, candidate):
                     rollback_candidate(candidate_id=candidate_id, state_dir=config['state'],
+                                       expected_revision=candidate['record_revision'] if problem else None,
                                        enrolled_source=Path(candidate['source_path']), require_directory_identity=True)
                 result.update(status='needs_review', reason=sanitize(str(error))[:350])
         elif experience:
