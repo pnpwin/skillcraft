@@ -14,7 +14,7 @@ from scripts import learning_merge_evaluation, learning_script_ab, learning_work
 from scripts.learning_automation import automation_approval
 from scripts.learning_observations import SCHEMA, write_observation
 from scripts.learning_outcomes import continuous_controls, publication_outcomes, status
-from scripts.learning_promotion import tree_modes
+from scripts.learning_promotion import directory_identity, tree_modes
 from scripts.utils import tree_hash, write_json
 from tests import isolated_home
 
@@ -634,7 +634,8 @@ class PeriodicLibraryTests(JournalFixture):
             'status': 'applied_checked', 'candidate_hash': version,
             'candidate_modes': tree_modes(self.original), 'target_path': str(self.original), 'created_at': 10,
             'catalog': {'verified': True, 'target_hash': version, 'target_path': str(self.original)},
-            'promotion': {'created': True, 'source': str(self.original), 'after_hash': version, 'timestamp': 10},
+            'promotion': {'created': True, 'source': str(self.original), 'after_hash': version, 'timestamp': 10,
+                          'directory_identity': directory_identity(self.original)},
         }
         with patch.object(learning_publications.time, 'time', return_value=10):
             learning_publications.record_publication(self.state, record, origin='scheduled')
@@ -792,12 +793,72 @@ class PeriodicLibraryTests(JournalFixture):
         saved = self.record.read_text()
         for section, key, value in [('catalog', 'target_hash', '0' * 64), ('publication', 'active', False),
                                     ('publication', 'origin', 'unknown'), ('publication', 'confirmed_at', None),
+                                    ('publication', 'origin', 'strict'), ('publication', 'origin', []),
                                     ('promotion', 'pending', True), ('publication', 'event_id', 'other')]:
             with self.subTest(field=key):
                 record = json.loads(saved)
                 record[section][key] = value
                 write_json(self.record, record)
                 self.recommend_only()
+
+    def test_only_automatic_exchanges_can_confirm_publication_origins(self):
+        record = json.loads(self.record.read_text())
+
+        def proof():
+            return learning_curator._automatic_publication(
+                record, self.state, str(self.original), record['candidate_hash'])
+
+        for origin, outcome in (('scheduled', 'applied_checked'), ('periodic', 'applied_verified'),
+                                ('reflect', 'applied_checked'), ('early', 'applied_checked'),
+                                ('strict', 'applied_verified')):
+            record['publication']['origin'] = origin
+            record['status'] = outcome
+            with self.subTest(origin=origin):
+                self.assertEqual(proof(), (10000, True))
+            for change in ({'manual_adoption': True}, {'directory_identity': None},
+                           {'directory_identity': {'device': False, 'inode': 42}}):
+                with self.subTest(origin=origin, change=change), patch.dict(record['promotion'], change):
+                    self.assertEqual(proof(), (None, False))
+
+    def test_reflect_creation_and_verified_revision_archive_and_restore_together(self):
+        from scripts import learning_promotion, learning_publications
+
+        proposal = self.state / 'proposal'
+        proposal.mkdir()
+        source = self.original / 'SKILL.md'
+        (proposal / 'SKILL.md').write_text(source.read_text())
+        source.write_text(source.read_text() + '\nKeep the owner label.\n')
+        self.record_publication()
+        first = json.loads(self.record.read_text())
+        with patch.object(learning_publications.time, 'time', return_value=11):
+            promotion = learning_promotion.promote(
+                self.original, proposal, first['candidate_hash'], self.state / 'promotion' / 'revision',
+                track_directory_identity=True)
+            version = tree_hash(self.original)
+            revision = {
+                'id': 'revision', 'name': self.original.name, 'kind': 'revision', 'created_at': 11,
+                'status': 'applied_verified', 'promotion': promotion, 'target_path': str(self.original),
+                'source_path': str(self.original), 'source_hash': first['candidate_hash'],
+                'candidate_hash': version, 'candidate_modes': tree_modes(self.original),
+                'catalog': {'verified': True, 'target_hash': version, 'target_path': str(self.original)},
+            }
+            learning_publications.record_publication(self.state, revision, origin='strict')
+        write_json(self.state / 'candidates' / 'revision' / 'candidate.json', revision)
+        self.assertNotEqual(first['promotion']['directory_identity'], promotion['directory_identity'])
+        self.allow_pair()
+        for origin in ('manual', 'strict'):
+            with self.subTest(ancestor=origin):
+                first['publication']['origin'] = origin
+                write_json(self.record, first)
+                self.recommend_only()
+        first['publication']['origin'] = 'early'
+        write_json(self.record, first)
+        archives = self.maintain()['automatic_archives']
+        self.assertEqual(len(archives), 1)
+        entry, = archives
+        learning_curator.dispatch('restore', root=self.root, archive_id=entry['archive_id'], state_dir=self.state)
+        self.assertEqual((tree_hash(self.original), tree_modes(self.original)), (version, revision['candidate_modes']))
+        self.assertEqual(self.maintain()['automatic_archives'], [])
 
     def test_old_scheduled_receipt_requires_the_real_publication_snapshot(self):
         self.allow_pair()

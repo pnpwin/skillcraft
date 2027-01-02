@@ -266,13 +266,12 @@ def _authorized_inventory(root: Path, inventory: dict[str, list[str]]) -> dict[s
 def _automatic_publication(item, state, path, live_hash):
     """Distinguish a verified automatic exchange from manual or incomplete provenance."""
     from scripts.learning_promotion import _matches_tree
-    from scripts.learning_publications import _inside, publication_window_ms
+    from scripts.learning_publications import _inside, has_automatic_origin, publication_window_ms
 
     event = item.get('publication') or {}
     catalog = item.get('catalog') or {}
     version = item.get('candidate_hash')
-    if (item.get('status') not in ('applied_checked', 'applied_verified')
-            or not isinstance(event, dict) or event.get('origin') not in ('scheduled', 'periodic', 'reflect')
+    if (not has_automatic_origin(item)
             or not isinstance(catalog, dict) or catalog.get('verified') is not True
             or catalog.get('target_path', path) != path or catalog.get('loaded_path', path) != path
             or catalog.get('loaded_hash', version) != version):

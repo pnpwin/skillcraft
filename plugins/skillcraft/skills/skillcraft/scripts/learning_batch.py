@@ -278,6 +278,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     from scripts.learning import learning_state
     from scripts.learning_automation import automation_approval
     from scripts.learning_candidates import _candidate_dir, apply_candidate
+    from scripts.learning_publications import lesson_origin
     from scripts.learning_worker import (EDITABLE, SCHEDULED_EDITABLE, judge_revision,
                                          selected_files, verify_revision_receipt)
 
@@ -306,7 +307,7 @@ def publish_creation(config, candidate, harnesses, collision_roots, *, basic_rev
     if confirm_revision is not None:
         approval['confirm_revision'] = confirm_revision
     approval['origin'] = origin or (
-        'early' if basic_review is not None else 'strict' if candidate.get('lesson') else 'scheduled')
+        lesson_origin(basic=basic_review is not None) if candidate.get('lesson') else 'scheduled')
     experience = (candidate.get('lesson') or {}).get('experience_hypothesis') is True
     repair = (candidate.get('lesson') or {}).get('problem')
     if (experience or repair) and experience_db is None:
