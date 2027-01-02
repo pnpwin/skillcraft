@@ -1121,6 +1121,36 @@ class PeriodicLibraryTests(JournalFixture):
 
         self.during_catalog(replace_moved_skill)
 
+    def test_linked_snapshot_parents_stop_before_reading_contents(self):
+        self.allow_pair()
+        snapshot = Path(json.loads(self.record.read_text())['publication']['after_path'])
+        snapshots = self.state / 'publications' / 'snapshots'
+        for directory in (snapshots.parent, snapshots, snapshot.parent):
+            with self.subTest(directory=directory.name):
+                # Even a bundle redirected within the snapshot tree is not the saved path.
+                destination = snapshots if directory == snapshot.parent else self.root
+                saved = directory.rename(destination / 'relocated')
+                directory.symlink_to(saved, target_is_directory=True)
+                try:
+                    with patch('scripts.learning_promotion._matches_tree') as match:
+                        publication, = learning_curator._candidate_provenance(self.root, self.state)
+                        match.assert_not_called()
+                    self.assertFalse(publication['snapshot_verified'])
+                    self.recommend_only()
+                finally:
+                    directory.unlink()
+                    saved.rename(directory)
+
+    def test_redirected_snapshot_during_catalog_verification_reverses_the_move(self):
+        self.allow_pair()
+
+        def redirect():
+            snapshots = self.state / 'publications' / 'snapshots'
+            saved = snapshots.rename(self.root / 'relocated')
+            snapshots.symlink_to(saved, target_is_directory=True)
+
+        self.during_catalog(redirect)
+
     def test_changed_publication_snapshot_during_catalog_verification_restores_both_skills(self):
         self.allow_pair()
         snapshot = Path(json.loads(self.record.read_text())['publication']['after_path'])

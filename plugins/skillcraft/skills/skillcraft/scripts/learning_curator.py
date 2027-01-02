@@ -266,7 +266,7 @@ def _authorized_inventory(root: Path, inventory: dict[str, list[str]]) -> dict[s
 def _automatic_publication(item, state, path, live_hash, *, current=None):
     """Distinguish a verified automatic exchange from manual or incomplete provenance."""
     from scripts.learning_promotion import _matches_tree, directory_identity
-    from scripts.learning_publications import _inside, has_automatic_origin, publication_window_ms
+    from scripts.learning_publications import has_automatic_origin, publication_window_ms
 
     event = item.get('publication') or {}
     catalog = item.get('catalog') or {}
@@ -281,16 +281,15 @@ def _automatic_publication(item, state, path, live_hash, *, current=None):
         return None, False
     snapshot = event.get('after_path')
     matches = False
-    if live_hash == version and isinstance(snapshot, str):
-        saved = Path(snapshot)
+    if live_hash == version and isinstance(snapshot, str) and Path(snapshot).is_absolute():
         # A rename retains the installed directory, a copy does not. Older
         # publications still supply the timeline after a legitimate revision.
         live = Path(path) if current is None else current
         try:
+            snapshots = _inside_no_links(_root(state), Path('publications') / 'snapshots')
+            saved = _inside_no_links(snapshots, Path(snapshot))
             matches = (directory_identity(live) == item['promotion']['directory_identity']
-                       and saved.is_dir() and not saved.is_symlink()
-                       and _inside(saved, state / 'publications' / 'snapshots')
-                       and _matches_tree(saved, version, item.get('candidate_modes')))
+                       and saved.is_dir() and _matches_tree(saved, version, item.get('candidate_modes')))
         except (OSError, ValueError, RuntimeError):
             pass
     return window[1], matches
