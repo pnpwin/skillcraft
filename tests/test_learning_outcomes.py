@@ -15,7 +15,7 @@ from scripts.learning_automation import automation_approval
 from scripts.learning_observations import SCHEMA, write_observation
 from scripts.learning_outcomes import continuous_controls, publication_outcomes, status
 from scripts.learning_promotion import directory_identity, tree_modes
-from scripts.utils import tree_hash, write_json
+from scripts.utils import digest, tree_hash, write_json
 from tests import isolated_home
 
 
@@ -598,6 +598,7 @@ class PeriodicLibraryTests(JournalFixture):
                             'configuration_fingerprint': 'fixture', 'controlled': True}
         self.fail_quality = lambda prompt: False
         self.fail_selection = lambda prompt, skill: False
+        self.selection_fixtures = {}
         self.on_selection = lambda prompt: None
         self.quality_calls = self.enterContext(patch.object(learning_script_ab, 'run_model',
                                                            side_effect=self.run_quality_model))
@@ -693,7 +694,7 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual([path.name for path in entry.iterdir()], ['SKILL.md'])
         self.assertEqual(tree_hash(entry), kwargs['expected_entry_hash'])
         self.assertNotIn('verify its output', (entry / 'SKILL.md').read_text())
-        self.assertEqual({}, kwargs['expected_fixtures'])
+        self.assertEqual(self.selection_fixtures.get(prompt, {}), kwargs['expected_fixtures'])
         output.mkdir(parents=True)
         triggered = prompt.startswith('Create a report')
         if self.fail_selection(prompt, kwargs['skill'].name):
@@ -931,6 +932,82 @@ class PeriodicLibraryTests(JournalFixture):
         self.assertEqual(report['merge_evaluations'][0]['status'], 'blocked')
         self.assertEqual((tree_hash(self.original), tree_modes(self.original)), original)
         self.assertEqual(learning_curator._manifest(self.root)[1]['archives'], {})
+
+    def assert_probe_change_reverses_move(self, change):
+        packages = self.original, self.replacement
+        before = [(tree_hash(p), tree_modes(p)) for p in packages]
+        probe = self.catalog.return_value.side_effect
+
+        def during_probe(path, **kwargs):
+            self.assertFalse(self.original.exists())
+            change()
+            return probe(path, **kwargs)
+
+        self.catalog.return_value.side_effect = during_probe
+        try:
+            report = self.maintain()
+        finally:
+            self.catalog.return_value.side_effect = probe
+        self.assertEqual(len(report['automatic_archives']), 0)
+        attempt, = report['merge_evaluations']
+        self.assertEqual(attempt['status'], 'blocked')
+        self.assertEqual([(tree_hash(p), tree_modes(p)) for p in packages], before)
+        self.assertEqual(learning_curator._manifest(self.root)[1]['archives'], {})
+        return attempt['blocked_reason']
+
+    def test_catalog_probe_rechecks_per_skill_datasets_and_fixtures_for_both_roles(self):
+        self.allow_pair()
+        cases = self.config['automation']['cases']
+        train = self.root / cases[self.original.name]['train']
+        holdout = self.root / cases[self.replacement.name]['holdout']
+        fixture = self.root / 'approved' / 'source.txt'
+        fixture.write_bytes(b'Approved training input')
+        data = json.loads(train.read_bytes())
+        case, = data['evals']
+        case['files'] = [str(fixture)]
+        self.selection_fixtures[case['prompt']] = {fixture.name: digest(fixture)}
+        write_json(train, data)
+        for package in self.original, self.replacement:
+            self.config['skills'][package.name].update(cases.pop(package.name))
+        self.config['automation_inputs'] = automation_approval(self.config)
+        self.config['approval'] = learning.approval_inputs(self.config)
+
+        for path in train, holdout, fixture:
+            original = path.read_bytes()
+            changed = b'X' + original[1:] if path == fixture else original + b' '
+            reason = self.assert_probe_change_reverses_move(lambda: path.write_bytes(changed))
+            self.assertIn('approved input changed', reason, path.name)
+            path.write_bytes(original)
+        self.assertEqual(len(self.maintain()['automatic_archives']), 1)
+
+    def test_curator_evidence_rechecks_the_parent_directory_after_reading(self):
+        directory = self.root / 'approved'
+        directory.mkdir()
+        path = directory / 'data.txt'
+        path.write_bytes(b'Approved data')
+        saved = self.root / 'prior'
+        calculate = learning_merge_evaluation._stream_digest
+
+        def relocated(stream, size):
+            directory.rename(saved)
+            directory.symlink_to(saved, target_is_directory=True)
+            return calculate(stream, size)
+
+        with patch.object(learning_merge_evaluation, '_stream_digest', relocated):
+            with self.assertRaises(OSError):
+                learning_merge_evaluation._evidence_digest(path)
+        with self.assertRaises(OSError):
+            learning_merge_evaluation._evidence_digest(path)
+
+    def test_curator_evidence_rejects_growth_before_reading_again(self):
+        path = self.root / 'input.txt'
+        path.write_bytes(b'Approved data')
+        _, size = learning_merge_evaluation._evidence_digest(path)
+        path.write_bytes(b'Longer replacement data')
+        with patch.object(learning_merge_evaluation, '_stream_digest') as read:
+            with self.assertRaisesRegex(ValueError, 'changed size'):
+                learning_merge_evaluation._evidence_digest(path, size)
+            read.assert_not_called()
 
     def test_replacement_is_bound_to_the_actual_post_move_catalog(self):
         for package in self.original, self.replacement:

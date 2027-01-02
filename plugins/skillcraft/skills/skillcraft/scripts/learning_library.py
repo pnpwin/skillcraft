@@ -12,7 +12,7 @@ from scripts import learning_curator as curator
 from scripts.learning import sanitize
 from scripts.learning_automation import permits
 from scripts.learning_journal import _digest
-from scripts.learning_merge_evaluation import MergeEvaluation, require_independent_plans
+from scripts.learning_merge_evaluation import MergeEvaluation, approved_skill_files, require_independent_plans
 from scripts.learning_metadata import PROVENANCE
 from scripts.learning_outcomes import checked_instruction, continuous_controls, status as outcome_status
 from scripts.learning_promotion import tree_modes
@@ -193,8 +193,7 @@ def _approved_input_directories(config):
             paths.add(case['path'])
             paths.update(case.get('fixtures', {}))
     for entry in (config.get('approval') or {}).values():
-        paths.update(d['path'] for d in entry.get('datasets', {}).values())
-        paths.update(f['path'] for f in entry.get('fixtures', []))
+        paths.update(record['path'] for record in approved_skill_files(entry))
     return {parent for path in paths for parent in Path(path).parents}
 
 
@@ -416,6 +415,7 @@ def _commit(config, db, item, replacement, reason, evaluation, now, guard):
             evaluation.guard()
         else:
             guard()
+            evaluation.verify_after_move()
         latest, passes = _inventory(config, db, now, moved=moved)
         selected = {i['source']: i for i in latest['inventory'] if i['selected_for_learning']}
         restored = {(e['source'], e['sha256']) for e in latest['archives'] if e.get('status') == 'restored'}
