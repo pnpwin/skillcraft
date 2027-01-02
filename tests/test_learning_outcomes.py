@@ -1098,6 +1098,29 @@ class PeriodicLibraryTests(JournalFixture):
 
         self.during_catalog(revoke)
 
+    def replace_with_identical_directory(self, path):
+        import shutil
+
+        saved = self.state / 'previous-directory'
+        path.rename(saved)
+        shutil.copytree(saved, path)
+        self.assertEqual((tree_hash(path), tree_modes(path)), (tree_hash(saved), tree_modes(saved)))
+        self.assertNotEqual(directory_identity(saved), directory_identity(path))
+
+    def test_manual_directory_copy_is_protected_before_comparison(self):
+        self.allow_pair()
+        self.replace_with_identical_directory(self.original)
+        self.recommend_only()
+
+    def test_directory_copy_during_catalog_verification_prevents_finalization(self):
+        self.allow_pair()
+
+        def replace_moved_skill():
+            entry, = learning_curator._manifest(self.root)[1]['archives'].values()
+            self.replace_with_identical_directory(self.root / entry['archived_path'])
+
+        self.during_catalog(replace_moved_skill)
+
     def test_changed_publication_snapshot_during_catalog_verification_restores_both_skills(self):
         self.allow_pair()
         snapshot = Path(json.loads(self.record.read_text())['publication']['after_path'])
